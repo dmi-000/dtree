@@ -55,3 +55,4 @@ sql.dat.words
 
 # macOS
 .DS_Store
+build/
