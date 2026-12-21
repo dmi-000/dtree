@@ -260,7 +260,8 @@ known from the path. Four operators implement this compress/expand system:
 At split time (store.h lines 2578–2586), when a new boundary makes a column into a
 point, the elision code erases that column from all stored rows at the node being split.
 
-**Current status: disabled.** `#define NOELIDECOLUMN` at store.h:355 makes all four
+**Current status: disabled.** `#define NOELIDECOLUMN` (top of path.h; until 2026-12-20 it was in store.h after the
+include of path.h, so path.h still elided columns and queries read shifted columns — store.h §49) makes all four
 operators identities (return their input unchanged) and skips the split-time erasure.
 The code is structurally complete. No reason for disabling is recorded in comments.
 Enabling would reduce storage at deep trie nodes but would need careful testing against

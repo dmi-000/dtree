@@ -1053,7 +1053,8 @@ applied inline during database cracking.
 
 ### Current status: disabled
 
-`#define NOELIDECOLUMN` at store.h:355 makes all four operators return their input
+`#define NOELIDECOLUMN` (top of path.h since 2026-12-20; before that it was at store.h:355,
+after path.h was included, so path.h's four operators were NOT disabled: store.h §49) makes all four operators return their input
 unchanged and skips the split-time erasure. The conditional is `#ifndef NOELIDECOLUMN`
 throughout.
 

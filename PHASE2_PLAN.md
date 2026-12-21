@@ -455,7 +455,7 @@ call sites:
   visit the same rows. Also confirmed the `#ifndef NOELIDECOLUMN`
   column-elision code inside that same block (and the one further down) is
   dead under this build (`NOELIDECOLUMN` is `#define`d near the top of
-  store.h) — so the *only* thing being skipped, under the flags this repo
+  store.h; **corrected 2026-12-20: that held for store.h only — path.h had already been compiled with elision ON, see §49**) — so the *only* thing being skipped, under the flags this repo
   actually builds with, is the shape optimization, never a correctness path.
   The `ki.stack().size()` path-adjustment (:1352-1359) genuinely does
   collapse as the plan anticipated: `p` is already the leaf's full path, and

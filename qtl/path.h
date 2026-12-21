@@ -1,4 +1,15 @@
 #pragma once
+// Column elision (dropping the columns a path pins to one value from the rows
+// stored under it) is OFF. The searches read stored rows as they are, so a
+// stored row that lost a column makes later predicates read shifted columns.
+// This has to be defined before anything below is compiled: store.h used to
+// define it AFTER including this file, which left elision on in the functions
+// here and off everywhere else. Define ELIDECOLUMN to turn it on.
+#ifndef ELIDECOLUMN
+#ifndef NOELIDECOLUMN
+#define NOELIDECOLUMN
+#endif
+#endif
 #include "interval.h"
 #include "out.h"
 #include "tree.h"

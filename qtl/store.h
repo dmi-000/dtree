@@ -33,7 +33,7 @@ template<typename T>
   }
 #endif
 namespace qtl {
-#define NOELIDECOLUMN
+// NOELIDECOLUMN: defined in path.h, before it is first used
 //class path;
 
 // Phase2 C1: per-query traversal counters (ARCH §6/F10d observability).
@@ -3621,6 +3621,99 @@ using namespace lex::literals;
       qtl::store::root.clear();
       assert(f48 == 0);
       std::cerr << "§48 byte sequence test PASSED (" << want.size() << " rows)\n";
+    }
+
+    // §49 a front end that keeps rows a set looks each row up (equality on every
+    // column) before inserting it. Those lookups split the index on single values,
+    // and later range queries must still find every row. Reported by another user
+    // of the library: wrong answers, then a stack overflow. Compared with a plain
+    // scan; a column a row lacks makes a predicate unknown, which never matches.
+    {
+      using Key = std::string;
+      using Row = std::vector<Key>;
+      auto num = [](double d){ // an order-preserving key: 0x20, then the double's bits
+        uint64_t b; std::memcpy(&b, &d, 8);
+        b = (b>>63) ? ~b : (b | (1ULL<<63));
+        Key k = "\x20";
+        for( int i=7; i>=0; --i ){ k += (char)((b>>(8*i))&0xff); }
+        while( k.size()>1 && k.back()=='\0' ){ k.pop_back(); }
+        return k;
+      };
+      auto txt = [](const std::string &t){ return "\x40"+t; };
+      struct Q { qtl::expr e; std::function<int(const Row&)> f; }; // f: 0 false, 1 unknown, 2 true
+      auto col = [](int i){ return qtl::expr(qtl::op::column, std::to_string(i)); };
+      auto cmp = [&](int c, int op, const Key &k){
+        qtl::expr e = op==0 ? col(c)<k : op==1 ? col(c)<=k : op==2 ? col(c)>k : op==3 ? col(c)>=k : op==4 ? col(c)==k : col(c)!=k;
+        return Q{e, [=](const Row &r){
+          if( (int)r.size()<=c ){ return 1; }
+          const Key &v = r[c];
+          return (int)(op==0 ? v<k : op==1 ? v<=k : op==2 ? v>k : op==3 ? v>=k : op==4 ? v==k : v!=k) * 2;
+        }};
+      };
+      auto AND = [](Q a, Q b){ return Q{qtl::expr(qtl::op::logical_and,{a.e,b.e}), [=](const Row &r){ return std::min(a.f(r),b.f(r)); }}; };
+      auto OR  = [](Q a, Q b){ return Q{qtl::expr(qtl::op::logical_or,{a.e,b.e}),  [=](const Row &r){ return std::max(a.f(r),b.f(r)); }}; };
+      auto NOT = [](Q a){ return Q{qtl::expr(qtl::op::complement,{a.e}), [=](const Row &r){ return 2-a.f(r); }}; };
+      auto between = [&](int c, const Key &lo, const Key &hi){ return AND(cmp(c,3,lo), cmp(c,0,hi)); };
+
+      const std::vector<lex::scalar> all;
+      int f49 = 0;
+      auto asrow = [](const Row &r){ qtl::row x; for( auto const &k : r ){ x.push_back(lex::scalar(k)); } return x; };
+      auto asvec = [](const qtl::row &r){ Row x; for( auto const &c : r ){ x.push_back((Key)c); } return x; };
+      // insert like a set, looking the row up first
+      auto insert = [&](qtl::store &st, std::set<Row> &truth, const Row &r){
+        qtl::expr look = col(0)==r[0];
+        for( size_t i=1; i<r.size(); ++i ){ look = qtl::expr(qtl::op::logical_and,{look, col(i)==r[i]}); }
+        bool have = false;
+        for( auto x : st[all][look] ){ have = have || asvec(x)==r; }
+        if( !have ){ st[all] = asrow(r); truth.insert(r); }
+      };
+      auto check = [&](qtl::store &st, const std::set<Row> &truth, const Q &q, const char *what){
+        std::set<Row> got, want;
+        for( auto x : st[all][q.e] ){ got.insert(asvec(x)); }
+        for( auto const &r : truth ){ if( q.f(r)==2 ){ want.insert(r); } }
+        if( got!=want ){ ++f49; std::cerr << "§49 FAIL " << what << ": " << got.size() << " rows, expected " << want.size() << "\n"; }
+      };
+      const Key NUL = "";
+      { // the three reported cases, in order
+        qtl::store::root.clear(); qtl::store st; std::set<Row> truth;
+        for( Row r : std::vector<Row>{{num(-1),txt("ab"),num(0)},{txt("ab"),txt("ab")},{NUL,txt("c")},{txt(""),txt("ab"),num(1.5)},{txt("")},{txt(""),num(-1),txt("")},{txt(""),num(-1)}} ){ insert(st,truth,r); }
+        check(st,truth,between(1,"\x20",num(1)),"case 1");
+        qtl::store::root.clear(); truth.clear();
+        for( Row r : std::vector<Row>{{num(-1),num(0.5),txt("ab")},{num(1.5),num(0.5)},{txt(""),NUL,txt("c")},{txt("ab"),txt("")},{num(-1),txt(""),num(-1)},{num(-1)},{NUL,NUL,num(-1)},{num(-1),txt("")},{num(-1),NUL,num(-1)}} ){ insert(st,truth,r); }
+        check(st,truth,OR(OR(between(2,"\x20",num(1)),between(2,"\x20",num(2))),between(2,num(2),"\x21")),"case 2");
+        qtl::store::root.clear(); truth.clear();
+        for( Row r : std::vector<Row>{{num(-1),num(0),txt("")},{txt(""),txt(""),txt("")},{num(1),txt("ab"),txt("")},{txt("ab")},{num(-1)},{num(-1),num(2.5)},{NUL,num(1.5)},{num(-1),num(-1),txt("ab")},{num(-1),num(-1)}} ){ insert(st,truth,r); }
+        check(st,truth,AND(OR(OR(between(1,"\x20",num(1)),cmp(1,2,num(1))),between(1,"\x40",txt("ab"))),between(2,"\x40",txt("ab"))),"case 3, query 1");
+        insert(st,truth,{num(-1),num(-1),num(1.5)});
+        check(st,truth,AND(OR(cmp(1,1,num(1)),cmp(1,3,num(0))),OR(cmp(1,0,num(1.5)),cmp(1,2,num(1.5)))),"case 3, query 2");
+        check(st,truth,between(0,"\x20",num(0)),"case 3, query 3");
+        qtl::store::root.clear();
+      }
+      { // random tables and queries, as the reporter did
+        std::mt19937 g(2026);
+        const std::vector<Key> pool{NUL,num(-1),num(0),num(0.5),num(1),num(1.5),num(2),num(2.5),txt(""),txt("a"),txt("ab"),txt("b"),txt("c")};
+        auto atom = [&](){ return cmp(g()%3, g()%6, pool[g()%pool.size()]); };
+        std::function<Q(int)> any = [&](int d){
+          if( d==0 || g()%3==0 ){ return atom(); }
+          switch( g()%3 ){
+          case 0: return AND(any(d-1),any(d-1));
+          case 1: return OR(any(d-1),any(d-1));
+          default: return NOT(any(d-1));
+          }
+        };
+        for( int trial=0; trial<80 && f49<5; ++trial ){
+          qtl::store::root.clear(); qtl::store st; std::set<Row> truth;
+          const int rows = 5 + g()%80;
+          for( int n=0; n<rows; ++n ){
+            Row r(1+g()%3); for( auto &k : r ){ k = pool[g()%pool.size()]; }
+            insert(st,truth,r);
+          }
+          for( int q=0; q<6; ++q ){ check(st,truth,any(3),("random trial "+std::to_string(trial)).c_str()); }
+        }
+        qtl::store::root.clear();
+      }
+      assert(f49 == 0);
+      std::cerr << "§49 lookup-then-insert test PASSED\n";
     }
 
     exit(0);
