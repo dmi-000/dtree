@@ -99,6 +99,10 @@ public:
   // The adaptive-splitting scheme that would use it is not yet complete.
   static inline std::map<path,std::optional<std::vector<splits>>,path::lexicographical_less> confluence;
 
+// Legacy iterator engine (kv, section, kve, stack, lattice::iterator, split(ki...)).
+// Superseded by route() + search_vertex/search_leaf/split_leaf; kept only so it still
+// compiles on request: define DTREE_LEGACY_ITERATOR. Nothing outside this fence uses it.
+#ifdef DTREE_LEGACY_ITERATOR
 #define BASE_T std::pair<path, std::shared_ptr<vertex>>
   class kv : public BASE_T , public std::enable_shared_from_this<kv> {
     using base_t = BASE_T;
@@ -284,6 +288,7 @@ public:
       }
     }; // end class section::iterator
   }; // end class section
+#endif // DTREE_LEGACY_ITERATOR
 
   //#define BASE_T std::map<path, std::shared_ptr<vertex>,path::lexicographical_less,questrel::shared_memory_allocator<std::map<path,std::shared_ptr<vertex>>::value_type>>
 // add a filter to a handle's predicate: both must hold
@@ -373,6 +378,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     }
 #endif
 
+#ifdef DTREE_LEGACY_ITERATOR
 #if 1
 #  define BASE_T std::tuple<std::shared_ptr<kv>, path::requirements>
     class kve : public BASE_T {
@@ -1068,6 +1074,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
         return os;
       }
     }; // end class lattice::iterator;
+#endif // DTREE_LEGACY_ITERATOR
     //#endif
 
     operator lex_t()const{
@@ -1283,6 +1290,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   //       return partcount(i,p,f,std::array<boundary_t,2>{{{s,infi},{s,supre}}});
   //     }
 
+#ifdef DTREE_LEGACY_ITERATOR
   static std::optional<boundary_t> choosesplit(int i, const lattice::iterator &ki, const std::set<boundary_t> &B){
     TRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << i << "," << ki.stack().predicate.expr()->stringify() << "," << B << ")" << "\n"; );
     std::optional<boundary_t> ret;
@@ -1535,6 +1543,35 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   // look the path up fresh afterward simply see the new interior structure
   // (and, since a split only partitions the leaf's own rows into two
   // disjoint children, they see the same total rows either way).
+#endif // DTREE_LEGACY_ITERATOR
+
+  // route: the one place that decides which leaf a row belongs to. Insert, delete
+  // and split_leaf all use it, so they cannot disagree. Starting at the root, at
+  // each interior vertex take the column d that search_vertex iterates (choose()),
+  // and the child interval whose upper boundary lies above the row's value in that
+  // column. A row too short to have column d, or below the first boundary, goes to
+  // the lowest child: this is the same rule split_leaf partitions by
+  // (below(): a short row, or one under the boundary, is the lower child).
+  // Returns the leaf's path; creates the empty root leaf if the store has none.
+  static bool below(const row &rw, int d, const boundary_t &bnd){ return (int)rw.size() <= d || rw[d] < bnd; }
+  static path route(const lattice &l, const row &r){
+    path p;
+    for(;;){
+      auto v = l[p];                        // creates an empty leaf at a missing root
+      if( v->is_leaf() ){ return p; }
+      auto d = choose(v->divs());
+      const auto &sp = v->divs()[d];
+      auto it = sp.begin();
+      auto chosen = *it;
+      for( ; it != nullptr; ++it ){
+        chosen = *it;
+        auto up = it.u();
+        if( below(r, d, up) ){ break; }
+      }
+      p = p + segment(d, chosen);
+    }
+  }
+
   static void split_leaf(const lattice &l, const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const sample<row> &pass, const sample<row> &fail){
     TRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << p << ")\n"; )
     constexpr int threshhold = 2; // mirrors split(ki)'s threshhold, store.h ~1294 above
@@ -1547,7 +1584,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
         auto bnd = std::get<1>(b);
         auto v   = (*(l.m))[p];
         auto r   = v->log();
-        auto rp  = std::partition(r.begin(), r.end(), [bnd, i](const row &rw){ return rw.size()<=i || rw[i] < bnd; });
+        auto rp  = std::partition(r.begin(), r.end(), [bnd, i](const row &rw){ return below(rw, i, bnd); });
         auto r0  = rows(r.begin(), rp);
         auto r1  = rows(rp, r.end());
         root[p + segment(i, interval({}, bnd))] = std::make_shared<vertex>(r0);
@@ -1720,31 +1757,22 @@ ld: symbol(s) not found for architecture x86_64
 	  /*NO*/TRACE(std::cerr << "l->size()=" << l->size() << '\n';)
 	return;
       }
-      auto p = lattice::iterator(predicate,true);
-       NOTRACE(std::cerr << "root:" << root << "\n";);
-       NOTRACE(std::cerr << "v " << v << " p.path() " << p.path() << "\n";);
-       NOTRACE(std::cerr << "*p.v()" << *p.v() << "\n";);
-       NOTRACE(std::cerr << "v%p.path() " << (prefix() + v) % p.path() << "\n";);
-       assert(p.v()->is_leaf());
-       NOTRACE(std::cerr << "std::get<0>(*p.v()):" << std::get<0>(*p.v()) << "\n";);
-       std::get<0>(*p.v()).push_back((prefix() + v) % p.path());
-       NOTRACE(std::cerr << "std::get<0>(*p.v()):" << std::get<0>(*p.v()) << "\n";);
-       NOTRACE(std::cerr << "*p.v()" << *p.v() << "\n";);
-       NOTRACE(std::cerr << "root:" << root << "\n";);
+      // the leaf is found by route(), the same function split_leaf partitions by
+      auto full = prefix() + v;
+      auto pth  = route(root, full);
+      auto leaf = root[pth];
+      assert(leaf->is_leaf());
+      std::get<0>(*leaf).push_back(full % pth);
      }
 
      void operator=(const std::nullptr_t &n){
-      auto p = lattice::iterator(predicate,true);
-      NOTRACE(std::cerr << __PRETTY_FUNCTION__ << '\n'; )
-       assert(p.v()->is_leaf());
-      NOTRACE( std::cerr << *p.v() << '\n'; )
-      auto d=(prefix()) % p.path();
-      NOTRACE( std::cerr <<  prefix() << " % " << p.path()<< "=" << d << "\n"; );
-      auto v= std::get<0>(*p.v());
+      auto pth  = route(root, prefix());
+      auto leaf = root[pth];
+      assert(leaf->is_leaf());
+      auto d = prefix() % pth;
+      auto v = std::get<0>(*leaf);
       v.erase(std::remove(v.begin(),v.end(),d),v.end());
-      NOTRACE( std::cerr << *p.v() << '\n'; )
-      std::get<0>(*p.v())=v;
-      NOTRACE( std::cerr << *p.v() << '\n'; )
+      std::get<0>(*leaf)=v;
      }
      class iterator:public
      #if 0
@@ -2112,7 +2140,9 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
 }; // end namespace qtl
 #ifndef NDEBUG
 /// Explicitly instantiate any STL stuff you need in order to debug
+#ifdef DTREE_LEGACY_ITERATOR
 template class std::vector<qtl::store::lattice::kve::iterator>; // stack
+#endif
 template class std::vector<lex::scalar>; // row
 //__attribute__(used)
 #endif

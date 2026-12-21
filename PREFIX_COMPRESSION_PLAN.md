@@ -220,6 +220,10 @@ identically).
    unused `lval` variants) is kept, inside `#ifdef DTREE_LEGACY_ITERATOR` (off by
    default), so it still compiles on request. No change in behaviour. *Gate:* all
    existing tests, including §37-§49, with the macro off, and a build with it on.
+   *Done 2026-12-21:* `store::route(lattice,row)` (with `below()`, the one lower-child rule) is
+   used by insert, delete and `split_leaf`; the old engine sits behind `DTREE_LEGACY_ITERATOR`
+   (compiles and passes store test with it on). Compatibility check: `tools/bench/compat.cpp`,
+   files written by the previous commit and this one are byte-identical and read identically.
 2. **Blocks, empty prefixes, new file format.** Add `block`, `row_cursor` and the
    `intvec` callback; make `search_leaf` stop copying leaves; save and load blocks
    directly. Every prefix is `""`, so query behaviour is identical and only memory,
