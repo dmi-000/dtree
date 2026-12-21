@@ -10,6 +10,7 @@
 // PREFIX_COMPRESSION_PLAN.md, sections 3 and 6); phase 4 fills them in.
 #include "row.h"
 #include "container.h"
+#include <memory>
 #include <utility>
 
 namespace qtl {
@@ -19,17 +20,20 @@ class row_cursor {
 public:
   using lex_t = row::lex_t;
   explicit row_cursor(lex_t r) : r_(std::move(r)) {}
-  // the row as the engine and the evaluator see it
+  // The row as the engine and the evaluator see it. A scalar read out of the bytes only
+  // views them (lex::string(string_view) does not copy), so each one is copied into a
+  // scalar that owns its bytes: the row must outlive the block, the cursor and a split.
+  static lex::scalar own(const lex::scalar &viewed){ return lex::scalar(lex::string(viewed)); }
   row expand() const {
     row ret;
-    for( auto it = r_.begin(), e = r_.end(); it != e; ++it ){ ret.push_back(*it); }
+    for( auto it = r_.begin(), e = r_.end(); it != e; ++it ){ ret.push_back(own(*it)); }
     return ret;
   }
   // the i'th column; a row with fewer columns has none
   std::optional<lex::scalar> column(std::size_t i) const {
     std::size_t n = 0;
     for( auto it = r_.begin(), e = r_.end(); it != e; ++it, ++n ){
-      if( n == i ){ return lex::scalar(*it); }
+      if( n == i ){ return own(*it); }
     }
     return std::nullopt;
   }
@@ -46,21 +50,23 @@ private:
 class block {
 public:
   using lex_t = rows::lex_t;
-  block() = default;
-  explicit block(const rows &rs){ for( auto const &r : rs ){ insert(r); } }
+  // The bytes are shared between copies and cloned by the first writer. A query takes a
+  // copy of the block (a pointer) and reads it while the store is free to insert or erase.
+  block() : p_(std::make_shared<lex_t>()) {}
+  explicit block(const rows &rs) : block() { for( auto const &r : rs ){ insert(r); } }
   // adopt serialised bytes (a loaded leaf); counts the rows once
-  explicit block(lex_t bytes) : bytes_(std::move(bytes)) {
-    for( auto it = bytes_.begin(), e = bytes_.end(); it != e; ++it ){ ++n_; }
+  explicit block(lex_t bytes) : p_(std::make_shared<lex_t>(std::move(bytes))) {
+    for( auto it = p_->begin(), e = p_->end(); it != e; ++it ){ ++n_; }
   }
 
   std::size_t size() const { return n_; }
   bool empty() const { return n_ == 0; }
-  const lex_t &bytes() const { return bytes_; }
+  const lex_t &bytes() const { return *p_; }
 
   void insert(const row &r){
     row::lex_t l;
     for( auto const &x : r ){ l.push_back(x); }
-    bytes_.push_back(l);
+    own().push_back(l);
     ++n_;
   }
 
@@ -71,7 +77,7 @@ public:
     for( auto c : *this ){
       if( c.expand() == r ){ ++gone; } else { keep.push_back(c.bytes()); }
     }
-    if( gone ){ bytes_ = std::move(keep); n_ -= gone; }
+    if( gone ){ p_ = std::make_shared<lex_t>(std::move(keep)); n_ -= gone; }
     return gone;
   }
 
@@ -85,8 +91,8 @@ public:
   private:
     inner i_;
   };
-  const_iterator begin() const { return const_iterator(bytes_.begin()); }
-  const_iterator end()   const { return const_iterator(bytes_.end()); }
+  const_iterator begin() const { return const_iterator(p_->begin()); }
+  const_iterator end()   const { return const_iterator(p_->end()); }
 
   rows expand() const {
     rows ret;
@@ -108,8 +114,9 @@ public:
   }
 
 private:
-  void append(const row::lex_t &r){ bytes_.push_back(r); ++n_; }
-  lex_t bytes_;
+  void append(const row::lex_t &r){ own().push_back(r); ++n_; }
+  lex_t &own(){ if( p_.use_count() > 1 ){ p_ = std::make_shared<lex_t>(*p_); } return *p_; }
+  std::shared_ptr<lex_t> p_;
   std::size_t n_ = 0;
 };
 
@@ -165,6 +172,14 @@ int main(){
     expect("split total", lo.size() + hi.size() == b.size());
     for( auto cur : lo ){ expect("lo side", rule(cur.expand())); }
     for( auto cur : hi ){ expect("hi side", !rule(cur.expand())); } }
+  // rows read out of a block stay valid after the block is gone or changed (run under ASan)
+  { std::vector<row> kept; std::optional<lex::scalar> col;
+    { block d(rs); for( auto cur : d ){ kept.push_back(cur.expand()); } col = (*d.begin()).column(0);
+      d.erase(rs[1]); d.insert(row{S("later")}); }
+    std::vector<char*> junk; for( int k = 0; k < 2000; ++k ){ junk.push_back(new char[64]); std::fill(junk.back(), junk.back()+64, 'Z'); }
+    bool same = kept.size() == rs.size() && std::equal(kept.begin(), kept.end(), rs.begin());
+    expect("rows outlive block", same && col && *col == rs[0][0]);
+    for( auto j : junk ){ delete[] j; } }
   // empty block
   { block e; expect("empty", e.empty() && e.expand().empty() && e.begin().operator!=(e.end()) == false); }
   if( bad ){ std::cerr << "block tests FAILED: " << bad << "\n"; return 1; }

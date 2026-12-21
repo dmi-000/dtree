@@ -100,8 +100,10 @@ public:
   static inline std::map<path,std::optional<std::vector<splits>>,path::lexicographical_less> confluence;
 
 // Legacy iterator engine (kv, section, kve, stack, lattice::iterator, split(ki...)).
-// Superseded by route() + search_vertex/search_leaf/split_leaf; kept only so it still
-// compiles on request: define DTREE_LEGACY_ITERATOR. Nothing outside this fence uses it.
+// Superseded by route() + search_vertex/search_leaf/split_leaf. Kept for reference only:
+// it compiled with -DDTREE_LEGACY_ITERATOR until a leaf became a block (it takes
+// pointers to a leaf's `rows`, which no longer exist) and is NOT maintained since.
+// Nothing outside this fence uses it.
 #ifdef DTREE_LEGACY_ITERATOR
 #define BASE_T std::pair<path, std::shared_ptr<vertex>>
   class kv : public BASE_T , public std::enable_shared_from_this<kv> {
@@ -1583,12 +1585,9 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
       if( auto b = partcount(i, pass, fail, x); std::get<0>(b) > 0 ){
         auto bnd = std::get<1>(b);
         auto v   = (*(l.m))[p];
-        auto r   = v->log();
-        auto rp  = std::partition(r.begin(), r.end(), [bnd, i](const row &rw){ return below(rw, i, bnd); });
-        auto r0  = rows(r.begin(), rp);
-        auto r1  = rows(rp, r.end());
-        root[p + segment(i, interval({}, bnd))] = std::make_shared<vertex>(r0);
-        root[p + segment(i, interval(bnd, {}))] = std::make_shared<vertex>(r1);
+        auto [r0, r1] = v->leaf().split([bnd, i](const row &rw){ return below(rw, i, bnd); });
+        root[p + segment(i, interval({}, bnd))] = std::make_shared<vertex>(std::move(r0));
+        root[p + segment(i, interval(bnd, {}))] = std::make_shared<vertex>(std::move(r1));
         auto nv = std::vector<splits>(i + 1);
         nv[i]   = { {}, { bnd } };
         TRACE( std::cerr << "split_leaf: root[" << p << "] -> interior on column " << i << " at boundary " << bnd << "\n"; )
@@ -1762,7 +1761,7 @@ ld: symbol(s) not found for architecture x86_64
       auto pth  = route(root, full);
       auto leaf = root[pth];
       assert(leaf->is_leaf());
-      std::get<0>(*leaf).push_back(full % pth);
+      leaf->leaf().insert(full % pth);
      }
 
      void operator=(const std::nullptr_t &n){
@@ -1770,9 +1769,7 @@ ld: symbol(s) not found for architecture x86_64
       auto leaf = root[pth];
       assert(leaf->is_leaf());
       auto d = prefix() % pth;
-      auto v = std::get<0>(*leaf);
-      v.erase(std::remove(v.begin(),v.end(),d),v.end());
-      std::get<0>(*leaf)=v;
+      leaf->leaf().erase(d);
      }
      class iterator:public
      #if 0
@@ -2107,9 +2104,10 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   static recursive_generator<qtl::row> search_leaf(const lattice &l, path p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
     TRACE(std::cerr << __PRETTY_FUNCTION__ << "(" << p << ") " << __LINE__ << '\n'; )
       auto v = (*(l.m))[p];
-      auto r = v->log();
+      auto blk = v->leaf();   // shares the leaf's bytes; an insert during the query clones them
       sample<row> pass, fail;
-      for( auto i:r ){
+      for( auto cur : blk ){
+	row i = cur.expand();
 	TRACE(std::cerr << "i = " << i << "\n"; );
 	//	TRACE(std::cerr << "path(),i) = " << (path(),i) << "\n"; );
 	++traversal_stats::leaf_rows_evaluated;

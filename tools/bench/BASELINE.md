@@ -47,3 +47,24 @@ category columns. Numeric columns save almost nothing.
 
 Set `DTREE_PY_PATH` to compare with another implementation of the statement language,
 `IMPLS=c++O2` to run only the C++ build. `build/` is not tracked.
+
+## After phase 2, step 2 (leaves are blocks), 2026-12-21
+
+Same data, machine and command (`IMPLS=c++O2 python3 tools/bench/bench.py 200000 3`). A
+single run, so timings carry the usual ~10% noise. Rows are still expanded to
+`qtl::row` one at a time to be evaluated; nothing reads columns lazily yet.
+
+| | baseline | blocks |
+|---|---|---|
+| load 200,000 rows and save | 3.5 s, 389 MB | 5.6 s, 120 MB |
+| saved file | 9,061,520 | 9,061,520 (same size) |
+| open the saved file | 2.7 s, 655 MB | 2.9 s, 90 MB |
+| 12 queries, first time | 20.4 s total | 47.3 s total |
+| the same 12, each further run | 6.1 s | 15.0 s |
+| peak memory while querying | 1.4 GB / 655 MB | 91-165 MB |
+| file after the queries are saved | 9,075,210 | 9,075,213 |
+
+Memory fell about 7x on open and about 9x while querying; the file is unchanged in size.
+Queries are about 2.3x slower: every row visited is rebuilt as scalars (160 bytes each)
+from the bytes. That is the cost the plan named (section 8, "Evaluation cost"); the next
+steps (evaluate through column callbacks, no copy of the row for rows that fail) target it.

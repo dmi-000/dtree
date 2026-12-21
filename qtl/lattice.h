@@ -3,6 +3,7 @@
 #include "out.h"
 #include "row.h"
 #include "path.h"
+#include "block.h"
 namespace qtl {
 
 using boundary_t = interval::b_t;
@@ -330,16 +331,21 @@ inline std::ostream &operator<<(std::ostream &os, const facets &o){
   return os;
 }
 
-#define BASE_T std::variant<rows, std::vector<splits>>
+#define BASE_T std::variant<block, std::vector<splits>>
 class vertex : public BASE_T {
   using base_t = BASE_T;
 #undef BASE_T
 public:
   using base_t::base_t;
-  auto log() const {
-    return std::get<0>(*(base_t *)this);
+  vertex(const rows &r) : base_t(block(r)) {}
+  // a leaf's rows, expanded (a copy; the engine reads leaf() instead)
+  rows log() const {
+    return std::get<0>(*(const base_t *)this).expand();
   }
-  auto &log(){
+  const block &leaf() const {
+    return std::get<0>(*(const base_t *)this);
+  }
+  block &leaf(){
     return std::get<0>(*(base_t *)this);
   }
   auto divs() const {
@@ -365,20 +371,8 @@ public:
           NOTRACE( std::cerr << "{lv,lr}:" << lv << "," << lr << "}" << '\n'; )
           std::vector<splits::lex_t> v = lv;
           if( v.size()==0  ){
-            decltype(lr)::std_t ls = lr;
-            rows r;
-            for( auto x:ls ){
-               NOTRACE( std::cerr << '(' << qtl::type_name<decltype(x)>() << ')' << x << '\n'; )
-               NOTRACE( std::cerr << qtl::type_name<decltype(r[0])>() << '\n'; )
-               NOTRACE( std::cerr << qtl::type_name<decltype(r)::value_type>() << '\n'; )
-               NOTRACE( std::cerr << qtl::type_name<decltype(x)::std_t>() << '\n'; )
-               decltype(x)::std_t sx=x;
-               NOTRACE( std::cerr << '(' << qtl::type_name<decltype(sx)>() << ')' << x << '\n'; )
-               r.push_back(sx);
-            }
-            NOTRACE( std::cerr << "r:" << r << '\n'; )
-            *this=r;
-            NOTRACE( std::cerr << "log():" << log() << '\n'; )
+            // the leaf's bytes are adopted as they are: no row is built
+            *this=block(lr);
           }else{
             NOTRACE(std::cerr << "v:" << v << '\n';  )
             std::vector<splits> ss;
@@ -408,8 +402,7 @@ public:
     }
     rows::lex_t r;
     if( (*this).index()==0 ){
-      r=log();
-      NOTRACE( std::cerr << r << "=" << log() << "\n"; )
+      r=leaf().bytes();
     };
     return {sl,r};
   }
@@ -429,10 +422,11 @@ public:
   static inline std::ostream &write(std::ostream &os, const vertex &t, int indent = 0){
     switch(t.index()){
     case 0: {
-      if( std::get<0>(*(base_t *)&t).size()<10 ){
-        os << std::get<0>(*(base_t *)&t);
+      auto rs = t.log();
+      if( rs.size()<10 ){
+        os << rs;
       }else{
-        os << "{" << std::get<0>(*(base_t *)&t).front() << " ... /* " << std::get<0>(*(base_t *)&t).size() << " */ ... " <<  std::get<0>(*(base_t *)&t).back() << "}";
+        os << "{" << rs.front() << " ... /* " << rs.size() << " */ ... " <<  rs.back() << "}";
       }
     };break;
     case 1: {
