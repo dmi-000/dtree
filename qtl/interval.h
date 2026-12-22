@@ -394,6 +394,56 @@ namespace qtl{
     // wrapped round to x<0 || x>=3 (store.h section 50). Arithmetic on such a range is
     // answered with the universal interval, which contains every possible result.
     bool unbounded()const{ return l().value().empty() || u().value().empty(); }
+    // The projective infinity as a value: the point whose value is the pole. (The universal
+    // interval is the pole with both ends equal; the point differs in the end's sign.)
+    static basic_interval infinity(){ return basic_interval(S()); }
+    bool is_inf_point()const{ return l().value().empty() && u().value().empty() && l().ma() < u().ma(); }
+    // does the range contain the point at infinity? Ranges with one unbounded end do not
+    // ("x::x stands in for actual values"); a range that wraps through infinity does.
+    bool contains_inf()const{ return is_inf_point() || is_universal() || (!unbounded() && bipole()); }
+    bool contains_zero()const{
+      static const S zero=(S)0;
+      if( is_inf_point() ){ return false; }
+      if( is_universal() ){ return true; }
+      if( !unbounded() ){ return contains0(); }
+      // one unbounded end, answered conservatively at the boundary value itself
+      if( l().value().empty() ){ return !(u().value()<zero); }   // (-inf,u)
+      return !(zero<l().value());                                // [l,+inf)
+    }
+    bool is_zero_point()const{ static const S zero=(S)0; return is_point(zero); }
+    // x*y and x/y when an operand is the infinity or the divisor is 0. The rules (decided by
+    // the owner, 2026-12-22): inf+-inf, inf*0 and inf/inf are the universal range; inf with
+    // anything else is inf; x/inf is 0; x/0 is inf unless x contains 0, then universal. A range that
+    // contains inf counts as containing both inf and the values it spans.
+    bool special_add(const basic_interval &b, basic_interval &out)const{
+      if( !is_inf_point() && !b.is_inf_point() ){ return false; }
+      if( is_inf_point() && b.is_inf_point() ){ out=basic_interval(); return true; }
+      const basic_interval &o=is_inf_point()?b:*this;
+      out=o.contains_inf()?basic_interval():infinity();
+      return true;
+    }
+    bool special_mul(const basic_interval &b, basic_interval &out)const{
+      if( !is_inf_point() && !b.is_inf_point() ){ return false; }
+      if( is_inf_point() && b.is_inf_point() ){ out=infinity(); return true; }
+      const basic_interval &o=is_inf_point()?b:*this;
+      out=o.contains_zero()?basic_interval():infinity();
+      return true;
+    }
+    bool special_div(const basic_interval &b, basic_interval &out)const{
+      if( b.is_inf_point() ){                                    // x/inf
+        out=contains_inf()?basic_interval():basic_interval(S((S)0));
+        return true;
+      }
+      if( is_inf_point() ){                                      // inf/x
+        out=b.contains_inf()?basic_interval():infinity();
+        return true;
+      }
+      if( b.is_zero_point() ){                                   // x/0
+        out=contains_zero()?basic_interval():infinity();
+        return true;
+      }
+      return false;
+    }
     bool bipole()const{
       if( !o ){ (this)->o=!( is_connected() ) ; }
        return 
@@ -571,6 +621,7 @@ namespace qtl{
      NOTRACE(  std::cout << __PRETTY_FUNCTION__ << "(" << *this << ")" <<  std::endl; )
      NOTRACE(  std::cout << "(" << -u() << ", " << -l() <<  std::endl; )
      NOTRACE(  std::cout << "return " << basic_interval(-u(),-l()) <<std::endl; )
+      if( is_inf_point() || is_universal() ){ return *this; }
       return basic_interval(-u(),-l());
     }
     std::ostream& write( std::ostream& os=std::cout )const{
@@ -666,6 +717,7 @@ namespace qtl{
     }
    basic_interval operator+(const basic_interval &b)const{
     NOTRACE( std::cout << __PRETTY_FUNCTION__ << "(" << *this << ", " << r << ")" << std::endl; )      
+    { basic_interval sp; if( special_add(b,sp) ){ return sp; } }
     if( unbounded() || b.unbounded() ){ return basic_interval(); }
     if( !bipole() && !b.bipole() ){
 	basic_interval ret={b_<supre>(l()+b.l()),
@@ -783,9 +835,10 @@ bool contains0()const{
   return bipole()?( (sign)l()<=sign(0) || sign(0)<=(sign)u() )
                  :( (sign)l()<=sign(0) && sign(0)<=(sign)u() );
 }
-#define X(o,d0,d1)					    \
+#define X(o,d0,d1,special)				    \
    basic_interval operator o(const basic_interval &B)const{ \
      NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << *this << ", " << B << ")" << '\n'; ) \
+     { basic_interval sp_; if( special(B,sp_) ){ return sp_; } } \
      if( unbounded() || B.unbounded() ){ return basic_interval(); } \
      d0; \
      if( a.bipole() || B.bipole() d1 ){				     \
@@ -847,12 +900,12 @@ bool contains0()const{
 
 #define a (*this)
 #define b B
-   X(*,,)
+   X(*,,,special_mul)
 #undef b
 
 #if 1
 
-  X(/,auto b=basic_interval(B.u().value(),-B.u().ma(),B.l().value(),-B.l().ma());/**/NOTRACE( std::cout << b << "=!" << B << '\n');,^((sign)b.u() < (sign)b.l()))
+  X(/,auto b=basic_interval(B.u().value(),-B.u().ma(),B.l().value(),-B.l().ma());/**/NOTRACE( std::cout << b << "=!" << B << '\n');,^((sign)b.u() < (sign)b.l()),special_div)
 #endif
 #undef a
 #undef X

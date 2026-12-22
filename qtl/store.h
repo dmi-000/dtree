@@ -3802,6 +3802,53 @@ using namespace lex::literals;
       std::cerr << "§50 arithmetic soundness test PASSED\n";
     }
 
+    // §51 arithmetic with the point at infinity (spec 5.2, rules stated by the owner 2026-12-22):
+    // inf+inf, inf-inf, inf*0 and inf/inf are the universal range; inf with anything else is
+    // inf; x/inf is 0; x/0 is inf unless x contains 0, then universal.
+    {
+      using namespace qtl;
+      using bt = interval::b_t;
+      const interval inf = interval::infinity(), all = interval();
+      auto num = [](int v){ return interval(lex::scalar(v)); };
+      auto rng = [](int a, int b){ return interval(lex::scalar(a), lex::scalar(b)); };
+      auto is_inf  = [&](const interval &i){ return i.is_inf_point() && !i.is_universal(); };
+      auto is_all  = [&](const interval &i){ return i.is_universal() && !i.is_inf_point(); };
+      auto is_zero = [&](const interval &i){ return i.is_zero_point(); };
+      int f51 = 0;
+      auto expect = [&](const char *what, bool ok){ if( !ok ){ ++f51; std::cerr << "§51 FAIL " << what << "\n"; } };
+      expect("inf is not universal", is_inf(inf) && is_all(all) && !is_inf(all) && !is_all(inf));
+      expect("inf+inf", is_all(inf+inf));
+      expect("inf-inf", is_all(inf-inf));
+      expect("inf+3",   is_inf(inf+num(3)));   expect("3+inf", is_inf(num(3)+inf));
+      expect("inf-3",   is_inf(inf-num(3)));   expect("3-inf", is_inf(num(3)-inf));
+      expect("inf+range", is_inf(inf+rng(1,5)));
+      expect("inf+universal", is_all(inf+all));
+      expect("inf*0",   is_all(inf*num(0)));   expect("0*inf", is_all(num(0)*inf));
+      expect("inf*3",   is_inf(inf*num(3)));   expect("3*inf", is_inf(num(3)*inf));
+      expect("inf*-3",  is_inf(inf*num(-3)));
+      expect("inf*inf", is_inf(inf*inf));
+      expect("inf*range without 0", is_inf(inf*rng(1,5)));
+      expect("inf*range with 0",    is_all(inf*rng(-1,5)));
+      expect("inf/inf", is_all(inf/inf));
+      expect("inf/3",   is_inf(inf/num(3)));
+      expect("3/inf",   is_zero(num(3)/inf));  expect("0/inf", is_zero(num(0)/inf));
+      expect("universal/inf", is_all(all/inf));
+      expect("1/0",     is_inf(num(1)/num(0)));
+      expect("-1/0",    is_inf(num(-1)/num(0)));
+      expect("(1..2)/0", is_inf(rng(1,2)/num(0)));
+      expect("0/0",     is_all(num(0)/num(0)));
+      expect("(-1..1)/0", is_all(rng(-1,1)/num(0)));
+      expect("(1/0)+1", is_inf((num(1)/num(0))+num(1)));
+      expect("1/(1/0)", is_zero(num(1)/(num(1)/num(0))));
+      expect("-inf is inf", is_inf(-inf));
+      // finite arithmetic is unchanged
+      expect("2+3", (num(2)+num(3)).is_point(lex::scalar(5)));
+      expect("2*3", (num(2)*num(3)).is_point(lex::scalar(6)));
+      expect("6/3", (num(6)/num(3)).is_point(lex::scalar(2)));
+      assert(f51 == 0);
+      std::cerr << "§51 arithmetic with the point at infinity PASSED\n";
+    }
+
     exit(0);
   }
 #endif

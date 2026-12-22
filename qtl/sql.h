@@ -639,8 +639,11 @@ static void statement_tests(){
   // a row holds single values: a wider range is refused, a one-point range is its value
   run({"INSERT INTO s6 VALUES 5<x::x<9;"});
   run({"INSERT INTO s6 VALUES 'a', x::x<9;"});
-  run({"INSERT INTO s6 VALUES 1/0;"});
   expect("ranges are not stored", run({"SELECT * FROM s6;"}), "_s", 0);
+  // 1/0 is the point at infinity, which the range code writes as the empty value: a single
+  // value, so it is stored as that (the same bytes as the empty string)
+  run({"INSERT INTO s6 VALUES 1/0;"});
+  expect("1/0 is a value, not a range", run({"SELECT * FROM s6;"}), "_s", 1);
   run({"INSERT INTO s7 VALUES x::x=='one';"});
   run({"INSERT INTO s7 VALUES '';"});
   expect("a point is stored", run({"SELECT * FROM s7;"}), "\"one\"", 1);
