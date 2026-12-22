@@ -1584,10 +1584,19 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
       if( i<(int)p.size() && p[i].is_point() ){ continue; } // already pinned by an ancestor split
       if( auto b = partcount(i, pass, fail, x); std::get<0>(b) > 0 ){
         auto bnd = std::get<1>(b);
+        // A boundary outside this leaf's range on the column splits nothing: one child's path
+        // would equal p, root[p] would then be overwritten by an interior vertex that lists
+        // itself as a child, and the next search would recurse until the stack ended (store.h
+        // section 52). Try the next candidate instead.
+        const path k0 = p + segment(i, interval({}, bnd)), k1 = p + segment(i, interval(bnd, {}));
+        {
+          path::lexicographical_less lt;
+          if( (!lt(k0,p) && !lt(p,k0)) || (!lt(k1,p) && !lt(p,k1)) ){ continue; }
+        }
         auto v   = (*(l.m))[p];
         auto [r0, r1] = v->leaf().split([bnd, i](const row &rw){ return below(rw, i, bnd); });
-        root[p + segment(i, interval({}, bnd))] = std::make_shared<vertex>(std::move(r0));
-        root[p + segment(i, interval(bnd, {}))] = std::make_shared<vertex>(std::move(r1));
+        root[k0] = std::make_shared<vertex>(std::move(r0));
+        root[k1] = std::make_shared<vertex>(std::move(r1));
         auto nv = std::vector<splits>(i + 1);
         nv[i]   = { {}, { bnd } };
         TRACE( std::cerr << "split_leaf: root[" << p << "] -> interior on column " << i << " at boundary " << bnd << "\n"; )
@@ -3847,6 +3856,108 @@ using namespace lex::literals;
       expect("6/3", (num(6)/num(3)).is_point(lex::scalar(2)));
       assert(f51 == 0);
       std::cerr << "§51 arithmetic with the point at infinity PASSED\n";
+    }
+
+    // §52 a split whose boundary lies outside the leaf's own range on that column is not a
+    // split: the lower child's path equals the parent's, root[p] is overwritten by an interior
+    // vertex that lists itself as a child, and the next search recurses until the stack ends.
+    // Found by Chris's randomized test (2026-12-22): nine rows, then a query combining
+    // col0 < 1 OR col0 > 1 with col0 > 1.5 crashed. Rows hold order-preserving byte keys (null is
+    // the empty string, text is "\x40"+text, a number is "\x20" and the double's bytes with the sign
+    // bit flipped, trailing zeros dropped). Each case is compared with a plain scan, Kleene logic.
+    {
+      using namespace qtl;
+      auto kn = [](double d){ uint64_t u; std::memcpy(&u,&d,8); u ^= 0x8000000000000000ULL; std::string k(1,'\x20');
+        for( int b=7;b>=0;--b ){ k.push_back((char)((u>>(8*b))&0xff)); } while( k.size()>1 && k.back()==0 ){ k.pop_back(); } return k; };
+      auto kt = [](const std::string &t){ return "\x40"+t; };
+      using Row = std::vector<std::string>;
+      // an atom: lo <= column c < hi; a row without column c is unknown
+      struct Atom { int c; std::string lo, hi; };
+      struct Q { std::vector<std::vector<Atom>> or_of_and; };            // OR of ANDs of atoms
+      auto col = [](int i){ return expr(op::column, std::to_string(i)); };
+      auto lit = [](const std::string &v){ return expr(op::lit, v); };
+      auto atom_expr = [&](const Atom &a){ return col(a.c) >= lit(a.lo) && col(a.c) < lit(a.hi); };
+      auto atom_val = [](const Atom &a, const Row &r)->int{ // 0 F, 1 U, 2 T
+        if( (int)r.size() <= a.c ){ return 1; }
+        return (r[a.c] >= a.lo && r[a.c] < a.hi) ? 2 : 0; };
+      auto and3 = [](int x,int y){ return std::min(x,y); };
+      auto or3  = [](int x,int y){ return std::max(x,y); };
+      auto run = [&](const std::vector<Row> &rows, const std::vector<std::vector<std::vector<Atom>>> &queries, const char *what)->int{
+        store DB; store::root.clear();
+        std::vector<Row> inserted;                                       // what the lookup below lets in
+        for( auto &r : rows ){
+          bool known=false;                                              // a stored row equal to r on every column of r
+          for( auto &e : inserted ){ if( e.size()>=r.size() && std::equal(r.begin(), r.end(), e.begin()) ){ known=true; break; } }
+          if( !known ){ inserted.push_back(r); }
+          std::optional<expr> e;                                         // look the row up first, as a set
+          for( size_t i=0;i<r.size();++i ){ auto c = (col(i) == lit(r[i])); e = e ? (*e && c) : c; }
+          int found=0; if( e ){ for( auto x : DB[*e] ){ (void)x; ++found; } }
+          qtl::row rr; for( auto &k : r ){ rr.push_back(lex::scalar(k)); }
+          if( !found ){ DB[qtl::row()] = rr; }
+        }
+        std::set<Row> uniq(inserted.begin(), inserted.end());
+        int bad=0;
+        for( auto &q : queries ){
+          std::optional<expr> e;
+          for( auto &conj : q ){
+            std::optional<expr> a;
+            for( auto &at : conj ){ auto x = atom_expr(at); a = a ? (*a && x) : x; }
+            e = e ? (*e || *a) : *a;
+          }
+          std::set<Row> got, want;
+          for( auto x : DB[*e] ){ Row r; for( auto &c : x ){ r.push_back(lex::string::_string(lex::string(c))); } got.insert(r); }
+          for( auto &r : uniq ){
+            int t = 0;
+            for( auto &conj : q ){ int a = 2; for( auto &at : conj ){ a = and3(a, atom_val(at,r)); } t = or3(t,a); }
+            if( t==2 ){ want.insert(r); }
+          }
+          if( got != want ){ ++bad; std::cerr << "§52 FAIL " << what << ": " << got.size() << " rows, expected " << want.size() << "\n"; }
+        }
+        return bad;
+      };
+      int f52 = 0;
+      // the reduced case
+      {
+        std::vector<Row> rows{ {kt("a")}, {kn(0)}, {kn(2),kt("c")}, {kn(2.5)}, {kt("")}, {kn(1)}, {kn(1),"",kn(1.5)}, {kt(""),kt("c"),kn(-1)}, {kn(1),kn(0.5)} };
+        auto below = [&](int c,double v){ return Atom{c, "\x20", kn(v)}; };
+        auto above = [&](int c,double v){ return Atom{c, kn(v)+std::string(1,'\0'), "\x21"}; }; // col > key(v), written as >= key(v)+"\0"
+        std::vector<std::vector<std::vector<Atom>>> qs{
+          { {below(0,1.5)}, {above(0,1.5)} },
+          { {below(1,1)}, {above(1,1)} },
+          { {below(0,1)}, {above(0,1)}, {Atom{1,"\x40",kt("c")}} },
+          { {below(0,1), above(0,1.5)}, {above(0,1), above(0,1.5)} },   // (<1 OR >1) AND >1.5, distributed
+        };
+        f52 += run(rows, qs, "reduced case");
+      }
+      // random tables and queries over the same values
+      {
+        std::mt19937_64 rng(52);
+        std::vector<std::string> vals{ "", kn(-1), kn(0), kn(0.5), kn(1), kn(1.5), kn(2), kn(2.5), kt(""), kt("a"), kt("ab"), kt("b"), kt("c") };
+        const double nums[] = {-1,0,0.5,1,1.5,2,2.5};
+        const char *txt[] = {"","a","ab","b","c"};
+        for( int trial=0; trial<400; ++trial ){
+          std::vector<Row> rows; int n = 1 + rng()%12;
+          for( int i=0;i<n;++i ){ Row r; int w = 1 + rng()%3; for( int c=0;c<w;++c ){ r.push_back(vals[rng()%vals.size()]); } rows.push_back(r); }
+          std::vector<std::vector<std::vector<Atom>>> qs;
+          for( int j=0;j<6;++j ){
+            std::vector<std::vector<Atom>> disj; int nd = 1 + rng()%3;
+            for( int d=0; d<nd; ++d ){
+              std::vector<Atom> conj; int na = 1 + rng()%3;
+              for( int a=0;a<na;++a ){
+                int c = rng()%3; int kind = rng()%4; double v = nums[rng()%7]; std::string t = txt[rng()%5];
+                conj.push_back( kind==0 ? Atom{c,"\x20",kn(v)} : kind==1 ? Atom{c,kn(v)+std::string(1,'\0'),"\x21"}
+                              : kind==2 ? Atom{c,"\x40",kt(t)} : Atom{c,kt(t)+std::string(1,'\0'),"\x41"} );
+              }
+              disj.push_back(conj);
+            }
+            qs.push_back(disj);
+          }
+          f52 += run(rows, qs, "random trial");
+          if( f52 > 5 ){ break; }
+        }
+      }
+      assert(f52 == 0);
+      std::cerr << "§52 degenerate split test PASSED\n";
     }
 
     exit(0);
