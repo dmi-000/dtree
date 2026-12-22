@@ -68,3 +68,41 @@ Memory fell about 7x on open and about 9x while querying; the file is unchanged 
 Queries are about 2.3x slower: every row visited is rebuilt as scalars (160 bytes each)
 from the bytes. That is the cost the plan named (section 8, "Evaluation cost"); the next
 steps (evaluate through column callbacks, no copy of the row for rows that fail) target it.
+
+## Step 3 tried and dropped; number parsing fixed, 2026-12-21
+
+**Evaluating through column callbacks was slower, so it was reverted.** An `intvec` built
+from callbacks (only the columns an expression names are read from the bytes) plus a
+sample that builds a failing row only if it is kept. Run alone, same data, back to back
+(seconds for one full query, including 2.9 s start-up; lower is better):
+
+| query | blocks, rows expanded | callbacks |
+|---|---|---|
+| x range | 6.2-6.5 | 6.4-6.6 |
+| regex MATCH | 4.5 | 5.0-5.2 |
+| arithmetic | 5.1 | 6.3 |
+
+Reading a column walks the row from its start and builds a scalar for each step, and the
+callbacks are `std::function`s, so two or three columns cost more than expanding the
+whole row once. A cheaper cursor (offsets found once, no scalar per skipped column) was not tried.
+
+**Where the time was.** Profiling (`/usr/bin/sample`) showed most of every query in
+`std::regex`, not in blocks: each comparison result is turned into an interval with
+`number(int)`, which formats a double and parses it back in `number::sem(string)`, and that
+function ran three regular expressions (hex/octal/binary prefixes, `inf`) on every call. They can
+only match text starting with `0x`, `0o`, `0b` or `inf` (after a sign), so `sem(string)`
+now skips them otherwise. Test: `number.h` `overflow_tests`; with the skip forced off the test fails.
+
+Blocks plus this fix, same command as above (one run):
+
+| | baseline | blocks (step 2) | blocks + number fix |
+|---|---|---|---|
+| load and save | 3.5 s, 389 MB | 5.6 s, 120 MB | 4.0 s, 120 MB |
+| open the saved file | 2.7 s, 655 MB | 2.9 s, 90 MB | 2.9 s, 90 MB |
+| 12 queries, first time | 20.4 s | 47.3 s | 35.5 s |
+| the same 12, each further run | 6.1 s | 15.0 s | 10.2 s |
+| peak memory while querying | 1.4 GB / 655 MB | 91-165 MB | 90-149 MB |
+
+Not measured: the baseline code with the number fix. It would also be faster than 20.4 s,
+so the 35.5 s is not a like-for-like slowdown figure. That run (checkout `676496a`, apply the
+same change to `number.h`) is the fair comparison for the cost of blocks.

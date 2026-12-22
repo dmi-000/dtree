@@ -177,6 +177,12 @@ public:
 // end define NUM_0
   sem( const std::string d="" ){
     NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << d << ")" << std::endl; )
+    // All three patterns below start (after an optional sign) with 0x, 0o, 0b or inf, so an
+    // ordinary decimal never matches: skip them. This runs for every number built from a
+    // double, which is every comparison result.
+    const char *q=d.c_str(); if( *q=='-' || *q=='+' ){ ++q; }
+    const bool special = (q[0]=='0' && q[1] && std::strchr("xXoObB",q[1])) || q[0]=='i' || q[0]=='I';
+    if( special ){
     static const std::regex num_0("^[-+]?" NUM_0,std::regex::optimize);
     std::smatch sm;
       static const std::regex infinity("^([-+]?)inf(inity)?$",std::regex::optimize|std::regex::icase);
@@ -211,6 +217,7 @@ public:
            m="1"s;
       }
       return;
+    }
     }
     m.reserve(d.length());
     e=-1;
@@ -1056,6 +1063,13 @@ static void overflow_tests(){
   for( const char *t : {"9.999e6144","-9.999e6144","1e6144","-1","0","1"} ){
     expect(t, back(bytes(lex::number(t)))==lex::number::sem(t));
   }
+  // the text forms that need the regular expressions, with and without a sign, next to
+  // decimals that must not reach them (sem(string) skips the patterns unless the text
+  // starts with 0x, 0o, 0b or inf)
+  const std::pair<const char*,const char*> same[]={{"0b101","5"},{"-0B11","-3"},{"+0o17","15"},{"0O7","7"},{"0x1f","31"},
+    {"-0XFF","-255"},{"INF","inf"},{"+Inf","inf"},{"-iNfInItY","-inf"},{"007","7"},{"+5","5"},{"-3.5e2","-350"},
+    {"0.5","5e-1"},{"0","0"},{".25","25e-2"},{"1'000","1000"}};
+  for( auto &p : same ){ expect(p.first, bytes(lex::number(p.first))==bytes(lex::number(p.second))); }
   expect("order", bytes(lex::number("-inf"))<bytes(lex::number("-9.999e6144")) && bytes(lex::number("9.999e6144"))<bytes(lex::number("inf")));
   assert(failures==0);
   std::cerr << "overflow tests PASSED\n";
