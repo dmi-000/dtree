@@ -106,3 +106,18 @@ Blocks plus this fix, same command as above (one run):
 Not measured: the baseline code with the number fix. It would also be faster than 20.4 s,
 so the 35.5 s is not a like-for-like slowdown figure. That run (checkout `676496a`, apply the
 same change to `number.h`) is the fair comparison for the cost of blocks.
+
+## Cheaper truth values and whole-number parsing, 2026-12-21
+
+`interval(kleen::F)` reuses one zero instead of formatting and parsing two, and
+`sem(double)` builds the digits of a whole number below 1e15 directly. Differential test
+in `number.h` `overflow_tests` against the text route (about 20,000 values; fails if the
+fast path is off by one).
+
+One run: "each further run" total 6.2 s (baseline 6.1 s, blocks 15.0 s, blocks + parsing
+fix 10.2 s); all 12 queries run twice in one process, with the save: 24.4 s (39.5 s before this change).
+Peak memory 90-156 MB. **The "first time" column of this run is unreliable:** it is the
+time minus a start-up measured in a separate run, and the start-up came out 3.64 s here
+(2.9 s earlier), which made five of the twelve negative. Compare the "further run" and the
+all-in-one-process times; do not quote 9.9 s as a first-run total. A fair first-run figure
+needs the start-up taken inside the same process, which the harness does not yet do.

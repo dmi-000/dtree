@@ -15,6 +15,7 @@
 #include <boost/multiprecision/cpp_dec_float.hpp>
 #include <algorithm>
 #include <cstring>
+#include <random>
 #include <cmath>
 #include <array>
 #include <iomanip>
@@ -261,6 +262,14 @@ public:
 	  s=f<0?-1:1; e=std::numeric_limits<number>::max_exponent10+1; m="1"s;
 	  return;
         }
+      // A whole number below 1e15 has at most 15 digits, which the text form below carries
+      // exactly, so build the digits directly (the text route formats, then parses them back).
+      if( f==std::floor(f) && std::fabs(f)<1e15 ){
+        if( f==0 ){ s=0; e=0; m.clear(); return; }
+        const std::string t=std::to_string((long long)std::fabs(f));
+        *this=sem(f<0?-1:1,(int)t.size()-1,t);
+        return;
+      }
       constexpr auto mantdigits = std::numeric_limits<FloatingType>::max_digits10;
       constexpr auto exp = std::numeric_limits<FloatingType>::max_exponent10;
       constexpr auto expdigits=exp<10?1:exp<100?2:exp<1000?3:exp<10000?4:10;
@@ -1070,6 +1079,16 @@ static void overflow_tests(){
     {"-0XFF","-255"},{"INF","inf"},{"+Inf","inf"},{"-iNfInItY","-inf"},{"007","7"},{"+5","5"},{"-3.5e2","-350"},
     {"0.5","5e-1"},{"0","0"},{".25","25e-2"},{"1'000","1000"}};
   for( auto &p : same ){ expect(p.first, bytes(lex::number(p.first))==bytes(lex::number(p.second))); }
+  // sem(double) builds whole numbers directly; it must agree with the text route it replaced
+  auto via_text=[](double d){ char c[40]; snprintf(c,sizeof(c),"%.*e",std::numeric_limits<double>::max_digits10-2,d); return lex::number::sem(std::string(c)); };
+  std::vector<double> ds{0,-0.0,1,-1,2,9,10,11,99,100,101,1000,12345,-12345,999999999999999,-999999999999999,1e14,1e14+1,
+    999999999999998,100000000000000,5e14,0.5,-0.5,1.5,1e15,1e16,123456789012345678.0,1e-5,3.14159};
+  for( double p=1; p<1e15; p*=10 ){ ds.push_back(p); ds.push_back(-p); ds.push_back(p-1); ds.push_back(p+1); ds.push_back(2*p); ds.push_back(7*p); }
+  std::mt19937_64 rng(5);
+  for( int i=0;i<20000;++i ){ ds.push_back((double)(long long)(rng()>>(11+rng()%50))*(rng()&1?1:-1)); }
+  int differ=0;
+  for( double d : ds ){ auto a=lex::number::sem(d), b=via_text(d); if( !(a==b) ){ if( !differ++ ){ std::cerr << "sem(double) differs from text route at " << d << "\n"; } } }
+  expect("sem(double) equals the text route", differ==0);
   expect("order", bytes(lex::number("-inf"))<bytes(lex::number("-9.999e6144")) && bytes(lex::number("9.999e6144"))<bytes(lex::number("inf")));
   assert(failures==0);
   std::cerr << "overflow tests PASSED\n";

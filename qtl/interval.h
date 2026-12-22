@@ -422,8 +422,9 @@ namespace qtl{
 	*this=nullptr;
       }
       if( k==kleen::F ){
-        u().value()=(S)0;
-        l().value()=(S)0;
+        static const S zero=(S)0;   // built once: (S)0 formats a double and parses it back
+        u().value()=zero;
+        l().value()=zero;
       }
       if( k!=kleen::T ){
       }
