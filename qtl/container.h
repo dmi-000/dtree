@@ -1,4 +1,5 @@
 #pragma once
+#include <random>
 #include "out.h"
 #include "string.h"
 #include "optional"
@@ -444,6 +445,33 @@ class vector:public string{
    static_for_impl(t, std::forward<Func>(f), std::make_index_sequence<sizeof...(T)>{});
  }
 
+ // The byte scanner that replaced the regular expression in lex::string's iterator must stop at
+ // the same places. Compared on random strings drawn from the bytes that matter to the pattern.
+ static int skip_scan_differential(){
+   std::mt19937_64 rng(3);
+   int bad=0; long cases=0, found=0;
+   for( int d : {1,0,-1,-2,-5,-124,-125,-126,-250,-251,-400} ){
+     const lex::eof_re &re=lex::string::iterator::skipeof(d);
+     const unsigned char interesting[]={0,1,1,1,2,3,(unsigned char)re.c,(unsigned char)(re.c-1),(unsigned char)(re.c+1),0x7e,0x7f,0x41,0xff};
+     for( int n=0; n<40000; ++n ){
+       std::string buf(rng()%26,'\0');
+       for( auto &b : buf ){ b=(char)interesting[rng()%sizeof(interesting)]; }
+       // sometimes plant a well-formed ending so that the matching branches are exercised
+       if( rng()%2 ){ buf.insert(rng()%(buf.size()+1), std::string(1,'\0')+std::string(re.r,'\1')+std::string(1,(char)(rng()%3==0?re.c:rng()%(re.c+1)))); }
+       std::string_view sv(buf);
+       lex::string::const_iterator a, b;
+       a.P()=b.P()=sv.begin(); a.E()=b.E()=sv.end(); a.c=b.c=0;
+       auto ra=(a+=re);                                  // the scanner
+       auto rb=(b+=static_cast<const std::regex &>(re)); // the regular expression
+       ++cases; if( rb!=sv.end() ){ ++found; }
+       if( ra!=rb || a.P()!=b.P() || a.E()!=b.E() || a.c!=b.c ){
+         if( bad++<3 ){ std::cerr << "skip scan differs at d=" << d << " on " << qtl::visible(buf) << "\n"; }
+       }
+     }
+   }
+   std::cerr << "skip scan differential: " << cases << " cases, " << found << " with an end found, " << bad << " differ\n";
+   return bad;
+ }
  int main()
  {
    auto t = std::make_tuple( 1, 22, 3, 4 );
@@ -684,6 +712,7 @@ os << qtl::type<decltype(t)>() << '{' /**/ << (typename std::remove_reference_t<
 };
 #if __INCLUDE_LEVEL__ + !defined __INCLUDE_LEVEL__ < 1+defined TEST_H
 int main( int argc, char *argv[] ){
+  if( lex::skip_scan_differential() ){ return 1; }
 if( argc!=1 && argv[1][0] != '<' ){
   std::cout << "0000\t\t\t----\n";
   std::cout << "00000000-000	0	00000-ñ	000000	000000-\n";

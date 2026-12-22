@@ -1,4 +1,5 @@
 #pragma once
+#include <cstring>
 #include "out.h"
 #include <string>
 #include <assert.h> 
@@ -196,6 +197,13 @@ template<auto f,int r=125 >
   }
 }; // end class constref<>
 
+  // The pattern that finds the end of an element, plus its two parameters, so that the
+  // iterator can find the same end by scanning the bytes (see _iterator::operator+=(eof_re)).
+  struct eof_re : std::regex {
+    int r;  // number of \x01 bytes after the NUL that mark this nesting depth
+    int c;  // the final byte (\x7e less the remainder) that ends an element
+    eof_re(const std::string &pattern, int r, int c) : std::regex(pattern, std::regex::optimize), r(r), c(c) {}
+  };
   static auto  make_skipeof_regex(int x){
     static auto _rv=[](int r,int c){
        static auto _x=[](int c){
@@ -207,7 +215,7 @@ template<auto f,int r=125 >
      int _r=std::max(0,x)/125;
      int _x='\x7e'-(x-125*_r);
      NOTRACE( std::cerr<<__PRETTY_FUNCTION__<<"("<<x<<")=rv(" << _r << "," << _x << ")="<<_rv(_r,_x)<<"\n"; )
-     return std::regex(_rv(_r,_x),std::regex::optimize);
+     return eof_re(_rv(_r,_x),_r,_x);
   };
   static constref<make_skipeof_regex> skipeof_regex;
  
@@ -693,12 +701,54 @@ public:
         return make_vector_helper(f, std::make_index_sequence<N>{});
       }
 #endif
-      static inline const std::regex e1=make_skipeof_regex(-1);
-      static constexpr const std::regex& skipeof(int d){
+      static inline const eof_re e1=make_skipeof_regex(-1);
+      static constexpr const eof_re& skipeof(int d){
        NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << d << ")" << std::endl; )
         if( d==1 ){ return e1; }
 	assert( d<=0 );
 	return *skipeof_regex.get(-d);
+      }
+        // The same search as operator+=(const std::regex&) with the pattern of make_skipeof_regex,
+        // without the regular-expression engine (which allocates on every call and was most of
+        // the time spent reading rows). Leftmost NUL that is followed by r bytes \x01 and then
+        // one of, in this order: the byte c (the end of this element), a run of \x01 and a
+        // byte other than \x01 (a deeper end), or any byte up to c (a shallower end).
+        // Tested against the regex in container.h's test (skip_scan_differential).
+        decltype(r.first) operator+=(const eof_re& re){
+	c=0;
+	std::string_view::iterator ret=P();
+	const char *s=(const char *)P();
+	const std::size_t n=E()-P();
+	const std::size_t reps=re.r;
+	const unsigned char last=(unsigned char)re.c;
+	std::size_t i=0, len=0;
+	bool found=false, group1=false;
+	while( i<n ){
+	  const void *z=std::memchr(s+i,0,n-i);
+	  if( !z ){ break; }
+	  i=(const char *)z-s;
+	  std::size_t j=i+1, k=0;
+	  while( k<reps && j<n && s[j]==1 ){ ++j; ++k; }
+	  if( k==reps && j<n ){
+	    const unsigned char x=(unsigned char)s[j];
+	    if( x==last ){ found=group1=true; len=j+1-i; break; }
+	    if( x==1 ){
+	      std::size_t q=j; while( q<n && s[q]==1 ){ ++q; }
+	      if( q<n ){ found=true; len=q+1-i; break; }
+	    }
+	    if( x<=last ){ found=true; len=j+1-i; break; }
+	  }
+	  ++i;
+	}
+	if( found ){
+	  P() += i+len;
+	  ret += i;
+	  if( !group1 ){ E()=P(); }
+	}else{
+	  ret=P()=E();
+	}
+	(*this)();
+	return ret;
       }
   //      decltype(p) operator+=(const std::regex& re){
         decltype(r.first) operator+=(const std::regex& re){

@@ -150,7 +150,7 @@ def main():
         startup[impl] = med(ts)
         print('%-7s %9.2f s   %6.0f MB' % (impl, med(ts), med(rs)))
 
-    print('\n== QUERIES   first = first run of the query in a new process (minus start-up);')
+    print('\n== QUERIES   first = first run of the query in a new process (minus a start-up measured in the same repetition);')
     print('   later = each further run in the same process ((4 runs - 1 run)/3);  MB = peak memory with 4 runs')
     print('%-24s %6s | %s' % ('query', 'rows', ' | '.join('%-26s' % i for i in IMPLS)))
     print('%-24s %6s | %s' % ('', '', ' | '.join('%8s %8s %7s' % ('first s', 'later s', 'MB') for _ in IMPLS)))
@@ -162,16 +162,20 @@ def main():
         s4 = os.path.join(WORK, 'q%d_4.sql' % qi); open(s4, 'w').write(sel * 4)
         results, cells = {}, []
         for impl in IMPLS:
-            t1, t4, m4 = [], [], []
+            t1, t4, m4, firsts, laters = [], [], [], [], []
             for r in range(REPS):
+                # start-up is measured again in every repetition, right before the query runs, and
+                # subtracted pairwise: a start-up measured once earlier drifts with the machine
+                d0, _, _ = run(impl, fresh(impl, base[impl]), empty, os.path.join(WORK, 'x.out'))
                 d1, _, rc1 = run(impl, fresh(impl, base[impl]), s1, os.path.join(WORK, 'o1_%s.out' % impl.strip()))
                 t1.append(d1)
                 d4, m, rc4 = run(impl, fresh(impl, base[impl]), s4, os.path.join(WORK, 'o4_%s.out' % impl.strip()))
                 t4.append(d4); m4.append(m)
+                firsts.append(d1 - d0); laters.append((d4 - d1) / 3)
             parse = ids_py if impl.startswith('py') else ids_cpp
             results[impl] = sorted(parse(os.path.join(WORK, 'o1_%s.out' % impl.strip())))
-            first = med(t1) - startup[impl]
-            later = (med(t4) - med(t1)) / 3
+            first = med(firsts)
+            later = med(laters)
             totals[impl][0] += first; totals[impl][1] += later
             cells.append('%8.2f %8.2f %7.0f' % (first, later, med(m4)))
         ref = results[next(iter(IMPLS))]

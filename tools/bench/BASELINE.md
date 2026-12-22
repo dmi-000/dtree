@@ -121,3 +121,38 @@ time minus a start-up measured in a separate run, and the start-up came out 3.64
 (2.9 s earlier), which made five of the twelve negative. Compare the "further run" and the
 all-in-one-process times; do not quote 9.9 s as a first-run total. A fair first-run figure
 needs the start-up taken inside the same process, which the harness does not yet do.
+
+## The regex in the byte iterator, and the fair comparison, 2026-12-21
+
+The 7x slowdown that was still left was one function. `lex::string::_iterator::operator+=(regex)`
+found the end of every element of an encoded value (every column of every row read from
+bytes, and every element read while loading) with `std::regex_search`: 64% of one profile
+was under `block::split` for this reason alone. It is now a hand-written scan with the
+same rules (`string.h`, `operator+=(const eof_re&)`); the regex stays as the reference.
+`container.h` runs a differential test of the two on 440,000 random byte strings (276,776
+with an end found, 0 differ); the test fails if the scan is wrong (checked with a mutation).
+
+Three trees built from the same `bench.py` (which now subtracts a start-up measured in the
+same repetition), run one after the other, 200,000 rows, `-O2`, one run each:
+
+| | original `676496a` | + number fixes and scan | blocks + the same fixes |
+|---|---|---|---|
+| load and save | 4.2 s, 657 MB | 3.6 s, 388 MB | 3.8 s, 115 MB |
+| open the saved file | 4.2 s, 657 MB | 0.29 s, 659 MB | 0.08 s, 90 MB |
+| 12 queries, first time | 25.6 s | 4.3 s | 3.7 s |
+| the same 12, each further run | 6.7 s | 1.15 s | 1.18 s |
+| all 12 twice in one process, with save | 24.4 s, 1356 MB | 3.6 s, 1420 MB | 3.8 s, 103 MB |
+| peak memory while querying | 1.4 GB / 659 MB | 1.4 GB / 659 MB | 90-155 MB |
+| saved file | 9,061,520 | 9,061,520 | 9,061,520 |
+
+So against the same code with the same fixes, blocks cost nothing measurable in time and
+use about 7x less memory at open and about 14x less while querying. Compared with the
+original, the three changes made everything 5-7x faster. (The earlier step 2 figure of "2.3x
+slower" was the regex in the iterator, not blocks, and the earlier "back to baseline" figure
+compared fixed blocks with an unfixed baseline.)
+
+Not run: a second repetition of any row of this table; the timings carry the usual ~10%.
+
+Profile after this (arithmetic query, repeated): no single hotspot. The largest items are
+`lex::number` copying (about 17% of samples), `snprintf` in `sem(double)` for values that are
+not whole numbers, and `lex::string` temporaries.
