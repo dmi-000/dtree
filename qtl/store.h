@@ -3744,6 +3744,64 @@ using namespace lex::literals;
       std::cerr << "§49 lookup-then-insert test PASSED\n";
     }
 
+    // §50 arithmetic over a RANGE is sound, including a range that runs to infinity. A leaf's
+    // range is a box of intervals; the engine rejects the leaf when the predicate evaluates to F
+    // over it. Before this test, (-inf,3)+0 was read as [0,3) and [3,+inf)+0 wrapped round to
+    // x<0 || x>=3, so such a leaf could be rejected (or accepted whole) wrongly. For every box,
+    // every integer point inside must agree with the verdict: F means no point satisfies the
+    // predicate, T means every point does. Boxes: bounded, (-inf,b), [a,+inf), everything.
+    {
+      using namespace qtl;
+      using bt = interval::b_t;
+      auto c0 = expr(op::column, std::string("0")), c1 = expr(op::column, std::string("1"));
+      auto lit = [](int v){ return expr(op::lit, interval(lex::scalar(v))); };
+      struct Case { const char *name; expr e; std::function<bool(long,long)> f; bool two; };
+      std::vector<Case> cases{
+        {"col < 3",         c0 < lit(3),                         [](long x,long){ return x<3; }, false},
+        {"col+0 < 3",       (c0 + lit(0)) < lit(3),              [](long x,long){ return x<3; }, false},
+        {"col+1 < 3",       (c0 + lit(1)) < lit(3),              [](long x,long){ return x+1<3; }, false},
+        {"col-1 < 2",       (c0 - lit(1)) < lit(2),              [](long x,long){ return x-1<2; }, false},
+        {"col*-2 < 3",      (c0 * lit(-2)) < lit(3),             [](long x,long){ return x*-2<3; }, false},
+        {"col*col < 10",    (c0 * c0) < lit(10),                 [](long x,long){ return x*x<10; }, false},
+        {"1-col < 0",       (lit(1) - c0) < lit(0),              [](long x,long){ return 1-x<0; }, false},
+        {"col*1000 < 3000", (c0 * lit(1000)) < lit(3000),        [](long x,long){ return x*1000<3000; }, false},
+        {"col1+col0*1000 < 3000", (c1 + c0 * lit(1000)) < lit(3000), [](long x,long y){ return y+x*1000<3000; }, true},
+      };
+      auto make = [&](int kind, int a, int b)->interval{
+        return kind==0 ? interval(lex::scalar(a),lex::scalar(b))
+             : kind==1 ? interval({}, bt(lex::scalar(b),infi))
+             : kind==2 ? interval(bt(lex::scalar(a),infi), {})
+             : interval();
+      };
+      int f50 = 0; long verdicts = 0, decided = 0;
+      for( auto &k : cases ){
+        optexpr<interval,intvec<lex::scalar>> oe(k.e);
+        // x ranges over -8..9 for one column; the two-column case uses x in 0..6 and y in 0..4500 in steps of 500
+        const int xlo = k.two ? 0 : -8, xhi = k.two ? 7 : 9;
+        for( int kx=0; kx<4; ++kx ) for( int a=xlo; a<=xhi; ++a ) for( int b=a+1; b<=xhi+1; ++b ){
+          if( (kx==3 && (a!=xlo || b!=a+1)) || (kx==1 && a!=xlo) || (kx==2 && b!=a+1) ){ continue; }
+          for( int ky=0; ky<(k.two?4:1); ++ky ) for( int c=0; c<=(k.two?4000:0); c+=500 ) for( int d=c+500; d<=(k.two?4500:500); d+=500 ){
+            if( k.two && ((ky==3 && (c!=0 || d!=500)) || (ky==1 && c!=0) || (ky==2 && d!=c+500)) ){ continue; }
+            std::vector<interval> iv{ make(kx,a,b) };
+            if( k.two ){ iv.push_back(make(ky,c,d)); }
+            auto verdict = oe.admits(intvec<lex::scalar>(iv));
+            // the integers inside, over a window that reaches past the failing cases
+            long x0 = (kx==0||kx==2) ? a : -60, x1 = (kx==0||kx==1) ? b : 60;
+            long y0 = !k.two ? 0 : (ky==0||ky==2) ? c : -2000, y1 = !k.two ? 1 : (ky==0||ky==1) ? d : 8000;
+            bool yes=false, no=false;
+            for( long x=x0;x<x1;++x ) for( long y=y0;y<y1;y+=(k.two?50:1) ){ (k.f(x,y)?yes:no)=true; }
+            ++verdicts;
+            if( verdict==kleen::F ){ ++decided; if( yes ){ ++f50; if( f50<=5 ) std::cerr << "§50 FAIL " << k.name << " said F, kinds " << kx << "," << ky << " a=" << a << " b=" << b << " c=" << c << " d=" << d << "\n"; } }
+            if( verdict==kleen::T ){ ++decided; if( no ){ ++f50; if( f50<=5 ) std::cerr << "§50 FAIL " << k.name << " said T, kinds " << kx << "," << ky << " a=" << a << " b=" << b << " c=" << c << " d=" << d << "\n"; } }
+          }
+        }
+      }
+      std::cerr << "§50 arithmetic over ranges: " << verdicts << " boxes, " << decided << " decided (F or T), " << f50 << " wrong\n";
+      assert(f50 == 0);
+      assert(decided > 100); // the test would pass trivially if every verdict were unknown
+      std::cerr << "§50 arithmetic soundness test PASSED\n";
+    }
+
     exit(0);
   }
 #endif

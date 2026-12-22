@@ -555,6 +555,20 @@ Row evaluation is unchanged. `hints()` now recurses through transparent
 operators (so through SQL NOT, and no longer through logical_not). §45 covers
 it and failed before the fix.
 
+**Cause found 2026-12-21 (correction to the paragraph above, which left it open).** The wrong
+rejections came from ranges that run to infinity, not from arithmetic in general: a leaf's
+range such as `(-inf, 3)` has an end with no value, and interval `+`, `*` and `/` read that
+empty value as the number 0, so `(-inf,3)+0` came out as `[0,3)` and `[3,+inf)+0` wrapped
+round to `x<0 || x>=3`. Over bounded ranges the same arithmetic is sound (swept: 1,260 boxes
+for the benchmark's `col3 + col6*1000 < 3000`, no wrong verdict). Fixed in `interval.h`
+(`unbounded()`: arithmetic with such an operand answers the universal interval, and the
+boundary operators return the pole instead of reading it as 0); store.h §50 sweeps nine
+expressions over bounded, below-unbounded, above-unbounded and universal boxes and fails
+on the old code. Arithmetic is still `opaque` in OP_TABLE: making it prune is a separate
+step (the index also has nothing to split such a predicate on, and a leaf with an
+unbounded end is answered "unknown", so it prunes less than a bounded one). Precision
+lost: `1/0+1` and similar now answer the universal interval instead of a wrong value.
+
 **Deviations from the spec above**: "not" means `complement`; `logical_not` is
 opaque because it does not negate (below). MATCH contributes no split hints, so
 a MATCH-only workload never splits; §45's pruned>0 relies on earlier

@@ -259,6 +259,8 @@ namespace qtl{
        return t.is_pole() || s<t.value() || ((sign)0<=t.ma() && s==t.value());
     }
     basic_boundary operator+(const basic_boundary &r)const{
+      // an end with no value is a pole (an unbounded end), not the number 0
+      if( value().empty() || r.value().empty() ){ return basic_boundary(); }
       NOTRACE( std::cout << __PRETTY_FUNCTION__ << "(" << *this << ", " << r << ")" << "<" << i << ">" << std::endl; )      
 #if 0
        return {(*this).value()+r.value(),((*this).ma()+r.ma())};   //error: chosen constructor is explicit in copy-initialization
@@ -269,6 +271,7 @@ namespace qtl{
     }
     basic_boundary operator*(const basic_boundary &b)const{
        #define a (*this)
+       if( a.value().empty() || b.value().empty() ){ return basic_boundary(); } // a pole, not 0
       /**/NOTRACE( std::cout << "\n" << __LINE__ << ":\n" 
       << __PRETTY_FUNCTION__ << "(" << *this << ", " << b << ")" << "<" << i << ">" << std::endl; )
       /**/NOTRACE( std::cout << a.value() << "*" << b.value() << "=" << a.value()*b.value() << std::endl; )
@@ -277,6 +280,7 @@ namespace qtl{
     }
     basic_boundary operator/(const basic_boundary &b)const{
        #define a (*this)
+       if( a.value().empty() || b.value().empty() ){ return basic_boundary(); } // a pole, not 0
        NOTRACE( std::cout << __PRETTY_FUNCTION__ << "(" << *this << ", " << b << ")" << std::endl; )      
        NOTRACE( std::cout << a.value() << "/" << b.value() << "=" << a.value()/b.value() << std::endl; )      
       if( b.value()==0 ){ 
@@ -385,6 +389,11 @@ namespace qtl{
     const b_t& u()const{ return std::get<1>(*this); } 
     b_t& l(){ return std::get<0>(*this); } 
     b_t& u(){ return std::get<1>(*this); } 
+    // An end with no value is the unbounded end of a range such as (-inf, 3). Arithmetic on
+    // the empty value read it as the number 0, so (-inf,3)+0 came out as [0,3) and [3,+inf)+0
+    // wrapped round to x<0 || x>=3 (store.h section 50). Arithmetic on such a range is
+    // answered with the universal interval, which contains every possible result.
+    bool unbounded()const{ return l().value().empty() || u().value().empty(); }
     bool bipole()const{
       if( !o ){ (this)->o=!( is_connected() ) ; }
        return 
@@ -657,6 +666,7 @@ namespace qtl{
     }
    basic_interval operator+(const basic_interval &b)const{
     NOTRACE( std::cout << __PRETTY_FUNCTION__ << "(" << *this << ", " << r << ")" << std::endl; )      
+    if( unbounded() || b.unbounded() ){ return basic_interval(); }
     if( !bipole() && !b.bipole() ){
 	basic_interval ret={b_<supre>(l()+b.l()),
                           b_<infi> (u()+b.u())};
@@ -776,6 +786,7 @@ bool contains0()const{
 #define X(o,d0,d1)					    \
    basic_interval operator o(const basic_interval &B)const{ \
      NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << *this << ", " << B << ")" << '\n'; ) \
+     if( unbounded() || B.unbounded() ){ return basic_interval(); } \
      d0; \
      if( a.bipole() || B.bipole() d1 ){				     \
        NOTRACE( std::cerr << ((sign)a.u()) << "<" << (sign)a.l() << " && " << (sign)b.u() << "<" <<  (sign)b.l() << '\n'; ) \
