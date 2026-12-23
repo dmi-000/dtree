@@ -3960,6 +3960,44 @@ using namespace lex::literals;
       std::cerr << "§52 degenerate split test PASSED\n";
     }
 
+    // §53 the empty value is both the empty string and, when arithmetic produces it, the projective
+    // infinity. A stored empty value (a column value, a literal) must keep string order: the least
+    // string, equal to itself. The infinity that arithmetic produces compares by position (owner,
+    // 2026-12-22): on the left of a comparison it is the lowest value, on the right the highest.
+    {
+      using namespace qtl;
+      const std::string v[3] = {"", "a", "b"};
+      const char *nm[3] = {"''", "'a'", "'b'"};
+      int f53 = 0;
+      auto expect = [&](const std::string &what, kleen got, bool want){
+        if( (got==kleen::T) != want || got==kleen::U ){ ++f53; std::cerr << "§53 FAIL " << what << "\n"; } };
+      for( int i=0;i<3;++i ) for( int j=0;j<3;++j ){
+        interval lhs{lex::scalar(v[i])}; interval rhs{lex::scalar(v[j])};
+        std::string p = std::string(nm[i]) + " op " + nm[j];
+        expect(p+" <",  (lhs<rhs),  v[i]<v[j]);   expect(p+" <=", (lhs<=rhs), v[i]<=v[j]);
+        expect(p+" >",  (lhs>rhs),  v[i]>v[j]);   expect(p+" >=", (lhs>=rhs), v[i]>=v[j]);
+        expect(p+" ==", (lhs==rhs), v[i]==v[j]);  expect(p+" !=", (lhs!=rhs), v[i]!=v[j]);
+      }
+      // infinity against a number, a range, a stored empty value and itself
+      const interval inf = interval::infinity();
+      interval one{lex::scalar(1)}; interval rg{lex::scalar(1),lex::scalar(5)}; interval emp{lex::scalar(std::string())};
+      for( const interval *o : {&one, &rg} ){
+        expect("inf < x",  (inf<*o),  true);  expect("x < inf",  (*o<inf),  true);
+        expect("inf <= x", (inf<=*o), true);  expect("x <= inf", (*o<=inf), true);
+        expect("inf > x",  (inf>*o),  false); expect("x > inf",  (*o>inf),  false);
+        expect("inf >= x", (inf>=*o), false); expect("x >= inf", (*o>=inf), false);
+        expect("inf == x", (inf==*o), false); expect("x == inf", (*o==inf), false);
+      }
+      expect("inf < inf",  (inf<inf),  true);  expect("inf <= inf", (inf<=inf), true);
+      expect("inf > inf",  (inf>inf),  false); expect("inf >= inf", (inf>=inf), false);
+      expect("inf == inf", (inf==inf), true);  expect("inf != inf", (inf!=inf), false);
+      // a stored empty value is not infinity
+      expect("'' is not inf", (emp==inf), false);
+      expect("'' < 'a' stays", (emp<interval{lex::scalar(std::string("a"))}), true);
+      assert(f53 == 0);
+      std::cerr << "§53 empty string and infinity PASSED\n";
+    }
+
     exit(0);
   }
 #endif

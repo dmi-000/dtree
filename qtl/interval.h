@@ -396,8 +396,14 @@ namespace qtl{
     bool unbounded()const{ return l().value().empty() || u().value().empty(); }
     // The projective infinity as a value: the point whose value is the pole. (The universal
     // interval is the pole with both ends equal; the point differs in the end's sign.)
-    static basic_interval infinity(){ return basic_interval(S()); }
-    bool is_inf_point()const{ return l().value().empty() && u().value().empty() && l().ma() < u().ma(); }
+    // The projective infinity, as the result of arithmetic (1/0, inf*2). Its value is the empty
+    // value, the same as the empty string, and an interval flag tells the two apart: the flag
+    // travels with the interval through copies, and no stored value or literal ever has it, so a
+    // stored empty value is never read as infinity (and keeps every behaviour it had). Infinity
+    // read back from a row is the empty string. The end signs cannot carry the difference: a
+    // boundary's copy constructor maps a sign of 0 to infi.
+    static basic_interval infinity(){ basic_interval r{S{}}; r.inf_=true; return r; }
+    bool is_inf_point()const{ return inf_ && l().value().empty() && u().value().empty() && l().ma() < u().ma(); }
     // does the range contain the point at infinity? Ranges with one unbounded end do not
     // ("x::x stands in for actual values"); a range that wraps through infinity does.
     bool contains_inf()const{ return is_inf_point() || is_universal() || (!unbounded() && bipole()); }
@@ -444,6 +450,7 @@ namespace qtl{
       }
       return false;
     }
+    bool inf_=false; // see infinity()
     bool bipole()const{
       if( !o ){ (this)->o=!( is_connected() ) ; }
        return 
@@ -575,6 +582,7 @@ namespace qtl{
   */
 #endif
     kleen operator<(const basic_interval &r)const{
+      if( is_inf_point() || r.is_inf_point() ){ return kleen::T; } // infinity: lowest on the left, highest on the right
       NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << *this << ", " << r << ')' << '\n'; ) // "f"_s, (  x::x <= "f"_s ))  // ("78"_s, ( "12"_s < x::x  ))
       if( !is_connected() || !r.is_connected() ){ return kleen::U; }
       NOTRACE( std::cerr << __LINE__ << '\n'; )
@@ -588,6 +596,7 @@ namespace qtl{
       return kleen::U;
     } 
     kleen operator>(const basic_interval &r)const{
+      if( is_inf_point() || r.is_inf_point() ){ return kleen::F; } // infinity: lowest on the left, highest on the right
      #if 1
       NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << *this << ", " << r << ')' << '\n'; )
       NOTRACE( std::cerr << "=" << (r < *this) << '\n'; )
@@ -601,12 +610,17 @@ namespace qtl{
      #endif
     } 
     kleen operator<=(const basic_interval &r)const{
+      if( is_inf_point() || r.is_inf_point() ){ return kleen::T; } // infinity: lowest on the left, highest on the right
       return !(*this>r);
     }
     kleen operator>=(const basic_interval &r)const{
+      if( is_inf_point() || r.is_inf_point() ){ return kleen::F; } // infinity: lowest on the left, highest on the right
       return !(*this<r);
     }
     kleen operator==(const basic_interval &r)const{
+      if( is_inf_point() && r.is_inf_point() ){ return kleen::T; }
+      if( is_inf_point() ){ return r.contains_inf() ? kleen::U : kleen::F; }
+      if( r.is_inf_point() ){ return contains_inf() ? kleen::U : kleen::F; }
       if( is_point() && r.is_point() && u().value() == r.u().value() ){ return kleen::T; }
       if( (*this<r)==kleen::T ){ return kleen::F; }
       if( (r<*this)==kleen::T ){ return kleen::F; }
