@@ -13,6 +13,7 @@
 // block_summary kept up to date; none of that is written to a file.
 #include "row.h"
 #include "container.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <unordered_set>
@@ -53,11 +54,18 @@ public:
     for( auto it = r_.begin(), e = r_.end(); it != e; ++it ){ ++n; }
     return n;
   }
-  // calls f(column, encoded bytes) for every column of the row, without expanding it
+  // calls f(column, encoded bytes) for every column of the row, without expanding it or copying the bytes:
+  // the view points into the block's buffer
   template<class F>
   void for_each_column(F f) const {
     std::size_t n = 0;
-    for( auto it = r_.begin(), e = r_.end(); it != e; ++it, ++n ){ f(n, lex::string::_string(lex::string(*it))); }
+    for( auto it = r_.begin(), e = r_.end(); it != e; ++it, ++n ){ const auto x = *it; f(n, std::string_view(x._this._this)); }
+  }
+  // the encoded bytes of column i (a view into the block's buffer), if the row has that column
+  std::optional<std::string_view> column_view(std::size_t i) const {
+    std::size_t n = 0;
+    for( auto it = r_.begin(), e = r_.end(); it != e; ++it, ++n ){ if( n == i ){ const auto x = *it; return std::string_view(x._this._this); } }
+    return std::nullopt;
   }
   const lex_t &bytes() const { return r_; }
 private:
@@ -103,10 +111,10 @@ struct block_summary {
     return r;
   }
   // takes one value of column c into the range
-  void note(std::size_t c, const std::string &v){
+  void note(std::size_t c, std::string_view v){
     if( lo.size() <= c ){ lo.resize(c+1); hi.resize(c+1); }
-    if( !lo[c] || v < *lo[c] ){ lo[c] = v; }
-    if( !hi[c] || v > *hi[c] ){ hi[c] = v; }
+    if( !lo[c] || v < std::string_view(*lo[c]) ){ lo[c] = std::string(v); }
+    if( !hi[c] || v > std::string_view(*hi[c]) ){ hi[c] = std::string(v); }
   }
 };
 
@@ -149,26 +157,34 @@ public:
   // the bytes as a lex_t that only views them; valid while the block is neither modified nor destroyed
   lex_t view() const { std::string_view sv(bytes_); return lex_t(sv); }
 
+  // Writes the row straight into the buffer: each column's bytes and its terminator, then the row's. No
+  // lex_t, no string and no scalar is built, so nothing is allocated except the buffer's own growth.
   void insert(const row &r){
-    row::lex_t l;
-    for( auto const &x : r ){ l.push_back(x); }
-    append(l, r);
+    encode_row(bytes_, r);
+    bytes_ += row_end();
+    ++n_;
+    ++summary_.count;
+    summary_.min_cols = std::min(summary_.min_cols, r.size());
+    for( std::size_t c=0;c<r.size();++c ){ summary_.note(c, std::string_view(r[c]._this._this)); }
     ++generation_;
   }
 
   // Removes every row equal to r; returns how many. Rows are compared as encoded bytes (no row is
   // expanded), and the survivors are moved down in place.
   std::size_t erase(const row &r){
-    const std::string key = element_of(r);
+    std::string key; encode_row(key, r);
     return erase_matching([&](std::string_view e){ return e == key; });
   }
   // Removes every row equal to any of rs, in one pass over the block (erasing them one by one is
   // quadratic). Returns how many rows went.
   std::size_t erase_rows(const std::vector<row> &rs){
-    std::vector<std::string> keys; keys.reserve(rs.size());
-    for( auto const &r : rs ){ keys.push_back(element_of(r)); }
-    std::unordered_set<std::string_view> set(keys.begin(), keys.end());
-    return erase_matching([&](std::string_view e){ return set.count(e) != 0; });
+    std::string buf;                                     // every key in one buffer, then sorted views of them
+    std::vector<std::pair<std::size_t,std::size_t>> spans; spans.reserve(rs.size());
+    for( auto const &r : rs ){ const std::size_t a = buf.size(); encode_row(buf, r); spans.emplace_back(a, buf.size() - a); }
+    std::vector<std::string_view> keys; keys.reserve(spans.size());
+    for( auto &sp : spans ){ keys.emplace_back(buf.data() + sp.first, sp.second); }
+    std::sort(keys.begin(), keys.end());
+    return erase_matching([&](std::string_view e){ return std::binary_search(keys.begin(), keys.end(), e); });
   }
 
   class const_iterator {
@@ -198,19 +214,36 @@ public:
   template<class F>
   std::pair<block, block> split(F lower) const {
     std::pair<block, block> ret;
-    for( auto c : *this ){
-      auto r = c.expand();
-      (lower(r) ? ret.first : ret.second).append(c.bytes(), r);
+    lex_t v = view();
+    for( auto it = v.begin(), e = v.end(); it != e; ++it ){
+      row_cursor c(*it);
+      (lower(c.expand()) ? ret.first : ret.second).append_framed(std::string_view(it.p, it.e1 - it.p), c);
+    }
+    return ret;
+  }
+  // The same, deciding by one column and expanding no row: lower(v) is asked about the column's value as a
+  // scalar that views the buffer; a row without the column goes to the first block (the router's rule).
+  template<class F>
+  std::pair<block, block> split_column(std::size_t column, F lower) const {
+    std::pair<block, block> ret;
+    lex_t v = view();
+    for( auto it = v.begin(), e = v.end(); it != e; ++it ){
+      row_cursor c(*it);
+      const auto bytes = c.column_view(column);
+      const bool low = !bytes || lower(lex::scalar(*bytes));
+      (low ? ret.first : ret.second).append_framed(std::string_view(it.p, it.e1 - it.p), c);
     }
     return ret;
   }
 
 private:
-  // a row as one element of the leaf: the bytes between the framing, as the iterators see them
-  static std::string element_of(const row &r){
-    row::lex_t l;
-    for( auto const &x : r ){ l.push_back(x); }
-    return lex::string::_string(l);
+  // The terminators: after each column, and after the row. Taken from lex::eof so they follow the library's
+  // framing; the block test checks the bytes against lex::vector's own.
+  static const std::string &column_end(){ static const std::string t = std::string(lex::eof(lex::scalar::depth)); return t; }
+  static const std::string &row_end(){ static const std::string t = std::string(lex::eof(row::lex_t::depth)); return t; }
+  // a row as one element of the leaf, without the terminator after it (as the iterators see an element)
+  static void encode_row(std::string &out, const row &r){
+    for( auto const &x : r ){ const std::string_view b = x._this._this; out.append(b.data(), b.size()); out += column_end(); }
   }
   // Removes the rows whose element bytes satisfy match(), compacting the rest downwards in place. The
   // iterator only reads ahead of what has been moved, so moving is safe. Updates the count, the summary
@@ -227,7 +260,7 @@ private:
         ++gone;
         row_cursor c(*it);
         fewest_gone = std::min(fewest_gone, c.size());
-        c.for_each_column([&](std::size_t i, const std::string &v){
+        c.for_each_column([&](std::size_t i, std::string_view v){
           if( i < summary_.lo.size() && ((summary_.lo[i] && v == *summary_.lo[i]) || (summary_.hi[i] && v == *summary_.hi[i])) ){ extreme_gone = true; }
         });
         continue;
@@ -245,15 +278,15 @@ private:
     }
     return gone;
   }
-  // add one row's encoded bytes (as a vector element) and keep the count, the fewest columns and the ranges
-  void append(const row::lex_t &r, const row &values){
-    lex_t one;
-    one.push_back(r);
-    bytes_ += lex::string::_string(one);
+  // add a row that is already framed (an element with its terminator, copied from another block), and keep
+  // the count, the fewest columns and the ranges from its columns
+  void append_framed(std::string_view framed, const row_cursor &c){
+    bytes_.append(framed.data(), framed.size());
     ++n_;
     ++summary_.count;
-    summary_.min_cols = std::min(summary_.min_cols, values.size());
-    for( std::size_t c=0;c<values.size();++c ){ summary_.note(c, lex::string::_string(lex::string(values[c]))); }
+    std::size_t cols = 0;
+    c.for_each_column([&](std::size_t i, std::string_view v){ summary_.note(i, v); cols = i + 1; });
+    summary_.min_cols = std::min(summary_.min_cols, cols);
   }
   // the summary from the bytes: one pass over every row
   void recompute_summary(){
@@ -261,7 +294,7 @@ private:
     for( auto c : *this ){
       ++summary_.count;
       std::size_t cols = 0;
-      c.for_each_column([&](std::size_t i, const std::string &v){ summary_.note(i, v); cols = i + 1; });
+      c.for_each_column([&](std::size_t i, std::string_view v){ summary_.note(i, v); cols = i + 1; });
       summary_.min_cols = std::min(summary_.min_cols, cols);
     }
     n_ = summary_.count;
@@ -278,6 +311,12 @@ private:
 #include <iostream>
 #include <random>
 #include <set>
+#include <cstdlib>
+#include <new>
+static std::size_t g_allocations = 0;       // every operator new in this test program
+void *operator new(std::size_t n){ ++g_allocations; if( void *p = std::malloc(n ? n : 1) ){ return p; } throw std::bad_alloc(); }
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t) noexcept { std::free(p); }
 int main(){
   using qtl::row; using qtl::rows; using qtl::block; using std::string;
   int bad = 0;
@@ -411,6 +450,35 @@ int main(){
     auto r0 = e.column_range(0), r1 = e.column_range(1);
     expect("column_range", r0 && r1 && std::string(r0->first) == lex::string::_string(lex::string(S("a"))) && std::string(r0->second) == lex::string::_string(lex::string(S("c")))
            && std::string(r1->first) == lex::string::_string(lex::string(lex::scalar(1))) && !e.column_range(2)); }
+  // insert writes straight into the buffer: the bytes are those lex::vector builds, for awkward values too
+  // (NULs, the empty string, numbers, rows with no columns and short rows), and it allocates only to grow
+  { std::mt19937_64 rng(33); rows pool; int bad = 0;
+    for( int i=0;i<400;++i ){
+      row r; int w = rng()%4;
+      for( int c=0;c<w;++c ){
+        switch( rng()%5 ){
+          case 0: r.push_back(S("")); break;
+          case 1: r.push_back(S(std::string("a\0b", 3))); break;
+          case 2: r.push_back(S(std::string(rng()%4, '\0') + "z")); break;
+          case 3: r.push_back(lex::scalar((int)(rng()%200) - 100)); break;
+          default: r.push_back(S(std::string(1 + rng()%30, 'a' + (char)(rng()%26)))); break;
+        }
+      }
+      pool.push_back(r);
+    }
+    block b; const auto a0 = g_allocations;
+    for( auto &r : pool ){ b.insert(r); }
+    const auto during = g_allocations - a0;
+    rows::lex_t want; for( auto &r : pool ){ row::lex_t l; for( auto &x : r ){ l.push_back(x); } want.push_back(l); }
+    expect("insert's bytes are lex::vector's", want.compare(b.bytes()) == 0);
+    expect("insert allocates only to grow and to track ranges", during < 120);
+    std::cerr << "block: " << pool.size() << " inserts made " << during << " allocations\n";
+    // splitting by one column equals splitting by the row predicate, and neither expands a row it copies
+    auto less_col0 = [&](const lex::scalar &v){ return v < lex::scalar(0); };
+    auto [lo, hi] = b.split_column(0, less_col0);
+    auto [lo2, hi2] = b.split([&](const row &r){ return r.size() <= 0 || r[0] < lex::scalar(0); });
+    expect("split_column equals split", lo.raw() == lo2.raw() && hi.raw() == hi2.raw() && lo.size() + hi.size() == b.size());
+    (void)bad; }
   // empty block
   { block e; expect("empty", e.empty() && e.expand().empty() && e.begin().operator!=(e.end()) == false); }
   if( bad ){ std::cerr << "block tests FAILED: " << bad << "\n"; return 1; }

@@ -1634,7 +1634,8 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     auto at = (*(l.m)).find(p);
     if( at == (*(l.m)).end() || !at->second || !at->second->is_leaf() ){ return false; }
     auto v = at->second;
-    auto [r0, r1] = v->leaf().split([bnd, i](const row &rw){ return below(rw, i, bnd); });
+    // the same rule as below(), asked of one column's bytes: no row is expanded, and a row without the column goes low
+    auto [r0, r1] = v->leaf().split_column((std::size_t)i, [&bnd](const lex::scalar &x){ return x < bnd; });
     if( r0.empty() || r1.empty() ){ return false; }
     root[p + segment(i, interval({}, bnd))] = std::make_shared<vertex>(std::move(r0));
     root[p + segment(i, interval(bnd, {}))] = std::make_shared<vertex>(std::move(r1));
