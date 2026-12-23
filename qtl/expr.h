@@ -50,7 +50,12 @@ namespace qtl{
 	//	static const auto e_num=d_num >> -( char_("eE") >> -char_("+-") >>  digits );
 	// must start like a number: double_ alone also reads "inf" and "nan", which
 	// split names such as info or nancy
-	static const auto e_num=&(-char_("+-") >> char_("0-9.")) >> double_;
+	// The text of a decimal literal is converted exactly by number::sem, so this only has to
+	// recognise it; double_ also rejected anything outside the range of a double (1e309), which the
+	// number type holds up to 1e6144 and above that as the overflow code.
+	static const auto e_digits=+digit;
+	static const auto e_mantissa=(char_('.') >> e_digits) | (e_digits >> -(char_('.') >> *digit));
+	static const auto e_num=&(-char_("+-") >> char_("0-9.")) >> -char_("+-") >> e_mantissa >> -(char_("eE") >> -char_("+-") >> e_digits);
 	//	static const auto x_num=char_('0')>>char_("xX")>>digitsx;
 	static const auto x_num=(char_('0')>>char_("xX"))>hex;
 	//	static const auto o_num=char_('0')>>             digitso;

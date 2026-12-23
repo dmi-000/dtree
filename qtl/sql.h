@@ -649,6 +649,17 @@ static void statement_tests(){
   expect("a point is stored", run({"SELECT * FROM s7;"}), "\"one\"", 1);
   expect("the empty string is stored", run({"SELECT * FROM s7;"}), "\"\"_s", 1);
 
+  // numeric literals are read as decimal text, not through a double: a value beyond the range of a
+  // double is stored, and one beyond the number type's range is the overflow code above every number
+  run({"INSERT INTO s9 VALUES 5;","INSERT INTO s9 VALUES 12;","INSERT INTO s9 VALUES 1e308;","INSERT INTO s9 VALUES 1E1000;",
+       "INSERT INTO s9 VALUES 1E7000;","INSERT INTO s9 VALUES -1E1000;"});
+  expect("six numbers stored", run({"SELECT col1 FROM s9;"}), "_s,", 6);
+  expect("above 1E1000: only the overflow code", run({"SELECT col1 FROM s9 WHERE col1 > 1E1000;"}), "_s,", 1);
+  expect("above 1e308", run({"SELECT col1 FROM s9 WHERE col1 > 1e308;"}), "_s,", 2);
+  expect("below 5", run({"SELECT col1 FROM s9 WHERE col1 < 5;"}), "_s,", 1);
+  expect("between 5 and 1E1000", run({"SELECT col1 FROM s9 WHERE col1 > 5 AND col1 < 1E1000;"}), "_s,", 2);
+  expect("1E1000 is found by equality", run({"SELECT col1 FROM s9 WHERE col1 == 1E1000;"}), "_s,", 1);
+
   qtl::store::root.clear();
   qtl::symtab=symtab0;
   qtl::valtab=valtab0;
