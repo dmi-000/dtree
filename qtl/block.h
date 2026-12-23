@@ -14,6 +14,8 @@
 #include "row.h"
 #include "container.h"
 #include <algorithm>
+#include <iterator>
+#include <numeric>
 #include <cstdint>
 #include <cstring>
 #include <unordered_set>
@@ -149,6 +151,30 @@ public:
     return std::make_pair(std::string_view(*summary_.lo[c]), std::string_view(*summary_.hi[c]));
   }
   std::size_t columns_seen() const { return summary_.lo.size(); }
+
+  // ---- order: a sorted part followed by an unsorted tail -------------------------------------------------
+  // Rows are numbered 0 .. size()-1 in buffer order. The first sorted_rows() of them are sorted; the rest, the
+  // tail, are in the order they arrived. Rows compare column by column on their encoded bytes, a row that is
+  // the beginning of a longer one coming first (so a row without columns is the smallest). insert appends to
+  // the tail, and merges it into the sorted part when it has grown past a fraction of the block, so an insert
+  // changes only the end of the buffer except at a merge, which rewrites it. The saved form is the same
+  // whatever the order (any order is a valid leaf); a leaf adopted from a file starts with everything in the
+  // tail, and sorted_rows() is not saved.
+  inline static bool auto_merge = true;                      // off: only merge() merges
+  static constexpr std::size_t merge_min_tail = 64;          // never merge a tail this short
+  static constexpr std::size_t merge_fraction = 4;           // merge when the tail passes a quarter of the sorted part
+  std::size_t sorted_rows() const { return sorted_; }
+  std::size_t tail_rows() const { return n_ - sorted_; }
+  // row i as a cursor; i < size()
+  row_cursor row_at(std::size_t i) const { return row_cursor(row::lex_t(row_bytes(i))); }
+  // the encoded bytes of column c of row i (a view into the buffer), if that row has the column
+  std::optional<std::string_view> column(std::size_t i, std::size_t c) const { return row_at(i).column_view(c); }
+  // the first row of the SORTED part whose column 0 is not below key / is above key (sorted_rows() if none);
+  // a row without column 0 is below every key. key is the encoded bytes of the value.
+  std::size_t lower(std::string_view key) const { return bound(key, false); }
+  std::size_t upper(std::string_view key) const { return bound(key, true); }
+  std::size_t lower(const lex::scalar &key) const { return lower(std::string_view(key._this._this)); }
+  std::size_t upper(const lex::scalar &key) const { return upper(std::string_view(key._this._this)); }
   std::uint64_t generation() const { return generation_; }
   // the encoded bytes (exactly what rows::lex_t holds for these rows), without copying
   std::string_view raw() const { return bytes_; }
@@ -160,6 +186,7 @@ public:
   // Writes the row straight into the buffer: each column's bytes and its terminator, then the row's. No
   // lex_t, no string and no scalar is built, so nothing is allocated except the buffer's own growth.
   void insert(const row &r){
+    offsets_.push_back(bytes_.size());
     encode_row(bytes_, r);
     bytes_ += row_end();
     ++n_;
@@ -167,6 +194,7 @@ public:
     summary_.min_cols = std::min(summary_.min_cols, r.size());
     for( std::size_t c=0;c<r.size();++c ){ summary_.note(c, std::string_view(r[c]._this._this)); }
     ++generation_;
+    if( auto_merge && tail_rows() > merge_min_tail && tail_rows() > sorted_ / merge_fraction ){ merge(); }
   }
 
   // Removes every row equal to r; returns how many. Rows are compared as encoded bytes (no row is
@@ -201,6 +229,12 @@ public:
   // block is modified.
   const_iterator begin() const { return const_iterator(view().begin()); }
   const_iterator end()   const { return const_iterator(view().end()); }
+  // an iterator at row i (end() if i == size()); rows are handed out from there in buffer order
+  const_iterator cursor_at(std::size_t i) const {
+    if( i >= n_ ){ return end(); }
+    const std::string_view rest(bytes_.data() + offsets_[i], bytes_.size() - offsets_[i]);
+    return const_iterator(lex_t(rest).begin());
+  }
 
   rows expand() const {
     rows ret;
@@ -215,9 +249,10 @@ public:
   std::pair<block, block> split(F lower) const {
     std::pair<block, block> ret;
     lex_t v = view();
-    for( auto it = v.begin(), e = v.end(); it != e; ++it ){
+    std::size_t idx = 0;
+    for( auto it = v.begin(), e = v.end(); it != e; ++it, ++idx ){
       row_cursor c(*it);
-      (lower(c.expand()) ? ret.first : ret.second).append_framed(std::string_view(it.p, it.e1 - it.p), c);
+      (lower(c.expand()) ? ret.first : ret.second).append_framed(std::string_view(it.p, it.e1 - it.p), c, idx < sorted_);
     }
     return ret;
   }
@@ -227,11 +262,12 @@ public:
   std::pair<block, block> split_column(std::size_t column, F lower) const {
     std::pair<block, block> ret;
     lex_t v = view();
-    for( auto it = v.begin(), e = v.end(); it != e; ++it ){
+    std::size_t idx = 0;
+    for( auto it = v.begin(), e = v.end(); it != e; ++it, ++idx ){
       row_cursor c(*it);
       const auto bytes = c.column_view(column);
       const bool low = !bytes || lower(lex::scalar(*bytes));
-      (low ? ret.first : ret.second).append_framed(std::string_view(it.p, it.e1 - it.p), c);
+      (low ? ret.first : ret.second).append_framed(std::string_view(it.p, it.e1 - it.p), c, idx < sorted_);
     }
     return ret;
   }
@@ -254,6 +290,7 @@ private:
     char *base = bytes_.data();
     std::size_t w = 0, gone = 0, fewest_gone = std::numeric_limits<std::size_t>::max();
     bool extreme_gone = false;       // an erased row held the smallest or largest value of some column
+    std::size_t idx = 0, kept = 0, kept_sorted = 0;
     for( auto it = v.begin(), e = v.end(); it != e; ++it ){
       const std::size_t a = it.p - base, framed_end = it.e1 - base;     // the element and its terminator
       if( match(std::string_view(it.p, it.e0 - it.p)) ){
@@ -263,13 +300,19 @@ private:
         c.for_each_column([&](std::size_t i, std::string_view v){
           if( i < summary_.lo.size() && ((summary_.lo[i] && v == *summary_.lo[i]) || (summary_.hi[i] && v == *summary_.hi[i])) ){ extreme_gone = true; }
         });
+        ++idx;
         continue;
       }
       if( w != a ){ std::memmove(base + w, base + a, framed_end - a); }
+      offsets_[kept++] = w;                                              // this row's new place
+      if( idx < sorted_ ){ ++kept_sorted; }                              // sorted rows stay sorted, minus the erased
+      ++idx;
       w += framed_end - a;
     }
     if( !gone ){ return 0; }
     bytes_.resize(w);
+    offsets_.resize(kept);
+    sorted_ = kept_sorted;
     n_ -= gone;
     summary_.count = n_;
     ++generation_;
@@ -280,9 +323,11 @@ private:
   }
   // add a row that is already framed (an element with its terminator, copied from another block), and keep
   // the count, the fewest columns and the ranges from its columns
-  void append_framed(std::string_view framed, const row_cursor &c){
+  void append_framed(std::string_view framed, const row_cursor &c, bool from_sorted_run = false){
+    offsets_.push_back(bytes_.size());
     bytes_.append(framed.data(), framed.size());
     ++n_;
+    if( from_sorted_run && sorted_ + 1 == n_ ){ ++sorted_; }          // the sorted rows come first, so they stay a run
     ++summary_.count;
     std::size_t cols = 0;
     c.for_each_column([&](std::size_t i, std::string_view v){ summary_.note(i, v); cols = i + 1; });
@@ -291,15 +336,83 @@ private:
   // the summary from the bytes: one pass over every row
   void recompute_summary(){
     summary_ = block_summary();
-    for( auto c : *this ){
+    offsets_.clear();
+    lex_t v = view();
+    for( auto it = v.begin(), e = v.end(); it != e; ++it ){
+      offsets_.push_back(it.p - bytes_.data());
+      row_cursor c(*it);
       ++summary_.count;
       std::size_t cols = 0;
-      c.for_each_column([&](std::size_t i, std::string_view v){ summary_.note(i, v); cols = i + 1; });
+      c.for_each_column([&](std::size_t i, std::string_view x){ summary_.note(i, x); cols = i + 1; });
       summary_.min_cols = std::min(summary_.min_cols, cols);
     }
     n_ = summary_.count;
+    if( sorted_ > n_ ){ sorted_ = n_; }
   }
+  // ---- the order ----
+  // the bytes of row i as the iterators see an element: no terminator after it
+  std::string_view row_bytes(std::size_t i) const {
+    const std::size_t end = (i + 1 < n_ ? offsets_[i + 1] : bytes_.size()) - row_end().size();
+    return std::string_view(bytes_.data() + offsets_[i], end - offsets_[i]);
+  }
+  // the bytes of row i with the terminator after it, up to the start of the next row
+  std::string_view framed_bytes(std::size_t i) const {
+    const std::size_t end = i + 1 < n_ ? offsets_[i + 1] : bytes_.size();
+    return std::string_view(bytes_.data() + offsets_[i], end - offsets_[i]);
+  }
+  // column by column on the encoded bytes; a row that is the beginning of a longer one is the smaller
+  static int compare_rows(std::string_view a, std::string_view b){
+    const row::lex_t ra(a), rb(b);
+    auto i = ra.begin(), ie = ra.end(); auto j = rb.begin(), je = rb.end();
+    for( ; i != ie && j != je; ++i, ++j ){
+      const auto x = *i; const auto y = *j;
+      const int c = std::string_view(x._this._this).compare(std::string_view(y._this._this));
+      if( c ){ return c < 0 ? -1 : 1; }
+    }
+    return (i != ie) - (j != je);
+  }
+  // binary search in the sorted part on column 0
+  std::size_t bound(std::string_view key, bool upper) const {
+    std::size_t lo = 0, hi = sorted_;
+    while( lo < hi ){
+      const std::size_t mid = lo + (hi - lo) / 2;
+      const auto c0 = row_at(mid).column_view(0);
+      const bool below = !c0 || (upper ? *c0 <= key : *c0 < key);
+      if( below ){ lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+  }
+public:
+  // Sort the tail and merge it into the sorted part: afterwards every row is in the sorted part. Rewrites the
+  // buffer (the one operation that does), and so changes generation().
+  void merge(){
+    if( sorted_ == n_ ){ return; }
+    std::vector<std::size_t> tail(n_ - sorted_), prefix(sorted_), order;
+    std::iota(tail.begin(), tail.end(), sorted_);
+    std::iota(prefix.begin(), prefix.end(), std::size_t(0));
+    // The library's encoding is built so that framed rows compare as bytes in the order of their columns (and
+    // a row that begins a longer one first); the block test checks this on awkward bytes, so a plain byte
+    // comparison orders the rows without building a view of each.
+    auto less = [&](std::size_t a, std::size_t b){ return framed_bytes(a) < framed_bytes(b); };
+    std::sort(tail.begin(), tail.end(), less);
+    order.reserve(n_);
+    std::merge(prefix.begin(), prefix.end(), tail.begin(), tail.end(), std::back_inserter(order), less);
+    std::string nb; nb.reserve(bytes_.size());
+    std::vector<std::size_t> no; no.reserve(n_);
+    for( std::size_t i : order ){
+      no.push_back(nb.size());
+      const std::size_t end = i + 1 < n_ ? offsets_[i + 1] : bytes_.size();
+      nb.append(bytes_.data() + offsets_[i], end - offsets_[i]);
+    }
+    bytes_ = std::move(nb);
+    offsets_ = std::move(no);
+    sorted_ = n_;
+    ++generation_;
+  }
+private:
   std::string bytes_;
+  std::vector<std::size_t> offsets_;   // where each row starts in bytes_, in buffer order
+  std::size_t sorted_ = 0;            // the first sorted_ rows are sorted
   std::size_t n_ = 0;
   block_summary summary_;
   std::uint64_t generation_ = 0;
@@ -319,6 +432,7 @@ void operator delete(void *p) noexcept { std::free(p); }
 void operator delete(void *p, std::size_t) noexcept { std::free(p); }
 int main(){
   using qtl::row; using qtl::rows; using qtl::block; using std::string;
+  block::auto_merge = false;   // the checks below that assume arrival order; the sorted part has its own
   int bad = 0;
   auto expect = [&](const char *what, bool ok){ if( !ok ){ ++bad; std::cerr << "block FAIL " << what << "\n"; } };
   auto S = [](const string &s){ return lex::scalar(s); };
@@ -479,6 +593,74 @@ int main(){
     auto [lo2, hi2] = b.split([&](const row &r){ return r.size() <= 0 || r[0] < lex::scalar(0); });
     expect("split_column equals split", lo.raw() == lo2.raw() && hi.raw() == hi2.raw() && lo.size() + hi.size() == b.size());
     (void)bad; }
+  // the assumption merge() relies on: framed rows compare as bytes in the order of their columns, a row that
+  // begins a longer one first, for any bytes in the columns (the bytes the framing itself uses included)
+  { std::mt19937_64 rng(5); long agree = 0, total = 0;
+    const unsigned char alpha[] = {0, 1, 2, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0xff, 'a'};
+    auto make = [&](){ row r; int w = rng()%4; for( int c=0;c<w;++c ){ std::string x; int n = rng()%5; for( int k=0;k<n;++k ){ x.push_back((char)alpha[rng()%10]); } r.push_back(S(x)); } return r; };
+    auto cols = [](const row &r){ std::vector<std::string> v; for( auto &x : r ){ v.push_back(lex::string::_string(lex::string(x))); } return v; };
+    auto framed = [](const row &r){ block one; one.insert(r); return std::string(one.raw()); };
+    for( int i=0;i<20000;++i ){
+      row a = make(), b = make(); auto ca = cols(a), cb = cols(b);
+      const int by_cols = std::lexicographical_compare(ca.begin(), ca.end(), cb.begin(), cb.end()) ? -1 : (ca == cb ? 0 : 1);
+      const int c = framed(a).compare(framed(b)); const int by_bytes = c < 0 ? -1 : c > 0 ? 1 : 0;
+      ++total; if( by_cols == by_bytes ){ ++agree; }
+    }
+    expect("framed rows compare as bytes in the order of their columns", agree == total); }
+  // the sorted part and the tail. An independent model: each row as its columns' encoded bytes, ordered column by
+  // column with a row that begins a longer one first. After every operation the block must agree with the model.
+  { using Cols = std::vector<std::string>;
+    auto colsof = [](const row &r){ Cols c; for( auto &x : r ){ c.push_back(lex::string::_string(lex::string(x))); } return c; };
+    auto rowsof = [&](const block &b){ std::vector<Cols> v; for( auto c : b ){ v.push_back(colsof(c.expand())); } return v; };
+    auto less = [](const Cols &a, const Cols &b){ return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end()); };
+    std::mt19937_64 rng(77); long bad = 0, checks = 0;
+    auto fail = [&](const char *what, int trial, int step){ if( bad++ < 5 ){ std::cerr << "block FAIL sorted part: " << what << " (trial " << trial << " step " << step << ")\n"; } };
+    auto make_row = [&](){ row r; int w = rng()%4; for( int c=0;c<w;++c ){ switch( rng()%4 ){
+        case 0: r.push_back(S("")); break; case 1: r.push_back(lex::scalar((int)(rng()%9) - 4)); break;
+        case 2: r.push_back(S(std::string(1, 'a' + (char)(rng()%4)))); break; default: r.push_back(S(std::string(1,'a') + std::string(rng()%3, '\0') + std::string(1, 'a' + (char)(rng()%3)))); } } return r; };
+    auto check = [&](const block &b, int trial, int step){
+      ++checks; const auto all = rowsof(b);
+      if( all.size() != b.size() || b.sorted_rows() > b.size() ){ fail("count", trial, step); return; }
+      for( std::size_t i=0;i<b.size();++i ){                               // random access agrees with iteration
+        if( colsof(b.row_at(i).expand()) != all[i] ){ fail("row_at", trial, step); return; }
+        for( std::size_t c=0;c<all[i].size();++c ){ auto v = b.column(i, c); if( !v || std::string(*v) != all[i][c] ){ fail("column", trial, step); return; } }
+        if( b.column(i, all[i].size()).has_value() ){ fail("column past the end", trial, step); return; }
+      }
+      for( std::size_t i=1;i<b.sorted_rows();++i ){ if( less(all[i], all[i-1]) ){ fail("sorted part not sorted", trial, step); return; } }
+      for( int k=0;k<6;++k ){                                              // lower and upper against a scan
+        std::string key;
+        if( all.empty() || rng()%3==0 ){ const row probe = make_row(); key = probe.size() ? lex::string::_string(lex::string(probe[0])) : std::string(); }
+        else { const auto &pick = all[rng()%all.size()]; key = pick.empty() ? std::string() : pick[0]; }
+        std::size_t lo = 0, up = 0;
+        for( std::size_t i=0;i<b.sorted_rows();++i ){ if( all[i].empty() || all[i][0] < key ){ ++lo; } if( all[i].empty() || all[i][0] <= key ){ ++up; } }
+        if( b.lower(std::string_view(key)) != lo || b.upper(std::string_view(key)) != up ){ fail("lower/upper", trial, step); return; }
+      }
+      if( b.size() ){ std::size_t i = rng()%b.size(); std::size_t n = 0; for( auto it = b.cursor_at(i), e = b.end(); it != e; ++it, ++n ){ if( colsof((*it).expand()) != all[i+n] ){ fail("cursor_at", trial, step); return; } }
+        if( i + n != b.size() ){ fail("cursor_at length", trial, step); return; } }
+      if( b.cursor_at(b.size()) != b.end() ){ /* an iterator at the end equals end() */ fail("cursor_at end", trial, step); }
+    };
+    for( int trial=0; trial<150; ++trial ){
+      block b; block::auto_merge = (trial % 2 == 0);
+      for( int step=0; step<60 && bad==0; ++step ){
+        const int what = rng()%12;
+        if( what < 6 ){ b.insert(make_row()); }
+        else if( what == 6 && b.size() ){ auto v = rowsof(b); b.erase(make_row()); (void)v; }
+        else if( what == 7 && b.size() ){ std::vector<row> vs; for( int k=0;k<3;++k ){ vs.push_back(make_row()); } b.erase_rows(vs); }
+        else if( what == 8 ){ const auto before = rowsof(b); const auto gen = b.generation(); auto sorted_before = before; std::sort(sorted_before.begin(), sorted_before.end(), less);
+          b.merge(); auto after = rowsof(b);
+          if( b.sorted_rows() != b.size() || after != sorted_before ){ fail("merge result", trial, step); }
+          if( !before.empty() && b.tail_rows() == 0 && gen == b.generation() && before != after ){ fail("merge changed bytes without the generation", trial, step); } }
+        else if( what == 9 ){ block a(b.bytes()); if( rowsof(a) != rowsof(b) || a.sorted_rows() != 0 ){ fail("adoption", trial, step); } check(a, trial, step); }
+        else if( what == 10 && b.size() ){ auto [lo, hi] = b.split_column(0, [](const lex::scalar &v){ return v < lex::scalar(0); });
+          check(lo, trial, step); check(hi, trial, step);
+          auto all = rowsof(b), l = rowsof(lo), h = rowsof(hi); l.insert(l.end(), h.begin(), h.end()); std::sort(all.begin(), all.end(), less); std::sort(l.begin(), l.end(), less);
+          if( all != l ){ fail("split keeps every row", trial, step); } }
+        check(b, trial, step);
+      }
+    }
+    block::auto_merge = false;
+    std::cerr << "block: sorted part and tail checked " << checks << " times\n";
+    expect("the sorted part, lower/upper, column, row_at, cursor_at, merge and split agree with the model", bad == 0); }
   // empty block
   { block e; expect("empty", e.empty() && e.expand().empty() && e.begin().operator!=(e.end()) == false); }
   if( bad ){ std::cerr << "block tests FAILED: " << bad << "\n"; return 1; }
