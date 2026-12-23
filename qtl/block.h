@@ -6,8 +6,11 @@
 // written before blocks existed reads as blocks. Nothing is kept per row: no scalars, no
 // heap objects. Rows are unordered; insert appends and erase rewrites the bytes.
 //
-// Every column prefix is empty in this form. The format keeps the room for them (see
-// PREFIX_COMPRESSION_PLAN.md, sections 3 and 6); phase 4 fills them in.
+// There are no column prefixes: the bytes are exactly rows::lex_t, with no prefix list in them.
+// Turning prefix compression on (PREFIX_COMPRESSION_PLAN.md, phase 4) would add a prefix list and
+// need a format version; it is not planned (the audit found 0.7% of value bytes from ranges, under
+// the plan's 5% gate). In memory the bytes are shared copy-on-write (p_), with a row count and a
+// lazily computed block_summary; none of that is written to a file.
 #include "row.h"
 #include "container.h"
 #include <limits>
