@@ -410,9 +410,7 @@ static auto const delete_clause=
 	     : file[from];
 	 std::vector<qtl::row> del; // collected first: deleting changes the store
 	 for( auto r:v ){ del.push_back(r); }
-	 for( auto const &d:del ){
-	   file[std::vector<lex::scalar>(d.begin(), d.end())]=nullptr;
-	 }
+	 file.erase_rows(del);   // one pass per leaf, not one rewrite of a leaf per row
 	   NOTRACE( std::cout << file << '\n'; );
       })]
   ;

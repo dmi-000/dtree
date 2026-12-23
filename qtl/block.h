@@ -14,6 +14,9 @@
 #include "row.h"
 #include "container.h"
 #include <cstdint>
+#include <cstring>
+#include <unordered_set>
+#include <vector>
 #include <limits>
 #include <optional>
 #include <string>
@@ -116,15 +119,19 @@ public:
     ++generation_;
   }
 
-  // removes every row equal to r; returns how many
+  // Removes every row equal to r; returns how many. Rows are compared as encoded bytes (no row is
+  // expanded), and the survivors are moved down in place.
   std::size_t erase(const row &r){
-    std::size_t gone = 0;
-    block keep;
-    for( auto c : *this ){
-      if( c.expand() == r ){ ++gone; } else { keep.append(c.bytes(), c.size()); }
-    }
-    if( gone ){ keep.generation_ = generation_ + 1; *this = std::move(keep); }
-    return gone;
+    const std::string key = element_of(r);
+    return erase_matching([&](std::string_view e){ return e == key; });
+  }
+  // Removes every row equal to any of rs, in one pass over the block (erasing them one by one is
+  // quadratic). Returns how many rows went.
+  std::size_t erase_rows(const std::vector<row> &rs){
+    std::vector<std::string> keys; keys.reserve(rs.size());
+    for( auto const &r : rs ){ keys.push_back(element_of(r)); }
+    std::unordered_set<std::string_view> set(keys.begin(), keys.end());
+    return erase_matching([&](std::string_view e){ return set.count(e) != 0; });
   }
 
   class const_iterator {
@@ -162,6 +169,37 @@ public:
   }
 
 private:
+  // a row as one element of the leaf: the bytes between the framing, as the iterators see them
+  static std::string element_of(const row &r){
+    row::lex_t l;
+    for( auto const &x : r ){ l.push_back(x); }
+    return lex::string::_string(l);
+  }
+  // Removes the rows whose element bytes satisfy match(), compacting the rest downwards in place. The
+  // iterator only reads ahead of what has been moved, so moving is safe. Updates the count, the summary
+  // and the generation.
+  template<class Match>
+  std::size_t erase_matching(Match match){
+    lex_t v = view();
+    char *base = bytes_.data();
+    std::size_t w = 0, gone = 0, fewest_gone = std::numeric_limits<std::size_t>::max();
+    for( auto it = v.begin(), e = v.end(); it != e; ++it ){
+      const std::size_t a = it.p - base, framed_end = it.e1 - base;     // the element and its terminator
+      if( match(std::string_view(it.p, it.e0 - it.p)) ){ ++gone; fewest_gone = std::min(fewest_gone, row_cursor(*it).size()); continue; }
+      if( w != a ){ std::memmove(base + w, base + a, framed_end - a); }
+      w += framed_end - a;
+    }
+    if( !gone ){ return 0; }
+    bytes_.resize(w);
+    n_ -= gone;
+    summary_.count = n_;
+    ++generation_;
+    if( fewest_gone <= summary_.min_cols ){                              // the fewest-columns row may be gone
+      summary_.min_cols = std::numeric_limits<std::size_t>::max();
+      for( auto c : *this ){ summary_.min_cols = std::min(summary_.min_cols, c.size()); }
+    }
+    return gone;
+  }
   // add one row's encoded bytes (as a vector element) and keep the count and the summary
   void append(const row::lex_t &r, std::size_t cols){
     lex_t one;
@@ -180,6 +218,7 @@ private:
 
 #if __INCLUDE_LEVEL__ + !defined __INCLUDE_LEVEL__ < 1 + defined TEST_H
 #include <iostream>
+#include <random>
 #include <set>
 int main(){
   using qtl::row; using qtl::rows; using qtl::block; using std::string;
@@ -262,6 +301,27 @@ int main(){
     d.erase(row{S("x")});                expect("an erase that removes does", d.generation()!=g2);
     static_assert(!std::is_polymorphic_v<block>, "a block must have no vtable");
     block copy = d; expect("a copy is a value of its own", copy.raw()==d.raw() && copy.raw().data()!=d.raw().data()); }
+  // erasing moves the survivors down in place: compare erase_rows with erasing the same rows one at a time,
+  // over rows of different lengths and with duplicates, taking out the first, the last, adjacent ones, none and all
+  { std::mt19937_64 rng(9); int bad = 0;
+    for( int trial=0; trial<300; ++trial ){
+      std::vector<row> pool; int n = 1 + rng()%30;
+      for( int i=0;i<n;++i ){ row r; int w = rng()%4; for( int c=0;c<w;++c ){ r.push_back(S(std::string(1, 'a'+(char)(rng()%4)) + std::string(rng()%3, '\0'))); } pool.push_back(r); }
+      for( int i=0;i<n/3;++i ){ pool.push_back(pool[rng()%pool.size()]); }               // duplicates
+      block whole(pool);
+      std::vector<row> victims; int mode = trial%5;
+      for( auto &r : pool ){ bool take = mode==0 ? false : mode==1 ? true : mode==2 ? (rng()%2) : mode==3 ? (&r==&pool.front() || &r==&pool.back()) : (rng()%5==0); if( take ){ victims.push_back(r); } }
+      block a = whole, b = whole;
+      auto ga = a.erase_rows(victims); std::size_t gb = 0; for( auto &v : victims ){ gb += b.erase(v); }
+      std::size_t want = 0; for( auto &r : pool ){ bool hit=false; for( auto &v : victims ){ if( r==v ){ hit=true; break; } } want += hit; }
+      block rebuilt; for( auto &r : pool ){ bool hit=false; for( auto &v : victims ){ if( r==v ){ hit=true; break; } } if( !hit ){ rebuilt.insert(r); } }
+      bool ok = ga==want && a.size()==whole.size()-want && a.raw()==b.raw() && a.raw()==rebuilt.raw()
+             && a.summary().count==a.size() && a.min_columns()==rebuilt.min_columns() && b.min_columns()==rebuilt.min_columns();
+      auto back = a.expand(); auto exp = rebuilt.expand();
+      ok = ok && back.size()==exp.size() && std::equal(back.begin(), back.end(), exp.begin());
+      if( !ok ){ ++bad; }
+    }
+    expect("erase_rows equals erasing one at a time and rebuilding, 300 trials", bad==0); }
   // empty block
   { block e; expect("empty", e.empty() && e.expand().empty() && e.begin().operator!=(e.end()) == false); }
   if( bad ){ std::cerr << "block tests FAILED: " << bad << "\n"; return 1; }

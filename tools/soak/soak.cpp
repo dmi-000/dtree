@@ -87,6 +87,15 @@ int main(int argc, char **argv){
           Row key; for( auto &x : v ){ key.push_back(enc(x)); }
           s[std::vector<lex::scalar>{}] = r; model.insert(key);
           log.push_back("insert w=" + std::to_string(w));
+        }else if( what == 7 && model.size() > 4 ){                      // delete several rows in one call
+          std::vector<row> victims; int k = 2 + g()%4;
+          for( int j=0;j<k && !model.empty();++j ){
+            auto it = model.begin(); std::advance(it, g()%model.size());
+            row r; for( auto &b : *it ){ r.push_back(lex::scalar(lex::raw(b))); }
+            victims.push_back(r); model.erase(it);
+          }
+          store::erase_rows(victims);
+          log.push_back("erase_rows " + std::to_string(victims.size()));
         }else if( what < 8 ){                                            // delete one existing row
           auto it = model.begin(); std::advance(it, g()%model.size());
           Row key = *it; row r; for( auto &b : key ){ r.push_back(lex::scalar(lex::raw(b))); }

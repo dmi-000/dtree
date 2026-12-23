@@ -1652,6 +1652,20 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   inline static bool split_on_read = true;
   inline static std::function<void(const row &, int, const boundary_t &)> learned_split;
 
+  // Removes every stored row equal to one of rs, in one pass over each leaf that holds any (deleting them one at
+  // a time rewrites a leaf per row: quadratic). Returns how many stored rows went.
+  static std::size_t erase_rows(const std::vector<row> &rs){
+    std::map<path, std::vector<row>, path::lexicographical_less> by_leaf;
+    for( auto const &r : rs ){ by_leaf[route(root, r)].push_back(r); }
+    std::size_t gone = 0;
+    for( auto &[p, rows_here] : by_leaf ){
+      auto at = (*(root.m)).find(p);
+      if( at == (*(root.m)).end() || !at->second || !at->second->is_leaf() ){ continue; }
+      gone += at->second->leaf().erase_rows(rows_here);
+    }
+    return gone;
+  }
+
   // Choose and apply, for the leaf a search has just read: the first candidate that can be applied.
   static void split_leaf(const lattice &l, const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const sample<row> &pass, const sample<row> &fail){
     TRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << p << ")\n"; )
@@ -4334,6 +4348,47 @@ using namespace lex::literals;
       store::split_on_read = true; store::learned_split = nullptr;
       assert(f57 == 0);
       std::cerr << "§57 read-only store, choose and apply, borrowed reads PASSED\n";
+    }
+
+    // §58 deleting many rows in one call: the same rows go as when they are deleted one at a time, with the
+    // index refined (so they are spread over several leaves) and duplicates in the list, and what is left
+    // answers queries like a plain scan. Deleting one at a time rewrote a leaf per row (quadratic).
+    {
+      using namespace qtl;
+      int f58 = 0;
+      auto expect = [&](const char *what, bool ok){ if( !ok ){ ++f58; std::cerr << "§58 FAIL " << what << "\n"; } };
+      auto col = [](int i){ return expr(op::column, std::to_string(i)); };
+      auto lit = [](int v){ return expr(op::lit, interval(lex::scalar(v))); };
+      auto all = [&](store &s){ std::set<std::vector<std::string>> got;
+        for( auto r : s[std::vector<lex::scalar>{}] ){ std::vector<std::string> v; for( auto &c : r ){ v.push_back(lex::string::_string(lex::string(c))); } got.insert(v); } return got; };
+      std::mt19937_64 rng(58);
+      for( int refine=0; refine<2; ++refine ){
+        store s; store::root.clear();
+        const int N = 600;
+        std::vector<row> victims; std::set<int> gone_ids;
+        for( int i=0;i<N;++i ){ s[std::vector<lex::scalar>{}] = row{lex::scalar(i), lex::scalar(i%9)}; }
+        if( refine ){ for( int pass=0; pass<4; ++pass ) for( int v : {100, 250, 400, 520} ){ for( auto r : s[col(0) < lit(v)] ){ (void)r; } } }
+        for( int i=0;i<N;++i ){ if( rng()%4==0 ){ victims.push_back(row{lex::scalar(i), lex::scalar(i%9)}); gone_ids.insert(i); } }
+        victims.push_back(victims.front());                                  // a duplicate in the list
+        victims.push_back(row{lex::scalar(100000), lex::scalar(1)});          // a row that is not stored
+        auto gone = store::erase_rows(victims);
+        expect("count of rows removed", gone == gone_ids.size());
+        std::set<std::vector<std::string>> want;
+        for( int i=0;i<N;++i ){ if( !gone_ids.count(i) ){ want.insert({lex::string::_string(lex::string(lex::scalar(i))), lex::string::_string(lex::string(lex::scalar(i%9)))}); } }
+        expect("what is left", all(s) == want);
+        bool right = true;
+        for( int v : {50, 300, 599} ){
+          std::set<std::vector<std::string>> w, g;
+          for( auto &r : want ){ (void)r; }
+          for( int i=0;i<v;++i ){ if( !gone_ids.count(i) ){ w.insert({lex::string::_string(lex::string(lex::scalar(i))), lex::string::_string(lex::string(lex::scalar(i%9)))}); } }
+          for( auto r : s[col(0) < lit(v)] ){ std::vector<std::string> x; for( auto &c : r ){ x.push_back(lex::string::_string(lex::string(c))); } g.insert(x); }
+          right = right && (w == g);
+        }
+        expect("queries after the delete", right);
+        expect("deleting them again removes nothing", store::erase_rows(victims) == 0);
+      }
+      assert(f58 == 0);
+      std::cerr << "§58 batch delete PASSED\n";
     }
 
     exit(0);
