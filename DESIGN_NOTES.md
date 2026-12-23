@@ -509,6 +509,23 @@ floating-point error. The numerically stable approaches are:
 The specific references were researched but not recorded. Welford and Chan are the
 most likely starting points.
 
+**Status 2026-12-22 (first stage built, aggregates not):** a leaf whose range makes the predicate T is
+returned whole, without evaluating its rows (`store::covered_leaf`, store.h section 54). It is sound only
+if the predicate is of a kind `optree::covered_columns()` trusts (comparisons of columns and constants,
+`+ - *`, AND/OR/NOT; not MATCH, functions, names or division) and no row in the leaf is shorter than the
+columns the predicate reads, because such a row gives U whatever the leaf's ranges say (the router
+puts short rows in the lowest child). The leaf keeps `block_summary` (row count, fewest columns) in
+block.h; it is computed once, updated on insert, dropped on erase.
+
+**Where the aggregate hooks are** (marked `HOOK` in the code): (1) `block_summary` in block.h gets the
+per-column statistics (n, sum, min, max, Welford mean and M2) and `combine()` gets Chan's formula;
+(2) the covered-leaf branch of `store::search_vertex` is where a query would add a leaf's summary to an
+accumulator instead of yielding its rows, and fold in the passing rows of a leaf that is only partly
+covered; (3) an interior vertex could cache the combined summary of its children so that a fully covered
+subtree needs no descent. Decided by the owner so far: a stored `''` is counted iff it matches the
+query. Open: whether `''` and missing columns take part in SUM/AVG/MIN/MAX, MIN/MAX on strings, the
+result of an aggregate over no rows, and the statement syntax.
+
 ---
 
 ## 14d. Prefix-compressed string storage — envisioned, not implemented

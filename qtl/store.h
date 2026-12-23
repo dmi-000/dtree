@@ -53,7 +53,13 @@ struct traversal_stats {
   // search_leaf() row satisfied the predicate and was co_yield-ed (before
   // dedup_search drops duplicates and rows outside the handle's prefix).
   inline static unsigned long rows_yielded = 0;
+  // leaves returned whole because the predicate is T over the leaf's range (their rows are not
+  // evaluated, so they are not counted in leaf_rows_evaluated), and the rows in them.
+  inline static unsigned long leaves_accepted = 0;
+  inline static unsigned long rows_accepted = 0;
   static void reset(){
+    leaves_accepted = 0;
+    rows_accepted = 0;
     vertices_visited = 0;
     vertices_pruned = 0;
     leaf_rows_evaluated = 0;
@@ -63,7 +69,8 @@ struct traversal_stats {
     os << "traversal_stats{vertices_visited=" << vertices_visited
        << ", vertices_pruned=" << vertices_pruned
        << ", leaf_rows_evaluated=" << leaf_rows_evaluated
-       << ", rows_yielded=" << rows_yielded << "}\n";
+       << ", rows_yielded=" << rows_yielded
+       << ", leaves_accepted=" << leaves_accepted << ", rows_accepted=" << rows_accepted << "}\n";
   }
 };
 
@@ -2020,6 +2027,17 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // that outlives the generator — `l` is the store's lattice member; `e` is
   // dedup_search's by-value copy (interior frames nest inside its lifetime).
   // Outermost callers must pass lvalues for `e`.
+  // Is every row of leaf `v` (at path p) known to satisfy the predicate? The range form of the predicate
+  // must be T over p's ranges (unknown parts are U, so T holds whatever they are), the predicate may
+  // only be of the kinds covered_columns() trusts, and no row may be too short to have a column it
+  // reads: such a row gives U however the path's ranges look, and the router puts short rows in the
+  // lowest child. store.h section 54.
+  static bool covered_leaf(const vertex &v,const path &p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &re){
+    if( !e.has_value() || !v.is_leaf() ){ return false; }
+    auto need=e.value().covered_columns();
+    if( !need || v.leaf().min_columns() < *need ){ return false; }
+    return re.admits(p) == kleen::T;
+  }
   static  recursive_generator<qtl::row> search_vertex(const lattice &l,path p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &re){
     ++traversal_stats::vertices_visited;
     TRACE(std::cerr << __PRETTY_FUNCTION__ << " " << __LINE__ << '\n';)
@@ -2035,7 +2053,20 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       TRACE(std::cerr << "!=" << !v << '\n';)
       //    if( !v ){ co_return; };
     if( v->is_leaf() ){
-      co_yield search_leaf(l,p,e);
+      if( covered_leaf(*v,p,e,re) ){
+        // every row of this leaf satisfies the predicate: return them without evaluating each.
+        // HOOK for COUNT, SUM, AVG, MIN, MAX, VARIANCE (not implemented): an aggregate query comes
+        // through here too. It would not yield the rows; it would add v->leaf().summary() to an
+        // accumulator with block_summary::combine (the leaf's rows are not read at all), and for a
+        // leaf that is not covered, fold the rows that pass the predicate in one at a time. An
+        // interior vertex whose whole subtree is covered could carry the combined summary of its
+        // children, so that no descent is needed (DESIGN_NOTES.md section 14d).
+        auto blk=v->leaf();   // shares the bytes; an insert during the query clones them
+        ++traversal_stats::leaves_accepted;
+        for( auto cur : blk ){ row r=cur.expand(); ++traversal_stats::rows_accepted; ++traversal_stats::rows_yielded; co_yield r; }
+      }else{
+        co_yield search_leaf(l,p,e);
+      }
     }else{
       TRACE(std::cerr <<  qtl::type_name<decltype(*v)>() << "\n"; )
       TRACE(std::cerr <<  qtl::type_name<decltype(v->divs())>() << "\n"; )
@@ -3897,7 +3928,7 @@ using namespace lex::literals;
         }
         std::set<Row> uniq(inserted.begin(), inserted.end());
         int bad=0;
-        for( auto &q : queries ){
+        for( int pass=0; pass<2; ++pass ) for( auto &q : queries ){
           std::optional<expr> e;
           for( auto &conj : q ){
             std::optional<expr> a;
@@ -3996,6 +4027,71 @@ using namespace lex::literals;
       expect("'' < 'a' stays", (emp<interval{lex::scalar(std::string("a"))}), true);
       assert(f53 == 0);
       std::cerr << "§53 empty string and infinity PASSED\n";
+    }
+
+    // §54 a leaf whose range makes the predicate T is returned whole, without evaluating its rows.
+    // Sound only if the predicate is of a trusted kind and no row is too short to have a column it
+    // reads. (a) the shortcut fires and saves the row evaluation; (b) rows too short for the
+    // predicate's column are not returned just because the leaf's range looks like a match;
+    // (c) predicates it must not trust (a function, MATCH, division) get no shortcut.
+    {
+      using namespace qtl;
+      auto col = [](int i){ return expr(op::column, std::to_string(i)); };
+      auto lit = [](int v){ return expr(op::lit, interval(lex::scalar(v))); };
+      auto rowset = [](store::lval h){ std::set<std::vector<std::string>> got;
+        for( auto r : h ){ std::vector<std::string> v; for( auto &c : r ){ v.push_back(lex::string::_string(lex::string(c))); } got.insert(v); } return got; };
+      int f54 = 0;
+      auto expect = [&](const char *what, bool ok){ if( !ok ){ ++f54; std::cerr << "§54 FAIL " << what << "\n"; } };
+      // (a) one numeric column; the first query splits the index, the second can accept leaves whole
+      {
+        store s54; store::root.clear();
+        for( int i=0;i<400;++i ){ s54[std::vector<lex::scalar>{}] = row{lex::scalar(i)}; }
+        auto q = col(0) >= lit(100) && col(0) < lit(300);
+        // each query splits the index at one more boundary of the predicate; a few passes refine it
+        // until the leaf inside the range is a leaf of its own
+        std::set<std::vector<std::string>> want;
+        for( int i=100;i<300;++i ){ want.insert({lex::string::_string(lex::string(lex::scalar(i)))}); }
+        unsigned long evaluated1 = 0; bool every_pass_right = true; int accepted_on = -1;
+        for( int pass=0; pass<5; ++pass ){
+          traversal_stats::reset();
+          if( rowset(s54[q]) != want ){ every_pass_right = false; }
+          if( pass==0 ){ evaluated1 = traversal_stats::leaf_rows_evaluated; }
+          if( accepted_on<0 && traversal_stats::leaves_accepted>0 ){ accepted_on = pass; }
+        }
+        expect("every pass is right", every_pass_right);
+        expect("leaves accepted whole once the index is refined", accepted_on > 0 && traversal_stats::rows_accepted == 200);
+        expect("accepted rows are not evaluated", traversal_stats::leaf_rows_evaluated < evaluated1 / 2);
+        auto first = std::set<std::vector<std::string>>{}; (void)first;
+        std::cerr << "§54 whole leaves: first accepted on pass " << accepted_on << "; last pass " << traversal_stats::leaves_accepted << " accepted holding "
+                  << traversal_stats::rows_accepted << " rows; rows evaluated " << evaluated1 << " then " << traversal_stats::leaf_rows_evaluated << "\n";
+      }
+      // (b) rows with one column among rows with two; a predicate on column 1
+      {
+        store s54; store::root.clear();
+        std::set<std::vector<std::string>> want;
+        for( int i=0;i<400;++i ){
+          row r = (i%7==0) ? row{lex::scalar(i)} : row{lex::scalar(i), lex::scalar(i)};
+          s54[std::vector<lex::scalar>{}] = r;
+          if( i%7!=0 && i>=100 && i<300 ){ std::vector<std::string> v; for( auto &c : r ){ v.push_back(lex::string::_string(lex::string(c))); } want.insert(v); }
+        }
+        auto q = col(1) >= lit(100) && col(1) < lit(300);
+        for( int pass=0; pass<3; ++pass ){ expect("short rows are not returned", rowset(s54[q]) == want); }
+      }
+      // (c) function and MATCH predicates get no shortcut, and stay right
+      {
+        store s54; store::root.clear();
+        for( int i=0;i<200;++i ){ s54[std::vector<lex::scalar>{}] = row{lex::scalar(i)}; }
+        auto q = (col(0) >= lit(0)) && (expr(operation(op::function, std::string("ABS")), {col(0)}) < lit(1000));
+        traversal_stats::reset();
+        for( int pass=0; pass<3; ++pass ){ expect("function predicate", rowset(s54[q]).size() == 200); }
+        expect("no shortcut for a function", traversal_stats::leaves_accepted == 0);
+        expect("not trusted: function", !q.covered_columns().has_value());
+        auto m = expr(op::match, {col(0), expr(op::lit, std::string("a.*"))});
+        expect("not trusted: match", !m.covered_columns().has_value());
+        expect("trusted: comparison", (col(1) < lit(3)).covered_columns() == std::optional<std::size_t>(2));
+      }
+      assert(f54 == 0);
+      std::cerr << "§54 whole-leaf acceptance PASSED\n";
     }
 
     exit(0);

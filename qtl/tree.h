@@ -1127,6 +1127,33 @@ class optree:public BASE_T{
  // The expression to test against a RANGE of rows: every column-dependent
  // part that must not be judged over a range is replaced by unknown, so
  // admits() on the result returns F only if no row in the range can match.
+ // If a T verdict over a range of rows may be taken to mean "every row satisfies this": the number
+ // of columns the expression reads (the largest column index plus one), else nothing. Only
+ // comparisons of columns and constants, the arithmetic + - *, and AND, OR and NOT qualify; matches,
+ // functions (PRINT must run for each row), names and division do not.
+ std::optional<std::size_t> covered_columns()const{
+   std::size_t need=0;
+   if( !covered_columns_walk(*this,need) ){ return std::nullopt; }
+   return need;
+ }
+ private:
+ static bool covered_columns_walk(const base_t &t,std::size_t &need){
+   switch( t.o ){
+   case qtl::op::lit: break;
+   case qtl::op::column:{
+     if( !t.identifier || t.identifier->empty() ){ return false; }
+     for( char c : *t.identifier ){ if( c<'0' || c>'9' ){ return false; } }
+     need=std::max(need,(std::size_t)std::stoul(*t.identifier)+1);
+   };break;
+   case qtl::op::equal_to: case qtl::op::not_equal_to: case qtl::op::less: case qtl::op::greater:
+   case qtl::op::less_equal: case qtl::op::greater_equal: case qtl::op::plus: case qtl::op::minus:
+   case qtl::op::multiplies: case qtl::op::logical_and: case qtl::op::logical_or: case qtl::op::complement: break;
+   default: return false;
+   }
+   for( auto const &b:t.branches ){ if( !covered_columns_walk(b,need) ){ return false; } }
+   return true;
+ }
+ public:
  optree range_form()const{
    optree r(*this);
    to_range_form(r);

@@ -10,7 +10,9 @@
 // PREFIX_COMPRESSION_PLAN.md, sections 3 and 6); phase 4 fills them in.
 #include "row.h"
 #include "container.h"
+#include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace qtl {
@@ -47,12 +49,32 @@ private:
   lex_t r_;
 };
 
+// What is known about a leaf's rows without reading them one by one (DESIGN_NOTES.md section 14d,
+// "aggregate caching"). A whole-leaf answer to a query, or an aggregate over a leaf that the query
+// covers entirely, reads this instead of the rows.
+//
+//   HOOK for SUM, AVG, MIN, MAX, VARIANCE (not implemented): add per-column statistics here, for the
+//   columns that hold numbers: n, sum, min, max and, for variance, the mean and M2 of Welford's
+//   algorithm. combine() below is where two summaries merge (Chan's formula for mean and M2: n=na+nb,
+//   mean=(na*ma+nb*mb)/n, M2=M2a+M2b+(ma-mb)^2*na*nb/n); interior nodes would combine their children.
+//   Invalidation: block::insert can update a summary incrementally (count, sum, min, max, Welford);
+//   block::erase cannot subtract min, max or M2, so it drops the summary and it is recomputed from the
+//   rows on the next request (as min_columns already does). A stored '' is a value: it counts when
+//   the query matches it; whether it takes part in SUM is the owner's call, not made yet.
+struct block_summary {
+  std::size_t count = 0;                                              // rows
+  std::size_t min_cols = std::numeric_limits<std::size_t>::max();     // the fewest columns in any row
+  static block_summary combine(const block_summary &a, const block_summary &b){
+    return { a.count + b.count, std::min(a.min_cols, b.min_cols) };
+  }
+};
+
 class block {
 public:
   using lex_t = rows::lex_t;
   // The bytes are shared between copies and cloned by the first writer. A query takes a
   // copy of the block (a pointer) and reads it while the store is free to insert or erase.
-  block() : p_(std::make_shared<lex_t>()) {}
+  block() : p_(std::make_shared<lex_t>()), summary_(block_summary{}) {}
   explicit block(const rows &rs) : block() { for( auto const &r : rs ){ insert(r); } }
   // adopt serialised bytes (a loaded leaf); counts the rows once
   explicit block(lex_t bytes) : p_(std::make_shared<lex_t>(std::move(bytes))) {
@@ -61,6 +83,18 @@ public:
 
   std::size_t size() const { return n_; }
   bool empty() const { return n_ == 0; }
+  // The summary of the rows, computed by one pass the first time it is asked for and kept until an
+  // erase drops it. A leaf may be accepted whole for a predicate that reads column k only if no row has
+  // k or fewer columns: such a row gives U however the leaf's ranges look.
+  const block_summary &summary() const {
+    if( !summary_ ){
+      block_summary m;
+      for( auto c : *this ){ m = block_summary::combine(m, {1, c.size()}); }
+      summary_ = m;
+    }
+    return *summary_;
+  }
+  std::size_t min_columns() const { return summary().min_cols; }
   const lex_t &bytes() const { return *p_; }
 
   void insert(const row &r){
@@ -68,6 +102,7 @@ public:
     for( auto const &x : r ){ l.push_back(x); }
     own().push_back(l);
     ++n_;
+    if( summary_ ){ summary_ = block_summary::combine(*summary_, {1, r.size()}); }
   }
 
   // removes every row equal to r; returns how many
@@ -77,7 +112,7 @@ public:
     for( auto c : *this ){
       if( c.expand() == r ){ ++gone; } else { keep.push_back(c.bytes()); }
     }
-    if( gone ){ p_ = std::make_shared<lex_t>(std::move(keep)); n_ -= gone; }
+    if( gone ){ p_ = std::make_shared<lex_t>(std::move(keep)); n_ -= gone; summary_.reset(); }
     return gone;
   }
 
@@ -108,15 +143,16 @@ public:
     std::pair<block, block> ret;
     for( auto c : *this ){
       auto r = c.expand();
-      (lower(r) ? ret.first : ret.second).append(c.bytes());
+      (lower(r) ? ret.first : ret.second).append(c.bytes(), r.size());
     }
     return ret;
   }
 
 private:
-  void append(const row::lex_t &r){ own().push_back(r); ++n_; }
+  void append(const row::lex_t &r, std::size_t cols){ own().push_back(r); ++n_; if( summary_ ){ summary_ = block_summary::combine(*summary_, {1, cols}); } }
   lex_t &own(){ if( p_.use_count() > 1 ){ p_ = std::make_shared<lex_t>(*p_); } return *p_; }
   std::shared_ptr<lex_t> p_;
+  mutable std::optional<block_summary> summary_;   // unknown after adopting bytes or erasing; see summary()
   std::size_t n_ = 0;
 };
 
@@ -180,6 +216,17 @@ int main(){
     bool same = kept.size() == rs.size() && std::equal(kept.begin(), kept.end(), rs.begin());
     expect("rows outlive block", same && col && *col == rs[0][0]);
     for( auto j : junk ){ delete[] j; } }
+  // the summary: row count and the fewest columns, kept through insert, erase, split and adoption
+  { block d; expect("empty summary", d.summary().count==0 && d.min_columns()==std::numeric_limits<std::size_t>::max());
+    d.insert(row{S("a"),S("b"),S("c")}); expect("one row", d.summary().count==1 && d.min_columns()==3);
+    d.insert(row{S("a")}); expect("a shorter row", d.min_columns()==1);
+    d.insert(row{S("a"),S("b")}); expect("count 3", d.summary().count==3 && d.min_columns()==1);
+    d.erase(row{S("a")}); expect("erase drops the summary, recomputed", d.summary().count==2 && d.min_columns()==2);
+    block adopted(d.bytes()); expect("adopted bytes", adopted.summary().count==2 && adopted.min_columns()==2);
+    block big(rs); auto [lo,hi] = big.split([&](const row &r){ return r.size()<2; });
+    expect("split summaries", lo.summary().count+hi.summary().count==big.summary().count && lo.min_columns()==0 && hi.min_columns()>=2);
+    auto c = qtl::block_summary::combine(lo.summary(), hi.summary());
+    expect("combine", c.count==big.summary().count && c.min_cols==big.min_columns()); }
   // empty block
   { block e; expect("empty", e.empty() && e.expand().empty() && e.begin().operator!=(e.end()) == false); }
   if( bad ){ std::cerr << "block tests FAILED: " << bad << "\n"; return 1; }
