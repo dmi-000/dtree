@@ -146,6 +146,17 @@ help:
 	@echo "CXXSTD defaults to -std=c++20; override e.g. 'make CXXSTD=-std=c++17'"
 	@echo "for the old C++17 toolchain path (see TOOLCHAIN_ISSUES.md)."
 
+# soak: a randomized store-against-model run (tools/soak/soak.cpp). Not part of check, which stays quick.
+#   make soak [SOAK_SEEDS=20] [SOAK_ROUNDS=100]
+SOAK_SEEDS ?= 20
+SOAK_ROUNDS ?= 100
+build/soak: tools/soak/soak.cpp $(wildcard qtl/*.h)
+	mkdir -p build
+	$(CXX) -std=c++20 -O1 -g -w -I/opt/homebrew/include -iquote . -o $@ $<
+soak: build/soak
+	set -o pipefail; build/soak 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
+	set -o pipefail; build/soak --mixed 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
+
 -include $(wildcard *.d)
 
-.PHONY: all tests check clean cleanlog info help
+.PHONY: all tests check clean cleanlog info help soak

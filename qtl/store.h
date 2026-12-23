@@ -2032,8 +2032,9 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // only be of the kinds covered_columns() trusts, and no row may be too short to have a column it
   // reads: such a row gives U however the path's ranges look, and the router puts short rows in the
   // lowest child. store.h section 54.
+  inline static bool whole_leaf_shortcut = true;   // off: every row is evaluated (for tests and timing)
   static bool covered_leaf(const vertex &v,const path &p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &re){
-    if( !e.has_value() || !v.is_leaf() ){ return false; }
+    if( !whole_leaf_shortcut || !e.has_value() || !v.is_leaf() ){ return false; }
     auto need=e.value().covered_columns();
     if( !need || v.leaf().min_columns() < *need ){ return false; }
     return re.admits(p) == kleen::T;
