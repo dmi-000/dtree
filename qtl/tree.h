@@ -1188,7 +1188,7 @@ class optree:public BASE_T{
    t=base_t(OP(qtl::op::lit, V(qtl::kleen::U)));
  }
  public:
-#define BASE_T std::map<int,std::set<typename V::b_t>>
+#define BASE_T std::map<int,std::set<typename V::b_t,qtl::boundary_order<typename V::b_t>>>
  class hints:public BASE_T{
    using base_t=BASE_T;
    #undef BASE_T

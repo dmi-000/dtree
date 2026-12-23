@@ -1221,7 +1221,8 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   }
 
 #if 1
-  static std::optional<boundary_t> partcount0(int i, const sample<row> &p, const sample<row> &f, const std::set<boundary_t> &B){
+  template<class Set>
+  static std::optional<boundary_t> partcount0(int i, const sample<row> &p, const sample<row> &f, const Set &B){
     TRACE( std::cerr << __PRETTY_FUNCTION__ << "(\n" << i << ","  << p << ",\n" << f << "," << B << ")" << '\n'; )
 
     if( p.empty()||f.empty() ){ return {}; }
@@ -1256,7 +1257,8 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     TRACE( if( ret ){ std::cerr << *ret << '\n'; } )
     return ret;
   }
-  static std::tuple<int,boundary_t> partcount(int i, const sample<row> &p, const sample<row> &f, const std::set<boundary_t> &B){
+  template<class Set>
+  static std::tuple<int,boundary_t> partcount(int i, const sample<row> &p, const sample<row> &f, const Set &B){
     TRACE( std::cerr << __PRETTY_FUNCTION__ << "(\n" << i << ","  << p << ",\n" << f << "," << B << ")" << '\n'; )
     std::tuple<int,boundary_t> ret={-1,{}};
     using val_t=std::remove_cv_t<std::remove_reference_t<decltype((*p.begin())[i])>>;
@@ -1300,7 +1302,8 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   //     }
 
 #ifdef DTREE_LEGACY_ITERATOR
-  static std::optional<boundary_t> choosesplit(int i, const lattice::iterator &ki, const std::set<boundary_t> &B){
+  template<class Set>
+  static std::optional<boundary_t> choosesplit(int i, const lattice::iterator &ki, const Set &B){
     TRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << i << "," << ki.stack().predicate.expr()->stringify() << "," << B << ")" << "\n"; );
     std::optional<boundary_t> ret;
     path p=ki.path();
@@ -4148,6 +4151,43 @@ using namespace lex::literals;
       }
       assert(f55 == 0);
       std::cerr << "§55 prefix handles use the index PASSED\n";
+    }
+
+    // §56 the candidate split boundaries are kept in a std::set, whose comparator must be a strict weak
+    // ordering. basic_boundary::operator< is not one (a pole, the end with no value, is below everything
+    // and everything is below it), and an empty string in a query produces a pole: libc++'s hardened mode
+    // aborted in section 49 and with libstdc++ the behaviour is undefined. boundary_order is a total order;
+    // every triple of awkward boundaries must obey irreflexivity, asymmetry and transitivity.
+    {
+      using namespace qtl;
+      std::vector<boundary_t> bs;
+      for( auto v : {std::string(), std::string("a"), std::string("ab"), std::string("b"), std::string("a\0b",3), std::string("\xff\xff")} ){
+        bs.push_back(boundary_t(lex::scalar(v), infi)); bs.push_back(boundary_t(lex::scalar(v), supre));
+      }
+      for( double d : {-1.0, 0.0, 0.5, 1.0, 1e300} ){ bs.push_back(boundary_t(lex::scalar(d), infi)); bs.push_back(boundary_t(lex::scalar(d), supre)); }
+      bs.push_back(boundary_t());                               // the pole itself
+      auto violations = [&](auto less){
+        int bad = 0;
+        for( auto &a : bs ){
+          if( less(a,a) ){ ++bad; }
+          for( auto &b : bs ){
+            if( less(a,b) && less(b,a) ){ ++bad; }
+            for( auto &c : bs ){ if( less(a,b) && less(b,c) && !less(a,c) ){ ++bad; } }
+          }
+        }
+        return bad;
+      };
+      int ours = violations(boundary_order<boundary_t>());
+      int evaluator = violations([](const boundary_t &a, const boundary_t &b){ return a < b; });
+      std::cerr << "§56 strict-weak-order violations over " << bs.size() << " boundaries: boundary_order " << ours
+                << ", basic_boundary::operator< " << evaluator << " (the evaluator's ordering, not for std::set)\n";
+      assert(ours == 0);
+      std::set<boundary_t, boundary_order<boundary_t>> set;          // and a set built from them has no duplicates
+      for( auto &b : bs ){ set.insert(b); set.insert(b); }
+      std::size_t distinct = 0;                                     // elements no earlier one is equivalent to
+      for( std::size_t i=0;i<bs.size();++i ){ bool dup=false; for( std::size_t j=0;j<i && !dup;++j ){ dup = !boundary_order<boundary_t>()(bs[i],bs[j]) && !boundary_order<boundary_t>()(bs[j],bs[i]); } if( !dup ){ ++distinct; } }
+      assert(set.size() == distinct && distinct == bs.size()-1);     // the pole appears twice in the list
+      std::cerr << "§56 boundary ordering PASSED\n";
     }
 
     exit(0);

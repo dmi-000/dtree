@@ -157,6 +157,23 @@ soak: build/soak
 	set -o pipefail; build/soak 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
 	set -o pipefail; build/soak --mixed 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
 
+# harden: the store test and a short soak under AddressSanitizer + UBSan with the standard library's
+# checking on (bad iterators, out-of-range access, and a comparator that is not a strict weak ordering).
+# libc++ (macOS, clang):  make harden
+# libstdc++ (Linux):      make harden HARDEN_DEFS='-D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS'
+HARDEN_DEFS ?= -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG
+HARDEN_FLAGS = -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(HARDEN_DEFS) -I/opt/homebrew/include -iquote .
+build/store_hard: qtl/store.h test.cpp $(wildcard qtl/*.h)
+	mkdir -p build
+	$(CXX) $(HARDEN_FLAGS) -DTEST_H='"qtl/store.h"' -o $@ test.cpp
+build/soak_hard: tools/soak/soak.cpp $(wildcard qtl/*.h)
+	mkdir -p build
+	$(CXX) $(HARDEN_FLAGS) -o $@ tools/soak/soak.cpp
+harden: build/store_hard build/soak_hard
+	ASAN_OPTIONS=detect_leaks=0:handle_abort=1 build/store_hard < /dev/null > build/store_hard.out 2>&1; test $$? -eq 0 && echo "harden: store test OK" || { tail -5 build/store_hard.out; exit 1; }
+	set -o pipefail; ASAN_OPTIONS=detect_leaks=0:handle_abort=1 build/soak_hard 1 10 60 2>&1 | grep -a '^SOAK\|^soak\|ERROR: Addr'
+	set -o pipefail; ASAN_OPTIONS=detect_leaks=0:handle_abort=1 build/soak_hard --mixed 1 10 60 2>&1 | grep -a '^SOAK\|^soak\|ERROR: Addr'
+
 -include $(wildcard *.d)
 
-.PHONY: all tests check clean cleanlog info help soak
+.PHONY: all tests check clean cleanlog info help soak harden

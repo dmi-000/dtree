@@ -324,6 +324,20 @@ namespace qtl{
     return ret;
   }
   }; // end class basic_boundary
+
+  // A total order on boundaries for std::set: the value's bytes, then the sign of the end.
+  // basic_boundary::operator< is the evaluator's ordering, in which a pole (an end with no value) is
+  // below everything and everything is below a pole, so two poles are each less than the other; that is
+  // not a strict weak ordering and std::set must not be given it (libc++'s hardened mode reports it,
+  // and with libstdc++ it is undefined behaviour). Used for the sets of candidate split boundaries.
+  template<class B>
+  struct boundary_order{
+    bool operator()(const B &a,const B &b)const{
+      if( a.value()<b.value() ){ return true; }
+      if( b.value()<a.value() ){ return false; }
+      return a.ma()<b.ma();
+    }
+  };
 #if 1
   template<typename S>
   basic_boundary<S> operator+(const S &v,const lim &l){
