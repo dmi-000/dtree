@@ -23,6 +23,7 @@ namespace qtl{
   using x3::char_;
   using x3::lit;
   using x3::double_;
+  using x3::_pass;
   using x3::bin;
   using x3::hex;
   using x3::oct;
@@ -96,6 +97,17 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
 		   std::cerr << __LINE__ << "\n";
                    NOTRACE( std::cerr << "_val=" << _val(ctx) << "\n"; )
 		 })
+	       {
+	         const std::string text(boost::fusion::at_c<0>(_attr(ctx)).begin(),boost::fusion::at_c<0>(_attr(ctx)).end());
+	         const lex::number::sem value(text);
+	         // storage holds exponents from about -6175 to 6144; beyond them a literal would be stored
+	         // as the overflow code or as 0, which is a different number: reject it
+	         if( !value.fits() ){
+	           std::cout << "error: number out of range: " << text << "\n";
+	           _pass(ctx)=false;
+	           return;
+	         }
+	       }
 	       _val(ctx)=qtl::expr(
                            qtl::operation(
                              qtl::op::lit,

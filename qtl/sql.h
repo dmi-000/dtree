@@ -650,15 +650,26 @@ static void statement_tests(){
   expect("the empty string is stored", run({"SELECT * FROM s7;"}), "\"\"_s", 1);
 
   // numeric literals are read as decimal text, not through a double: a value beyond the range of a
-  // double is stored, and one beyond the number type's range is the overflow code above every number
+  // double is stored. One beyond what storage holds (exponent above 6144, or nonzero and too small to
+  // keep) is refused, because it would be stored as the overflow code or as 0, a different number.
   run({"INSERT INTO s9 VALUES 5;","INSERT INTO s9 VALUES 12;","INSERT INTO s9 VALUES 1e308;","INSERT INTO s9 VALUES 1E1000;",
-       "INSERT INTO s9 VALUES 1E7000;","INSERT INTO s9 VALUES -1E1000;"});
+       "INSERT INTO s9 VALUES 1E6144;","INSERT INTO s9 VALUES -1E1000;"});
   expect("six numbers stored", run({"SELECT col1 FROM s9;"}), "_s,", 6);
-  expect("above 1E1000: only the overflow code", run({"SELECT col1 FROM s9 WHERE col1 > 1E1000;"}), "_s,", 1);
+  expect("above 1E1000", run({"SELECT col1 FROM s9 WHERE col1 > 1E1000;"}), "_s,", 1);
   expect("above 1e308", run({"SELECT col1 FROM s9 WHERE col1 > 1e308;"}), "_s,", 2);
   expect("below 5", run({"SELECT col1 FROM s9 WHERE col1 < 5;"}), "_s,", 1);
   expect("between 5 and 1E1000", run({"SELECT col1 FROM s9 WHERE col1 > 5 AND col1 < 1E1000;"}), "_s,", 2);
   expect("1E1000 is found by equality", run({"SELECT col1 FROM s9 WHERE col1 == 1E1000;"}), "_s,", 1);
+  for( const char *big : {"1E6145","1E7000","-1E7000","123e999999"} ){
+    expect(big, run({std::string("INSERT INTO s9 VALUES ")+big+";"}), "number out of range", 1);
+  }
+  for( const char *tiny : {"1E-7000","-1E-7000","1e-99999"} ){
+    expect(tiny, run({std::string("INSERT INTO s9 VALUES ")+tiny+";"}), "number out of range", 1);
+  }
+  expect("out-of-range literals insert nothing", run({"SELECT col1 FROM s9;"}), "_s,", 6);
+  run({"INSERT INTO s9 VALUES 1E-6144;"});
+  expect("the smallest kept magnitude is stored", run({"SELECT col1 FROM s9 WHERE col1 > 0 AND col1 < 1;"}), "_s,", 1);
+  expect("0 and 0.0 are in range", run({"INSERT INTO s9 VALUES 0;","INSERT INTO s9 VALUES 0.0e5;"}), "number out of range", 0);
 
   qtl::store::root.clear();
   qtl::symtab=symtab0;

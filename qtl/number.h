@@ -339,6 +339,16 @@ public:
         }
     normalize();
   }
+  // Can the number be stored exactly in the supported range? False for a magnitude above the range
+  // (it would be stored as the overflow code, so 1E7000 and 1E8000 would be the same value) and for
+  // a nonzero one below it (it would be stored as 0). A layer that reads numbers from text can
+  // reject such a literal instead.
+  bool fits()const{
+    if( m.empty() ){ return true; }
+    if( e>std::numeric_limits<number>::max_exponent10 ){ return false; }
+    auto i=std::upper_bound(schema.begin(),schema.end(),p(*this));
+    return i!=schema.begin() && i!=schema.end();
+  }
   operator string()const{
       /**/NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << *this << ")" << std::endl; )
 	if( m.empty() ){ return string(std::string("\x80")); }
