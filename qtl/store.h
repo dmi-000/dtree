@@ -2119,6 +2119,15 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     // unordered_set of the encoded strings is cheaper to hash/compare than
     // qtl::row's element-wise operator< (row.h:272-275, used by std::set).
     std::unordered_set<std::string> seen;
+    // The rows in view begin with `prefix`, so the traversal is told: each prefix column must equal its
+    // value. Without this a prefix handle read every row of the store; with it the index prunes on the
+    // prefix and splits on its columns like any other predicate. A row too short for a prefix column
+    // is U there, so it is not matched, as the check below also requires.
+    for( std::size_t i=0; i<prefix.size(); ++i ){
+      auto eq = qtl::expr(qtl::op::column, std::to_string(i)) == qtl::expr(qtl::op::lit, qtl::interval(prefix[i]));
+      e = e.has_value() ? qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>>(e.value() && eq)
+                        : qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>>(eq);
+    }
     const auto re = e.range_form(); // what interior vertices are tested against
     for( auto r : search_vertex(l,p,e,re) ){
       if( r.size() < prefix.size() || !std::equal(prefix.begin(), prefix.end(), r.begin()) ){ continue; }
@@ -4093,6 +4102,52 @@ using namespace lex::literals;
       }
       assert(f54 == 0);
       std::cerr << "§54 whole-leaf acceptance PASSED\n";
+    }
+
+    // §55 a prefix handle tells the search about its prefix: the index prunes and splits on the prefix
+    // columns, where it used to read every row of the store and filter afterwards. The answers are the
+    // same; the rows evaluated fall once the index has learned the prefix columns.
+    {
+      using namespace qtl;
+      int f55 = 0;
+      auto expect = [&](const char *what, bool ok){ if( !ok ){ ++f55; std::cerr << "§55 FAIL " << what << "\n"; } };
+      store s55; store::root.clear();
+      std::mt19937_64 rng(55);
+      std::vector<std::vector<lex::scalar>> data;
+      for( int i=0;i<3000;++i ){
+        std::vector<lex::scalar> v{ lex::scalar(std::string("w") + std::to_string(rng()%40)), lex::scalar((int)(rng()%10)), lex::scalar(i) };
+        if( i%11==0 ){ v.resize(1); }                       // some rows have only the first column
+        data.push_back(v);
+        row r; for( auto &x : v ){ r.push_back(x); }
+        s55[std::vector<lex::scalar>{}] = r;
+      }
+      auto enc_row = [](const row &r){ std::vector<std::string> v; for( auto &c : r ){ v.push_back(lex::string::_string(lex::string(c))); } return v; };
+      for( int cols=1; cols<=2; ++cols ){
+        unsigned long first_eval = 0, last_eval = 0;
+        for( int pass=0; pass<4; ++pass ){
+          bool right = true; unsigned long eval = 0;
+          for( int k=0;k<40;++k ){
+            std::vector<lex::scalar> prefix{ lex::scalar(std::string("w") + std::to_string(k)) };
+            if( cols==2 ){ prefix.push_back(lex::scalar(k%10)); }
+            std::set<std::vector<std::string>> want, got;
+            for( auto &v : data ){
+              if( v.size() < prefix.size() ){ continue; }
+              bool match = true; for( size_t i=0;i<prefix.size() && match;++i ){ match = (v[i]==prefix[i]); }
+              if( match ){ row r; for( auto &x : v ){ r.push_back(x); } want.insert(enc_row(r)); }
+            }
+            traversal_stats::reset();
+            for( auto r : s55[prefix] ){ got.insert(enc_row(r)); }
+            eval += traversal_stats::leaf_rows_evaluated;
+            if( got != want ){ right = false; }
+          }
+          expect(("answers, columns " + std::to_string(cols) + ", pass " + std::to_string(pass)).c_str(), right);
+          if( pass==0 ){ first_eval = eval; } last_eval = eval;
+        }
+        std::cerr << "§55 " << cols << "-column prefix: rows evaluated " << first_eval << " (first pass) then " << last_eval << " (fourth)\n";
+        expect("the index learns the prefix", last_eval < first_eval / 4);
+      }
+      assert(f55 == 0);
+      std::cerr << "§55 prefix handles use the index PASSED\n";
     }
 
     exit(0);

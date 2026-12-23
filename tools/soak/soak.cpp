@@ -112,8 +112,18 @@ int main(int argc, char **argv){
         log.push_back("query " + show(q) + (store::whole_leaf_shortcut ? "" : "  [shortcut off]"));
         traversal_stats::reset();
         std::set<Row> got, want;
-        for( auto r : s[build(q)] ){ Row k; for( auto &c : r ){ k.push_back(enc(c)); } got.insert(k); }
-        for( auto &r : model ){ if( eval(q,r)==2 ){ want.insert(r); } }
+        // one query in three is restricted to a prefix: the first one or two columns of a stored row
+        std::vector<lex::scalar> prefix;
+        if( g()%3==0 && !model.empty() ){
+          auto it = model.begin(); std::advance(it, g()%model.size());
+          size_t k = 1 + g()%2; for( size_t i=0;i<k && i<it->size();++i ){ prefix.push_back(lex::scalar(lex::raw((*it)[i]))); }
+        }
+        auto has_prefix = [&](const Row &r){ if( r.size()<prefix.size() ){ return false; }
+          for( size_t i=0;i<prefix.size();++i ){ if( r[i]!=enc(prefix[i]) ){ return false; } } return true; };
+        if( !prefix.empty() ){ log.push_back("  restricted to a prefix of " + std::to_string(prefix.size()) + " column(s)"); }
+        auto handle = prefix.empty() ? s[std::vector<lex::scalar>{}] : s[prefix];
+        for( auto r : handle[build(q)] ){ Row k; for( auto &c : r ){ k.push_back(enc(c)); } got.insert(k); }
+        for( auto &r : model ){ if( eval(q,r)==2 && has_prefix(r) ){ want.insert(r); } }
         ++queries; shortcut_leaves += traversal_stats::leaves_accepted;
         if( got != want ){ fail("got " + std::to_string(got.size()) + " rows, expected " + std::to_string(want.size())); break; }
       }
