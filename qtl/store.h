@@ -56,9 +56,12 @@ struct traversal_stats {
   // leaves returned whole because the predicate is T over the leaf's range (their rows are not
   // evaluated, so they are not counted in leaf_rows_evaluated), and the rows in them.
   inline static unsigned long leaves_accepted = 0;
+  // leaves not read at all because the predicate cannot be T over the values the leaf holds
+  inline static unsigned long leaves_skipped = 0;
   inline static unsigned long rows_accepted = 0;
   static void reset(){
     leaves_accepted = 0;
+    leaves_skipped = 0;
     rows_accepted = 0;
     vertices_visited = 0;
     vertices_pruned = 0;
@@ -2101,11 +2104,30 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // reads: such a row gives U however the path's ranges look, and the router puts short rows in the
   // lowest child. store.h section 54.
   inline static bool whole_leaf_shortcut = true;   // off: every row is evaluated (for tests and timing)
-  static bool covered_leaf(const vertex &v,const path &p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &re){
-    if( !whole_leaf_shortcut || !e.has_value() || !v.is_leaf() ){ return false; }
+  inline static bool use_leaf_ranges = true;       // off: a leaf is judged by its path alone, not by the values it holds
+  // A leaf is a box in the path's coordinates, and the rows may fill less of it. This is the path with each
+  // column also limited to the range of the values the leaf's block holds (store.h section 59): a leaf with
+  // no lower bound on a column whose smallest value is 0 is, for a predicate, a leaf that starts at 0.
+  static path narrowed_by_data(const path &p, const block &b){
+    path q = p;
+    for( std::size_t c=0; c<b.columns_seen(); ++c ){
+      auto r = b.column_range(c);
+      if( !r ){ continue; }
+      const lex::scalar lo(lex::raw(std::string(r->first))), hi(lex::raw(std::string(r->second)));
+      q = q + segment((int)c, interval(boundary_t(lo, infi), boundary_t(hi, supre)));   // closed at both ends
+    }
+    return q;
+  }
+  // What the range form of the predicate says over the leaf: F means no row of it can satisfy the predicate,
+  // T that the predicate holds whatever the unknown parts are.
+  static std::optional<kleen> leaf_verdict(const vertex &v,const path &p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &re){
+    if( !e.has_value() || !v.is_leaf() ){ return std::nullopt; }
+    return re.admits(use_leaf_ranges ? narrowed_by_data(p, v.leaf()) : p);
+  }
+  static bool covered_leaf(const vertex &v,const std::optional<kleen> &verdict,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
+    if( !whole_leaf_shortcut || !verdict || *verdict != kleen::T ){ return false; }
     auto need=e.value().covered_columns();
-    if( !need || v.leaf().min_columns() < *need ){ return false; }
-    return re.admits(p) == kleen::T;
+    return need && v.leaf().min_columns() >= *need;
   }
   static  recursive_generator<qtl::row> search_vertex(const lattice &l,path p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &re){
     ++traversal_stats::vertices_visited;
@@ -2122,7 +2144,11 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       TRACE(std::cerr << "!=" << !v << '\n';)
       //    if( !v ){ co_return; };
     if( v->is_leaf() ){
-      if( covered_leaf(*v,p,e,re) ){
+      const auto verdict = leaf_verdict(*v,p,e,re);
+      if( verdict && *verdict == kleen::F && use_leaf_ranges ){
+        // over the values this leaf holds the predicate cannot be T: no row of it can be returned
+        ++traversal_stats::leaves_skipped;
+      }else if( covered_leaf(*v,verdict,e) ){
         // every row of this leaf satisfies the predicate: return them without evaluating each.
         // HOOK for COUNT, SUM, AVG, MIN, MAX, VARIANCE (not implemented): an aggregate query comes
         // through here too. It would not yield the rows; it would add v->leaf().summary() to an
@@ -4389,6 +4415,66 @@ using namespace lex::literals;
       }
       assert(f58 == 0);
       std::cerr << "§58 batch delete PASSED\n";
+    }
+
+    // §59 a leaf is a box in the path's coordinates and its rows may fill less of it. Each leaf keeps the range
+    // of the values it holds in every column, and a query narrows the leaf's path by it: a leaf with no
+    // lower bound whose smallest value is 0 answers "x >= 0" whole, and a leaf that holds no value below 100
+    // is not read for "x < 50". The ranges follow inserts and deletes.
+    {
+      using namespace qtl;
+      int f59 = 0;
+      auto expect = [&](const char *what, bool ok){ if( !ok ){ ++f59; std::cerr << "§59 FAIL " << what << "\n"; } };
+      auto col = [](int i){ return expr(op::column, std::to_string(i)); };
+      auto lit = [](int v){ return expr(op::lit, interval(lex::scalar(v))); };
+      auto count = [&](store &s, const expr &e){ long n = 0; for( auto r : s[e] ){ (void)r; ++n; } return n; };
+      // (a) the unbounded leaf is accepted whole
+      {
+        store s; store::root.clear();
+        for( int i=0;i<300;++i ){ s[std::vector<lex::scalar>{}] = row{lex::scalar(i)}; }
+        for( int pass=0; pass<4; ++pass ){ for( int v : {100, 200} ){ count(s, col(0) < lit(v)); } }
+        traversal_stats::reset();
+        auto n = count(s, col(0) >= lit(0));
+        expect("x >= 0 returns every row", n == 300);
+        expect("every leaf, including the one with no lower bound, is accepted whole", traversal_stats::leaf_rows_evaluated == 0 && traversal_stats::rows_accepted == 300);
+        store::use_leaf_ranges = false; traversal_stats::reset();
+        n = count(s, col(0) >= lit(0));
+        store::use_leaf_ranges = true;
+        expect("without the ranges the same answer, with rows evaluated", n == 300 && traversal_stats::leaf_rows_evaluated > 0);
+      }
+      // (b) a leaf that holds nothing the predicate can match is not read, even before the index is split
+      {
+        store s; store::root.clear();
+        for( int i=100;i<400;++i ){ s[std::vector<lex::scalar>{}] = row{lex::scalar(i)}; }
+        traversal_stats::reset();
+        auto n = count(s, col(0) < lit(50));
+        expect("nothing below 50", n == 0);
+        expect("the leaf is not read", traversal_stats::leaves_skipped == 1 && traversal_stats::leaf_rows_evaluated == 0);
+        traversal_stats::reset();
+        n = count(s, col(0) < lit(150));
+        expect("50 rows below 150", n == 50 && traversal_stats::leaf_rows_evaluated > 0);
+      }
+      // (c) the ranges follow deletes (an extreme goes) and inserts (a new extreme arrives)
+      {
+        store s; store::root.clear();
+        for( int i=0;i<10;++i ){ s[std::vector<lex::scalar>{}] = row{lex::scalar(i)}; }
+        s[row{lex::scalar(0)}] = nullptr;
+        expect("after the smallest is deleted, nothing is below 1", count(s, col(0) < lit(1)) == 0);
+        s[std::vector<lex::scalar>{}] = row{lex::scalar(-3)};
+        expect("a new smallest is found", count(s, col(0) < lit(0)) == 1);
+        store::erase_rows({row{lex::scalar(9)}, row{lex::scalar(8)}});
+        expect("after the largest are deleted, nothing is above 7", count(s, col(0) > lit(7)) == 0 && count(s, col(0) > lit(6)) == 1);
+      }
+      // (d) rows that lack a column do not make a leaf look like a match
+      {
+        store s; store::root.clear();
+        for( int i=0;i<50;++i ){ s[std::vector<lex::scalar>{}] = (i%5==0) ? row{lex::scalar(i)} : row{lex::scalar(i), lex::scalar(i)}; }
+        long want = 0; for( int i=0;i<50;++i ){ if( i%5!=0 && i>=10 ){ ++want; } }
+        bool right = true; for( int pass=0; pass<4; ++pass ){ right = right && (count(s, col(1) >= lit(10)) == want); }
+        expect("short rows are not returned", right);
+      }
+      assert(f59 == 0);
+      std::cerr << "§59 leaf column ranges PASSED\n";
     }
 
     exit(0);

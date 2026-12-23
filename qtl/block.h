@@ -53,6 +53,12 @@ public:
     for( auto it = r_.begin(), e = r_.end(); it != e; ++it ){ ++n; }
     return n;
   }
+  // calls f(column, encoded bytes) for every column of the row, without expanding it
+  template<class F>
+  void for_each_column(F f) const {
+    std::size_t n = 0;
+    for( auto it = r_.begin(), e = r_.end(); it != e; ++it, ++n ){ f(n, lex::string::_string(lex::string(*it))); }
+  }
   const lex_t &bytes() const { return r_; }
 private:
   lex_t r_;
@@ -62,8 +68,8 @@ private:
 // "aggregate caching"). A whole-leaf answer to a query, or an aggregate over a leaf that the query
 // covers entirely, reads this instead of the rows.
 //
-//   HOOK for SUM, AVG, MIN, MAX, VARIANCE (not implemented): add per-column statistics here, for the
-//   columns that hold numbers: n, sum, min, max and, for variance, the mean and M2 of Welford's
+//   HOOK for SUM, AVG, VARIANCE (not implemented): add per-column statistics here, for the
+//   columns that hold numbers: n, sum and, for variance, the mean and M2 of Welford's
 //   algorithm. combine() below is where two summaries merge (Chan's formula for mean and M2: n=na+nb,
 //   mean=(na*ma+nb*mb)/n, M2=M2a+M2b+(ma-mb)^2*na*nb/n); interior nodes would combine their children.
 //   Invalidation: block::insert can update a summary incrementally (count, sum, min, max, Welford);
@@ -73,8 +79,34 @@ private:
 struct block_summary {
   std::size_t count = 0;                                              // rows
   std::size_t min_cols = std::numeric_limits<std::size_t>::max();     // the fewest columns in any row
+  // For each column, the smallest and largest encoded value among the rows that HAVE that column; none
+  // if no row does. Encoded bytes compare in value order, so these are the column's range in this leaf.
+  // A query narrows the leaf's path ranges by them: a leaf with no lower bound on a column but a smallest
+  // value of 0 is, for the predicate, a leaf that starts at 0.
+  std::vector<std::optional<std::string>> lo, hi;
   static block_summary combine(const block_summary &a, const block_summary &b){
-    return { a.count + b.count, std::min(a.min_cols, b.min_cols) };
+    block_summary r;
+    r.count = a.count + b.count;
+    r.min_cols = std::min(a.min_cols, b.min_cols);
+    const std::size_t n = std::max(a.lo.size(), b.lo.size());
+    r.lo.resize(n); r.hi.resize(n);
+    for( std::size_t c=0;c<n;++c ){
+      auto pick = [&](const std::vector<std::optional<std::string>> &x, const std::vector<std::optional<std::string>> &y, bool smaller) -> std::optional<std::string> {
+        const std::optional<std::string> *p = c < x.size() ? &x[c] : nullptr, *q = c < y.size() ? &y[c] : nullptr;
+        if( !p || !*p ){ return q ? *q : std::optional<std::string>(); }
+        if( !q || !*q ){ return *p; }
+        return smaller ? std::min(**p, **q) : std::max(**p, **q);
+      };
+      r.lo[c] = pick(a.lo, b.lo, true);
+      r.hi[c] = pick(a.hi, b.hi, false);
+    }
+    return r;
+  }
+  // takes one value of column c into the range
+  void note(std::size_t c, const std::string &v){
+    if( lo.size() <= c ){ lo.resize(c+1); hi.resize(c+1); }
+    if( !lo[c] || v < *lo[c] ){ lo[c] = v; }
+    if( !hi[c] || v > *hi[c] ){ hi[c] = v; }
   }
 };
 
@@ -94,8 +126,7 @@ public:
   explicit block(const rows &rs){ for( auto const &r : rs ){ insert(r); } }
   // adopt serialised bytes (a loaded leaf): one copy, then one pass for the count and the summary
   explicit block(const lex_t &bytes) : bytes_(lex::string::_string(bytes)) {
-    for( auto c : *this ){ ++summary_.count; summary_.min_cols = std::min(summary_.min_cols, c.size()); }
-    n_ = summary_.count;
+    recompute_summary();
   }
 
   std::size_t size() const { return n_; }
@@ -104,6 +135,12 @@ public:
   // reads column k only if no row has k or fewer columns: such a row gives U however the ranges look.
   const block_summary &summary() const { return summary_; }
   std::size_t min_columns() const { return summary_.min_cols; }
+  // the smallest and largest encoded value of column c among the rows that have it, if any row does
+  std::optional<std::pair<std::string_view, std::string_view>> column_range(std::size_t c) const {
+    if( c >= summary_.lo.size() || !summary_.lo[c] ){ return std::nullopt; }
+    return std::make_pair(std::string_view(*summary_.lo[c]), std::string_view(*summary_.hi[c]));
+  }
+  std::size_t columns_seen() const { return summary_.lo.size(); }
   std::uint64_t generation() const { return generation_; }
   // the encoded bytes (exactly what rows::lex_t holds for these rows), without copying
   std::string_view raw() const { return bytes_; }
@@ -115,7 +152,7 @@ public:
   void insert(const row &r){
     row::lex_t l;
     for( auto const &x : r ){ l.push_back(x); }
-    append(l, r.size());
+    append(l, r);
     ++generation_;
   }
 
@@ -163,7 +200,7 @@ public:
     std::pair<block, block> ret;
     for( auto c : *this ){
       auto r = c.expand();
-      (lower(r) ? ret.first : ret.second).append(c.bytes(), r.size());
+      (lower(r) ? ret.first : ret.second).append(c.bytes(), r);
     }
     return ret;
   }
@@ -183,9 +220,18 @@ private:
     lex_t v = view();
     char *base = bytes_.data();
     std::size_t w = 0, gone = 0, fewest_gone = std::numeric_limits<std::size_t>::max();
+    bool extreme_gone = false;       // an erased row held the smallest or largest value of some column
     for( auto it = v.begin(), e = v.end(); it != e; ++it ){
       const std::size_t a = it.p - base, framed_end = it.e1 - base;     // the element and its terminator
-      if( match(std::string_view(it.p, it.e0 - it.p)) ){ ++gone; fewest_gone = std::min(fewest_gone, row_cursor(*it).size()); continue; }
+      if( match(std::string_view(it.p, it.e0 - it.p)) ){
+        ++gone;
+        row_cursor c(*it);
+        fewest_gone = std::min(fewest_gone, c.size());
+        c.for_each_column([&](std::size_t i, const std::string &v){
+          if( i < summary_.lo.size() && ((summary_.lo[i] && v == *summary_.lo[i]) || (summary_.hi[i] && v == *summary_.hi[i])) ){ extreme_gone = true; }
+        });
+        continue;
+      }
       if( w != a ){ std::memmove(base + w, base + a, framed_end - a); }
       w += framed_end - a;
     }
@@ -194,19 +240,31 @@ private:
     n_ -= gone;
     summary_.count = n_;
     ++generation_;
-    if( fewest_gone <= summary_.min_cols ){                              // the fewest-columns row may be gone
-      summary_.min_cols = std::numeric_limits<std::size_t>::max();
-      for( auto c : *this ){ summary_.min_cols = std::min(summary_.min_cols, c.size()); }
+    if( fewest_gone <= summary_.min_cols || extreme_gone ){              // an extreme may be gone: look again
+      recompute_summary();
     }
     return gone;
   }
-  // add one row's encoded bytes (as a vector element) and keep the count and the summary
-  void append(const row::lex_t &r, std::size_t cols){
+  // add one row's encoded bytes (as a vector element) and keep the count, the fewest columns and the ranges
+  void append(const row::lex_t &r, const row &values){
     lex_t one;
     one.push_back(r);
     bytes_ += lex::string::_string(one);
     ++n_;
-    summary_ = block_summary::combine(summary_, {1, cols});
+    ++summary_.count;
+    summary_.min_cols = std::min(summary_.min_cols, values.size());
+    for( std::size_t c=0;c<values.size();++c ){ summary_.note(c, lex::string::_string(lex::string(values[c]))); }
+  }
+  // the summary from the bytes: one pass over every row
+  void recompute_summary(){
+    summary_ = block_summary();
+    for( auto c : *this ){
+      ++summary_.count;
+      std::size_t cols = 0;
+      c.for_each_column([&](std::size_t i, const std::string &v){ summary_.note(i, v); cols = i + 1; });
+      summary_.min_cols = std::min(summary_.min_cols, cols);
+    }
+    n_ = summary_.count;
   }
   std::string bytes_;
   std::size_t n_ = 0;
@@ -322,6 +380,37 @@ int main(){
       if( !ok ){ ++bad; }
     }
     expect("erase_rows equals erasing one at a time and rebuilding, 300 trials", bad==0); }
+  // the per-column ranges kept by insert, erase, erase_rows and split equal what a pass over the bytes finds
+  { std::mt19937_64 rng(21); int bad = 0;
+    auto same = [](const qtl::block_summary &x, const qtl::block_summary &y){
+      if( x.count != y.count || x.min_cols != y.min_cols ){ return false; }
+      const std::size_t n = std::max(x.lo.size(), y.lo.size());
+      for( std::size_t c=0;c<n;++c ){
+        std::optional<std::string> xl = c<x.lo.size()?x.lo[c]:std::nullopt, yl = c<y.lo.size()?y.lo[c]:std::nullopt,
+                                   xh = c<x.hi.size()?x.hi[c]:std::nullopt, yh = c<y.hi.size()?y.hi[c]:std::nullopt;
+        if( xl != yl || xh != yh ){ return false; }
+      }
+      return true; };
+    for( int trial=0; trial<300; ++trial ){
+      block b; std::vector<row> kept;
+      for( int step=0; step<40; ++step ){
+        int what = rng()%8;
+        if( what < 5 || kept.empty() ){
+          row r; int w = rng()%4; for( int c=0;c<w;++c ){ r.push_back(rng()%2 ? S(std::string(1,'a'+(char)(rng()%5))) : lex::scalar((int)(rng()%7))); }
+          b.insert(r); kept.push_back(r);
+        }else if( what < 7 ){ row r = kept[rng()%kept.size()]; b.erase(r); std::vector<row> k2; for( auto &x : kept ){ if( !(x==r) ){ k2.push_back(x); } } kept = k2; }
+        else { std::vector<row> v; for( auto &x : kept ){ if( rng()%3==0 ){ v.push_back(x); } } b.erase_rows(v);
+               std::vector<row> k2; for( auto &x : kept ){ bool hit=false; for( auto &y : v ){ if( x==y ){ hit=true; break; } } if( !hit ){ k2.push_back(x); } } kept = k2; }
+        if( !same(b.summary(), block(b.bytes()).summary()) ){ ++bad; break; }
+      }
+      auto [lo, hi] = b.split([&](const row &r){ return r.size() < 2; });
+      if( !same(lo.summary(), block(lo.bytes()).summary()) || !same(hi.summary(), block(hi.bytes()).summary()) ){ ++bad; }
+    }
+    expect("column ranges match a recompute after insert, erase, erase_rows and split, 300 trials", bad==0);
+    block e; e.insert(row{S("b"), lex::scalar(3)}); e.insert(row{S("a")}); e.insert(row{S("c"), lex::scalar(1)});
+    auto r0 = e.column_range(0), r1 = e.column_range(1);
+    expect("column_range", r0 && r1 && std::string(r0->first) == lex::string::_string(lex::string(S("a"))) && std::string(r0->second) == lex::string::_string(lex::string(S("c")))
+           && std::string(r1->first) == lex::string::_string(lex::string(lex::scalar(1))) && !e.column_range(2)); }
   // empty block
   { block e; expect("empty", e.empty() && e.expand().empty() && e.begin().operator!=(e.end()) == false); }
   if( bad ){ std::cerr << "block tests FAILED: " << bad << "\n"; return 1; }
