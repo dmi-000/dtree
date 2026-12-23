@@ -9,13 +9,16 @@
 // There are no column prefixes: the bytes are exactly rows::lex_t, with no prefix list in them.
 // Turning prefix compression on (PREFIX_COMPRESSION_PLAN.md, phase 4) would add a prefix list and
 // need a format version; it is not planned (the audit found 0.7% of value bytes from ranges, under
-// the plan's 5% gate). In memory the bytes are shared copy-on-write (p_), with a row count and a
-// lazily computed block_summary; none of that is written to a file.
+// the plan's 5% gate). In memory the bytes are a plain std::string with a row count and a
+// block_summary kept up to date; none of that is written to a file.
 #include "row.h"
 #include "container.h"
+#include <cstdint>
 #include <limits>
-#include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace qtl {
@@ -72,50 +75,55 @@ struct block_summary {
   }
 };
 
+// A leaf's rows. The block owns its bytes as a plain std::string: no shared_ptr, no virtual function,
+// no pointer into itself, so memory comes from operator new and goes back through (sized) operator
+// delete, and an allocator that routes operator new into a mapped file serves it unchanged. Nothing in
+// a const member writes to the block: the row count and the summary are kept up to date by insert,
+// erase and split, and adoption computes them once, so a reader that only reads dirties no page.
+//
+// A query BORROWS the block (it iterates over a view of the bytes, never a copy), so the store must
+// not be modified while a query is reading it: insert and erase move the bytes. generation() changes
+// on every modification and the search checks it, so a violation is an exception, not stale memory.
 class block {
 public:
   using lex_t = rows::lex_t;
-  // The bytes are shared between copies and cloned by the first writer. A query takes a
-  // copy of the block (a pointer) and reads it while the store is free to insert or erase.
-  block() : p_(std::make_shared<lex_t>()), summary_(block_summary{}) {}
-  explicit block(const rows &rs) : block() { for( auto const &r : rs ){ insert(r); } }
-  // adopt serialised bytes (a loaded leaf); counts the rows once
-  explicit block(lex_t bytes) : p_(std::make_shared<lex_t>(std::move(bytes))) {
-    for( auto it = p_->begin(), e = p_->end(); it != e; ++it ){ ++n_; }
+  block() = default;
+  explicit block(const rows &rs){ for( auto const &r : rs ){ insert(r); } }
+  // adopt serialised bytes (a loaded leaf): one copy, then one pass for the count and the summary
+  explicit block(const lex_t &bytes) : bytes_(lex::string::_string(bytes)) {
+    for( auto c : *this ){ ++summary_.count; summary_.min_cols = std::min(summary_.min_cols, c.size()); }
+    n_ = summary_.count;
   }
 
   std::size_t size() const { return n_; }
   bool empty() const { return n_ == 0; }
-  // The summary of the rows, computed by one pass the first time it is asked for and kept until an
-  // erase drops it. A leaf may be accepted whole for a predicate that reads column k only if no row has
-  // k or fewer columns: such a row gives U however the leaf's ranges look.
-  const block_summary &summary() const {
-    if( !summary_ ){
-      block_summary m;
-      for( auto c : *this ){ m = block_summary::combine(m, {1, c.size()}); }
-      summary_ = m;
-    }
-    return *summary_;
-  }
-  std::size_t min_columns() const { return summary().min_cols; }
-  const lex_t &bytes() const { return *p_; }
+  // What is known about the rows without reading them. A leaf may be accepted whole for a predicate that
+  // reads column k only if no row has k or fewer columns: such a row gives U however the ranges look.
+  const block_summary &summary() const { return summary_; }
+  std::size_t min_columns() const { return summary_.min_cols; }
+  std::uint64_t generation() const { return generation_; }
+  // the encoded bytes (exactly what rows::lex_t holds for these rows), without copying
+  std::string_view raw() const { return bytes_; }
+  // the same bytes as a lex_t that owns a copy (for saving)
+  lex_t bytes() const { return lex_t(lex::raw(bytes_)); }
+  // the bytes as a lex_t that only views them; valid while the block is neither modified nor destroyed
+  lex_t view() const { std::string_view sv(bytes_); return lex_t(sv); }
 
   void insert(const row &r){
     row::lex_t l;
     for( auto const &x : r ){ l.push_back(x); }
-    own().push_back(l);
-    ++n_;
-    if( summary_ ){ summary_ = block_summary::combine(*summary_, {1, r.size()}); }
+    append(l, r.size());
+    ++generation_;
   }
 
   // removes every row equal to r; returns how many
   std::size_t erase(const row &r){
     std::size_t gone = 0;
-    lex_t keep;
+    block keep;
     for( auto c : *this ){
-      if( c.expand() == r ){ ++gone; } else { keep.push_back(c.bytes()); }
+      if( c.expand() == r ){ ++gone; } else { keep.append(c.bytes(), c.size()); }
     }
-    if( gone ){ p_ = std::make_shared<lex_t>(std::move(keep)); n_ -= gone; summary_.reset(); }
+    if( gone ){ keep.generation_ = generation_ + 1; *this = std::move(keep); }
     return gone;
   }
 
@@ -129,8 +137,10 @@ public:
   private:
     inner i_;
   };
-  const_iterator begin() const { return const_iterator(p_->begin()); }
-  const_iterator end()   const { return const_iterator(p_->end()); }
+  // The iterators point into bytes_ itself (not into the temporary view), so they stay valid until the
+  // block is modified.
+  const_iterator begin() const { return const_iterator(view().begin()); }
+  const_iterator end()   const { return const_iterator(view().end()); }
 
   rows expand() const {
     rows ret;
@@ -140,7 +150,7 @@ public:
 
   // Partition by `lower`: rows for which it is true go to the first block, the rest to the
   // second. The caller passes the router's rule (store::below) so insert, delete and split
-  // cannot disagree.
+  // cannot disagree. This block is not changed.
   template<class F>
   std::pair<block, block> split(F lower) const {
     std::pair<block, block> ret;
@@ -152,11 +162,18 @@ public:
   }
 
 private:
-  void append(const row::lex_t &r, std::size_t cols){ own().push_back(r); ++n_; if( summary_ ){ summary_ = block_summary::combine(*summary_, {1, cols}); } }
-  lex_t &own(){ if( p_.use_count() > 1 ){ p_ = std::make_shared<lex_t>(*p_); } return *p_; }
-  std::shared_ptr<lex_t> p_;
-  mutable std::optional<block_summary> summary_;   // unknown after adopting bytes or erasing; see summary()
+  // add one row's encoded bytes (as a vector element) and keep the count and the summary
+  void append(const row::lex_t &r, std::size_t cols){
+    lex_t one;
+    one.push_back(r);
+    bytes_ += lex::string::_string(one);
+    ++n_;
+    summary_ = block_summary::combine(summary_, {1, cols});
+  }
+  std::string bytes_;
   std::size_t n_ = 0;
+  block_summary summary_;
+  std::uint64_t generation_ = 0;
 };
 
 } // end namespace qtl
@@ -230,6 +247,21 @@ int main(){
     expect("split summaries", lo.summary().count+hi.summary().count==big.summary().count && lo.min_columns()==0 && hi.min_columns()>=2);
     auto c = qtl::block_summary::combine(lo.summary(), hi.summary());
     expect("combine", c.count==big.summary().count && c.min_cols==big.min_columns()); }
+  // reading changes nothing: every const member leaves bytes, count, summary and generation as they were;
+  // generation() moves on insert and on an erase that removes something, and nowhere else
+  { block d(rs); const block &c = d;
+    const auto g = c.generation(); const std::string raw0(c.raw()); const auto n0 = c.size(); const auto sum0 = c.summary();
+    for( auto cur : c ){ (void)cur.expand(); (void)cur.column(0); (void)cur.size(); }
+    (void)c.expand(); (void)c.bytes(); (void)c.view(); (void)c.min_columns();
+    auto parts = c.split([&](const row &r){ return r.size() < 2; }); (void)parts;
+    expect("reads change nothing", c.generation()==g && c.raw()==raw0 && c.size()==n0
+           && c.summary().count==sum0.count && c.summary().min_cols==sum0.min_cols);
+    d.insert(row{S("x")});               expect("insert moves the generation", d.generation()!=g);
+    const auto g2 = d.generation();
+    d.erase(row{S("nothing like this")}); expect("an erase that removes nothing does not", d.generation()==g2);
+    d.erase(row{S("x")});                expect("an erase that removes does", d.generation()!=g2);
+    static_assert(!std::is_polymorphic_v<block>, "a block must have no vtable");
+    block copy = d; expect("a copy is a value of its own", copy.raw()==d.raw() && copy.raw().data()!=d.raw().data()); }
   // empty block
   { block e; expect("empty", e.empty() && e.expand().empty() && e.begin().operator!=(e.end()) == false); }
   if( bad ){ std::cerr << "block tests FAILED: " << bad << "\n"; return 1; }

@@ -1126,7 +1126,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
 	  }
 	  vertex v=lv;
           NOTRACE( std::cerr << "{p,v}:" << "{" << p << "," << v << "}" << '\n'; )
-	  auto sv=std::make_shared<vertex>(v);
+	  auto sv=std::make_shared<vertex>(std::move(v));   // a loaded leaf's bytes are moved, not copied again
 	  b[p]=sv;
       }   
       //      NOTRACE( std::cerr << r << '\n'; )
@@ -1564,13 +1564,14 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   // column. A row too short to have column d, or below the first boundary, goes to
   // the lowest child: this is the same rule split_leaf partitions by
   // (below(): a short row, or one under the boundary, is the lower child).
-  // Returns the leaf's path; creates the empty root leaf if the store has none.
+  // Returns the leaf's path (the root's if the store has none yet; inserting creates the leaf).
   static bool below(const row &rw, int d, const boundary_t &bnd){ return (int)rw.size() <= d || rw[d] < bnd; }
   static path route(const lattice &l, const row &r){
     path p;
     for(;;){
-      auto v = l[p];                        // creates an empty leaf at a missing root
-      if( v->is_leaf() ){ return p; }
+      auto at = (*(l.m)).find(p);           // a lookup writes nothing: a missing leaf is the caller's to create
+      if( at == (*(l.m)).end() || !at->second || at->second->is_leaf() ){ return p; }
+      auto v = at->second;
       auto d = choose(v->divs());
       const auto &sp = v->divs()[d];
       auto it = sp.begin();
@@ -1584,8 +1585,24 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     }
   }
 
-  static void split_leaf(const lattice &l, const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const sample<row> &pass, const sample<row> &fail){
-    TRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << p << ")\n"; )
+  // Splitting a leaf is two steps that can be taken apart: CHOOSE a column and boundary (from what a query
+  // learned), and APPLY it to the leaf that holds a given row. A reader that must not change the store can
+  // choose and record (row, column, boundary), and a writer apply it later.
+
+  // Does a boundary on column i fall strictly inside the range leaf p has on that column? If not, one
+  // child's path would equal p, root[p] would be overwritten by an interior vertex listing itself as a
+  // child, and the next search would recurse until the stack ended (store.h section 52).
+  static bool boundary_divides_range(const path &p, int i, const boundary_t &bnd){
+    const path k0 = p + segment(i, interval({}, bnd)), k1 = p + segment(i, interval(bnd, {}));
+    path::lexicographical_less lt;
+    return !((!lt(k0,p) && !lt(p,k0)) || (!lt(k1,p) && !lt(p,k1)));
+  }
+
+  // CHOOSE. Calls f(column, boundary) for each candidate split of the leaf at p, best first, until f returns
+  // true; candidates are columns the expression gives hints for, with the boundary partcount picks from the
+  // sampled rows that passed and failed. Nothing is changed.
+  template<class F>
+  static void for_each_split_candidate(const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const sample<row> &pass, const sample<row> &fail, F f){
     constexpr int threshhold = 2; // mirrors split(ki)'s threshhold, store.h ~1294 above
     if( fail.size() <= threshhold ){ return; }
     if( !e.has_value() ){ return; }
@@ -1594,26 +1611,60 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
       if( i<(int)p.size() && p[i].is_point() ){ continue; } // already pinned by an ancestor split
       if( auto b = partcount(i, pass, fail, x); std::get<0>(b) > 0 ){
         auto bnd = std::get<1>(b);
-        // A boundary outside this leaf's range on the column splits nothing: one child's path
-        // would equal p, root[p] would then be overwritten by an interior vertex that lists
-        // itself as a child, and the next search would recurse until the stack ended (store.h
-        // section 52). Try the next candidate instead.
-        const path k0 = p + segment(i, interval({}, bnd)), k1 = p + segment(i, interval(bnd, {}));
-        {
-          path::lexicographical_less lt;
-          if( (!lt(k0,p) && !lt(p,k0)) || (!lt(k1,p) && !lt(p,k1)) ){ continue; }
-        }
-        auto v   = (*(l.m))[p];
-        auto [r0, r1] = v->leaf().split([bnd, i](const row &rw){ return below(rw, i, bnd); });
-        root[k0] = std::make_shared<vertex>(std::move(r0));
-        root[k1] = std::make_shared<vertex>(std::move(r1));
-        auto nv = std::vector<splits>(i + 1);
-        nv[i]   = { {}, { bnd } };
-        TRACE( std::cerr << "split_leaf: root[" << p << "] -> interior on column " << i << " at boundary " << bnd << "\n"; )
-        root[p] = std::make_shared<vertex>(nv);
-        return;
+        if( !boundary_divides_range(p, i, bnd) ){ continue; }
+        if( f(i, bnd) ){ return; }
       }
     }
+  }
+  // the first candidate, if there is one
+  static std::optional<std::pair<int,boundary_t>> choose_split(const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const sample<row> &pass, const sample<row> &fail){
+    std::optional<std::pair<int,boundary_t>> ret;
+    for_each_split_candidate(p, e, pass, fail, [&](int i, const boundary_t &bnd){ ret = std::make_pair(i, bnd); return true; });
+    return ret;
+  }
+
+  // APPLY to the leaf at path p. Does nothing, and returns false, if there is no leaf there, if the boundary
+  // is outside the leaf's range on the column, or if it leaves one side without rows. Otherwise the leaf
+  // becomes an interior vertex with two leaf children, and the result is true.
+  static bool split_at_path(const lattice &l, const path &p, int i, const boundary_t &bnd){
+    if( !boundary_divides_range(p, i, bnd) ){ return false; }
+    auto at = (*(l.m)).find(p);
+    if( at == (*(l.m)).end() || !at->second || !at->second->is_leaf() ){ return false; }
+    auto v = at->second;
+    auto [r0, r1] = v->leaf().split([bnd, i](const row &rw){ return below(rw, i, bnd); });
+    if( r0.empty() || r1.empty() ){ return false; }
+    root[p + segment(i, interval({}, bnd))] = std::make_shared<vertex>(std::move(r0));
+    root[p + segment(i, interval(bnd, {}))] = std::make_shared<vertex>(std::move(r1));
+    auto nv = std::vector<splits>(i + 1);
+    nv[i]   = { {}, { bnd } };
+    TRACE( std::cerr << "split: root[" << p << "] -> interior on column " << i << " at boundary " << bnd << "\n"; )
+    root[p] = std::make_shared<vertex>(nv);
+    return true;
+  }
+  // APPLY to the leaf that holds row r (found with route(), the rule inserts and deletes use).
+  static bool split_at(const lattice &l, const row &r, int i, const boundary_t &bnd){
+    return split_at_path(l, route(l, r), i, bnd);
+  }
+
+  // A read-only store: with split_on_read false a search never changes the lattice. What it would have
+  // done is reported to learned_split instead, as (a row of the leaf, the column, the boundary), so a
+  // writer can apply it later with split_at(). (A reader of a mapped file cannot write; it records.)
+  inline static bool split_on_read = true;
+  inline static std::function<void(const row &, int, const boundary_t &)> learned_split;
+
+  // Choose and apply, for the leaf a search has just read: the first candidate that can be applied.
+  static void split_leaf(const lattice &l, const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const sample<row> &pass, const sample<row> &fail){
+    TRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << p << ")\n"; )
+    if( !split_on_read ){
+      if( !learned_split ){ return; }
+      auto c = choose_split(p, e, pass, fail);
+      if( !c ){ return; }
+      auto at = (*(l.m)).find(p);
+      if( at == (*(l.m)).end() || !at->second || !at->second->is_leaf() ){ return; }
+      for( auto cur : at->second->leaf() ){ learned_split(cur.expand(), c->first, c->second); break; }   // any row of the leaf
+      return;
+    }
+    for_each_split_candidate(p, e, pass, fail, [&](int i, const boundary_t &bnd){ return split_at_path(l, p, i, bnd); });
   }
 
    static void dumpsharedmap(){
@@ -2065,9 +2116,17 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
         // leaf that is not covered, fold the rows that pass the predicate in one at a time. An
         // interior vertex whose whole subtree is covered could carry the combined summary of its
         // children, so that no descent is needed (DESIGN_NOTES.md section 14d).
-        auto blk=v->leaf();   // shares the bytes; an insert during the query clones them
+        // The block is borrowed, not copied: reading writes nothing. Modifying the store while a query is
+        // reading it moves the bytes, so the generation is checked after every row handed out.
+        const block &blk=v->leaf();
+        const auto gen=blk.generation();
         ++traversal_stats::leaves_accepted;
-        for( auto cur : blk ){ row r=cur.expand(); ++traversal_stats::rows_accepted; ++traversal_stats::rows_yielded; co_yield r; }
+        for( auto it=blk.begin(), last=blk.end(); it!=last; ){
+          row r=(*it).expand(); ++traversal_stats::rows_accepted; ++traversal_stats::rows_yielded;
+          co_yield r;
+          if( blk.generation()!=gen ){ throw std::runtime_error("dtree: the store was modified while a query was reading it"); }
+          ++it;
+        }
       }else{
         co_yield search_leaf(l,p,e);
       }
@@ -2156,11 +2215,15 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // value -- see PHASE2_PLAN.md C2b step 2 notes.
   static recursive_generator<qtl::row> search_leaf(const lattice &l, path p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
     TRACE(std::cerr << __PRETTY_FUNCTION__ << "(" << p << ") " << __LINE__ << '\n'; )
-      auto v = (*(l.m))[p];
-      auto blk = v->leaf();   // shares the leaf's bytes; an insert during the query clones them
+      auto at = (*(l.m)).find(p);            // a lookup writes nothing
+      if( at == (*(l.m)).end() || !at->second || !at->second->is_leaf() ){ co_return; }
+      auto v = at->second;
+      // Borrowed, not copied (see search_vertex): modifying the store while this is reading moves the bytes.
+      const block &blk = v->leaf();
+      const auto gen = blk.generation();
       sample<row> pass, fail;
-      for( auto cur : blk ){
-	row i = cur.expand();
+      for( auto it = blk.begin(), last = blk.end(); it != last; ){
+	row i = (*it).expand();
 	TRACE(std::cerr << "i = " << i << "\n"; );
 	//	TRACE(std::cerr << "path(),i) = " << (path(),i) << "\n"; );
 	++traversal_stats::leaf_rows_evaluated;
@@ -2169,10 +2232,12 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
 	  pass.push_back(i);
 	  TRACE( std::cerr<< "co_yield i\n"; )
 	  co_yield i;
+	  if( blk.generation()!=gen ){ throw std::runtime_error("dtree: the store was modified while a query was reading it"); }
 	}else{
 	  fail.push_back(i);
 	  TRACE(std::cerr << "fail(" << i << ")" << '\n';)
         }
+	++it;
       }
       // Phase2 C2b.2b: on leaf exhaustion, teach the store where to split
       // (mirrors upstream operator++'s trigger, upstream:2185-2189) -- fires
@@ -4188,6 +4253,87 @@ using namespace lex::literals;
       for( std::size_t i=0;i<bs.size();++i ){ bool dup=false; for( std::size_t j=0;j<i && !dup;++j ){ dup = !boundary_order<boundary_t>()(bs[i],bs[j]) && !boundary_order<boundary_t>()(bs[j],bs[i]); } if( !dup ){ ++distinct; } }
       assert(set.size() == distinct && distinct == bs.size()-1);     // the pole appears twice in the list
       std::cerr << "§56 boundary ordering PASSED\n";
+    }
+
+    // §57 what a port to a mapped file relies on. A block is a plain value (no vtable, so no pointer that
+    // changes from run to run); reading writes nothing, so a read-only store changes no byte of the lattice
+    // however many queries it answers; a boundary can be CHOSEN while reading and APPLIED later to the leaf
+    // holding a given row, and applying one that does not divide the leaf does nothing; and modifying the
+    // store while a query reads it is an error, not stale memory.
+    {
+      using namespace qtl;
+      static_assert(!std::is_polymorphic_v<block> && !std::is_polymorphic_v<vertex>, "a block must have no vtable");
+      int f57 = 0;
+      auto expect = [&](const char *what, bool ok){ if( !ok ){ ++f57; std::cerr << "§57 FAIL " << what << "\n"; } };
+      auto col = [](int i){ return expr(op::column, std::to_string(i)); };
+      auto lit = [](int v){ return expr(op::lit, interval(lex::scalar(v))); };
+      // everything the lattice holds: every path, and for a leaf its bytes, row count and generation
+      auto digest = [](){
+        std::ostringstream o;
+        for( auto &kv : *store::root.m ){
+          o << kv.first << "=";
+          if( !kv.second ){ o << "null;"; continue; }
+          if( kv.second->is_leaf() ){ auto &b = kv.second->leaf(); o << "leaf" << b.size() << "/" << b.generation() << ":" << b.raw(); }
+          else { o << *kv.second; }
+          o << ";";
+        }
+        return o.str();
+      };
+      auto rowset = [](store::lval h){ std::set<std::vector<std::string>> got;
+        for( auto r : h ){ std::vector<std::string> v; for( auto &c : r ){ v.push_back(lex::string::_string(lex::string(c))); } got.insert(v); } return got; };
+      auto fill = [&](store &s, int n){ store::root.clear(); for( int i=0;i<n;++i ){ s[std::vector<lex::scalar>{}] = row{lex::scalar(i), lex::scalar(i%7)}; } };
+      auto want_below = [&](int n, int v){ std::set<std::vector<std::string>> w; for( int i=0;i<n;++i ){ if( i<v ){ w.insert({lex::string::_string(lex::string(lex::scalar(i))), lex::string::_string(lex::string(lex::scalar(i%7)))}); } } return w; };
+      // (1) a read-only store: queries change nothing and report the splits they would have made
+      {
+        store s; fill(s, 300);
+        const auto before = digest();
+        store::split_on_read = false;
+        std::vector<std::tuple<row,int,boundary_t>> learned;
+        store::learned_split = [&](const row &r, int c, const boundary_t &b){ learned.emplace_back(r, c, b); };
+        bool right = true;
+        for( int pass=0; pass<4; ++pass ) for( int v : {50, 120, 200, 260} ){ right = right && (rowset(s[col(0) < lit(v)]) == want_below(300, v)); }
+        store::split_on_read = true; store::learned_split = nullptr;
+        expect("a read-only store answers correctly", right);
+        expect("reading changed no byte of the lattice", digest() == before);
+        expect("the splits it would have made were reported", !learned.empty());
+        // (2) apply them later, to the leaf that holds the recorded row
+        int applied = 0;
+        for( auto &[r, c, b] : learned ){
+          const auto d0 = digest();
+          bool did = store::split_at(store::root, r, c, b);
+          if( did ){ ++applied; expect("an applied split changes the lattice", digest() != d0); }
+          else { expect("a split that does not divide the leaf changes nothing", digest() == d0); }
+          expect("applying the same boundary twice is a no-op the second time", !store::split_at(store::root, r, c, b) && (!did || true));
+        }
+        expect("at least one reported split applied", applied > 0);
+        bool still = true; for( int v : {50, 120, 200, 260} ){ still = still && (rowset(s[col(0) < lit(v)]) == want_below(300, v)); }
+        expect("answers are unchanged after applying them", still);
+      }
+      // (3) a boundary outside the leaf's range, or leaving a side empty, or in an empty store: nothing happens
+      {
+        store s; fill(s, 40);
+        const row any{lex::scalar(5), lex::scalar(5)};
+        const boundary_t far(lex::scalar(1000), infi);
+        const auto d0 = digest();
+        expect("a boundary above every row leaves a side empty: no-op", !store::split_at(store::root, any, 0, far) && digest() == d0);
+        expect("a boundary below every row leaves a side empty: no-op", !store::split_at(store::root, any, 0, boundary_t(lex::scalar(-1000), infi)) && digest() == d0);
+        expect("a boundary through the rows splits", store::split_at(store::root, any, 0, boundary_t(lex::scalar(20), infi)));
+        const auto d1 = digest();
+        expect("a boundary outside the child's range: no-op", !store::split_at(store::root, any, 0, boundary_t(lex::scalar(30), infi)) && digest() == d1);
+        store::root.clear();
+        expect("an empty store: no-op and nothing created", !store::split_at(store::root, any, 0, far) && store::root.m->empty());
+      }
+      // (4) modifying the store while a query reads it is an error, not stale memory
+      {
+        store s; fill(s, 50);
+        bool threw = false;
+        try { for( auto r : s[col(0) >= lit(0)] ){ (void)r; s[std::vector<lex::scalar>{}] = row{lex::scalar(999), lex::scalar(1)}; } }
+        catch( const std::runtime_error & ){ threw = true; }
+        expect("a store modified during a query throws", threw);
+      }
+      store::split_on_read = true; store::learned_split = nullptr;
+      assert(f57 == 0);
+      std::cerr << "§57 read-only store, choose and apply, borrowed reads PASSED\n";
     }
 
     exit(0);

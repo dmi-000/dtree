@@ -400,10 +400,9 @@ public:
         sl.push_back(l);
       }
     }
-    rows::lex_t r;
-    if( (*this).index()==0 ){
-      r=leaf().bytes();
-    };
+    // A view of the block's bytes, not a copy: the tuple built below concatenates the encodings into
+    // its own storage, and the block outlives this call.
+    rows::lex_t r = (*this).index()==0 ? leaf().view() : rows::lex_t();
     return {sl,r};
   }
   operator lex::string(){
