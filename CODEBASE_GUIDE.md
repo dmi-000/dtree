@@ -10,7 +10,10 @@ approximate and may drift; use grep to confirm.*
 
 ```
 make <name>.test.out       # compile qtl/<name>.h as top-level TU via test.cpp
-make all                   # builds all 8 test targets
+make -B check              # build and run every test in tests-manifest (exit codes checked)
+make soak                  # randomized store-against-model run (tools/soak/soak.cpp)
+make harden                # store test + short soak under ASan, UBSan and the library's own checks
+make <name>.asan.test.out  # AddressSanitizer build of one test (also .ubsan., .san.)
 ```
 
 `test.cpp` just does `#include TEST_H` where `TEST_H` is set on the command line.
@@ -23,41 +26,40 @@ Each header contains its own `main()` and test code inside:
 This is **intentional** — headers are self-testing compilation units. Do not treat
 the test code as dead or move it out.
 
-Compiler: `clang++` from `/opt/homebrew/opt/llvm/bin/`, flags `-std=c++20`.
-The `compiles/` directory is created by make and can be ignored.
+Compiler: `clang++`, `-std=c++20`; Boost headers from `/opt/homebrew/include` (macOS). On macOS set
+`ASAN_OPTIONS=detect_leaks=0` (leak detection is unsupported there). The `soak` and `harden` recipes use
+`set -o pipefail` and the makefile sets `SHELL := /bin/bash`; for libstdc++ use
+`make harden HARDEN_DEFS='-D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS'`.
 
 ---
 
-## Test status (as of 2026-03-28)
+## Test status (as of 2026-12-23)
 
-| Target | Status | Notes |
+`tests-manifest` lists each test and the exit code it must return; `make -B check` compares them.
+
+| Target | Expected exit | Notes |
 |---|---|---|
-| out.test.out | PASS | |
-| string.test.out | EXIT 1 | Intentional stub — `exit(1)` at string.h:1054 before unreachable second test block. Assertions above it pass. |
-| container.test.out | PASS | |
-| number.test.out | PASS | |
-| interval.test.out | PASS | |
-| expr.test.out | PASS | |
-| sql.test.out | PASS | |
-| store.test.out | PASS | Fixed over several sessions; see below |
+| out, container, number, interval, expr, sql, store, re_interval, block | 0 | `store` runs sections §37–§59 (see the comments in store.h's test main); `block` is the block's own model test |
+| string | 1 | Intentional stub — `exit(1)` before an unreachable second test block; assertions above it pass |
 
-### Test run modes
+Other checks, none of them part of `make check`:
 
-Several test binaries read from `std::cin` and are interactive or fuzz-driven — they
-are **not** self-terminating batch tests:
+- `make soak` — random inserts, deletes (single and batch), save/reload, prefix handles and AND/OR range
+  queries against a plain model, in Kleene logic; `--mixed` puts numbers and strings in one column.
+  A round that makes no progress for 30 s is reported as `SOAK HANG` with its seed.
+- `make harden` — as above under ASan + UBSan with the standard library's checking (it found a comparator
+  that was not a strict weak ordering, §56).
+- `tools/bench/` — `bench.py` (the 200,000-row benchmark; `IMPLS=c++O2` skips the slow unoptimised build),
+  `covered.cpp` (whole-leaf shortcut), `prefix.cpp` (prefix handles), `erase.cpp` (deletes),
+  `prefix_audit.cpp` (what prefixes would save); the numbers are in `tools/bench/BASELINE.md`.
+  Time with CPU time and paired A/B runs when the machine is busy: wall-clock was off by 2x here.
+- Conformance with the specification, which lives outside the repository (`~/tmp/spec`):
+  `python3 ~/tmp/spec/conformance/verify-original/run.py <repo> <outdir>`. Expected: 118 expression cases
+  with 8 differing (5 are the checker being unable to print the point at infinity, 3 are the spec's wording
+  for `>` and `>=` against infinity), 93 regex cases with 0, and the render-then-reparse check failing for
+  all 118 (literals and columns do not keep their kind; a known gap).
 
-- **`expr.test.out`** — interactive expression evaluator. Type expressions at the
-  prompt; it parses and evaluates them. Useful for ad-hoc testing of parser and eval
-  changes (B1 regex op, etc.).
-
-- **`store.test.out` (fuzz mode)** — full fuzz testing of `store.h` takes random
-  byte input supplied by a fuzz tester (external driver), which transforms the random
-  bytes into quasi-English distributed words. These words are then inserted, queried,
-  and deleted against the store. The fuzz driver controls the input stream; running
-  `store.test.out` directly from a terminal will block waiting for input.
-
-When running `make all` (which pipes no stdin), the interactive tests complete quickly
-because they hit EOF immediately. In fuzz mode the external driver provides the stream.
+The test binaries read `std::cin` only in an interactive tail; run them with `</dev/null` and they finish.
 
 ---
 
@@ -65,18 +67,23 @@ because they hit EOF immediately. In fuzz mode the external driver provides the 
 
 | File | Role | Active? |
 |---|---|---|
-| `qtl/store.h` | Core: row, path, lattice, store, lval, coroutine search | Yes — primary work area |
+| `qtl/store.h` | `store`, `lattice` (the map), `lval`, `route`, the coroutine search, splitting, `erase_rows`; its test main holds §37–§59 | Yes — primary work area |
+| `qtl/block.h` | `block` (a leaf's rows as their encoded bytes), `row_cursor`, `block_summary` — see "Leaves are blocks" | Yes |
+| `qtl/lattice.h` | `vertex` (`variant<block, vector<splits>>`), `splits`, `choose` | Yes |
+| `qtl/row.h`, `qtl/path.h` | `row`, `rows`, `sample`; `path`, `segment`, `path::requirements` | Yes |
 | `qtl/expr.h` | Expression parsing, building | Yes |
-| `qtl/tree.h` | `tree<C>`, `operation<V>`, `lazyvec`, `enum op` | Yes — awkward partition (see below) |
+| `qtl/tree.h` | `tree<C>`, `operation<V>`, `lazyvec`, `enum op`, `range_form()`, `hints()`, `covered_columns()` | Yes — awkward partition (see below) |
 | `qtl/operators.h` | `OP_TABLE` X-macro defining all op codes | Yes |
 | `qtl/sql.h` | SQL parser and executor | Yes |
-| `qtl/string.h` | lex::string, string parsing | Yes |
-| `qtl/number.h` | lex::number | Yes |
-| `qtl/interval.h` | interval<T>, boundary types | Yes |
+| `qtl/string.h` | lex::string, string parsing; the iterator finds element ends by scanning bytes (the `std::regex` it replaced is kept as the reference in a test) | Yes |
+| `qtl/number.h` | lex::number, `sem` (sign, exponent, digits), `fits()` | Yes |
+| `qtl/interval.h` | interval<T>, boundary types, kleen logic, `boundary_order` | Yes |
 | `qtl/out.h` | Output formatting, `operator<<` for all types — every type should be printable for tracing; some implementations may predate fold expressions/`std::format` and could be simplified | Yes |
-| `qtl/container.h` | Container types | Yes |
+| `qtl/container.h` | Container types (`lex::vector`, `lex::tuple`, …) | Yes |
 | `qtl/radix_map.h` | Radix map (used by store internals) | Yes |
 | `qtl/std20_recursive_generator.hpp` | C++20 coroutine generator — **active implementation** | Yes |
+| `re_and/re_interval.h` | The regex engine (`REGEX_MATCH_DESIGN.md`) | Yes |
+| `tools/bench/`, `tools/soak/` | Benchmarks and the randomized soak (see Test status) | Yes |
 | `cppcoro.ARCHIVE/` | cppcoro generator — C++17/experimental path, archived 2026-03-30 | Archived (not in active source tree) |
 
 ---
@@ -103,7 +110,19 @@ boundary sequences in string values are this scheme, not artifacts.
 
 Numeric encoding is also chosen so that values representable in small C++ types (int,
 float, etc.) tend to have short representations, optimising average overhead across a
-typical corpus of numeric data.
+typical corpus of numeric data. Exponents up to 6144 are encoded; above that a number is the overflow
+code `ff ff` (below `-6144`: `01 01`), which sorts above (below) every number. `number::sem::fits()` says
+whether a value can be stored exactly; the statement parser refuses a literal that cannot (`number out of
+range`). Arithmetic on numbers goes through `double` (about 16 digits, ±1e308): an exact path is a possible
+option, not a priority (DESIGN_NOTES §42).
+
+**A scalar holds the *encoded* bytes of its value**, and `lex::string(std::string_view)` makes a string that
+only *views* them — it does not copy. `lex::string::_string(s)` returns the encoded bytes untouched, while
+converting a `lex::string` to `std::string` *decodes* (that was a corruption bug until 8fcd6d3). Anything
+read out of a block is a view into the block's buffer until it is copied (`row_cursor::own`).
+
+**The empty value** is the empty string and, in interval arithmetic, the projective infinity (the pole:
+`interval::infinity()`, flagged so a stored `''` is never read as infinity — DESIGN_NOTES §42).
 
 ### `row` (store.h ~line 274)
 `std::vector<lex::scalar>`. Represents one tuple.
@@ -275,8 +294,12 @@ the dedup and lattice-sharing machinery.
 
 ### `lattice` (store.h ~line 1480)
 A DAG (directed acyclic graph), not just a trie. Maps `path → shared_ptr<vertex>`.
-`vertex` is either a `rows` (leaf) or a structure of `splits` (internal node).
-Rows are stored at leaves. Internal nodes partition the space by dimension.
+`vertex` is `std::variant<block, std::vector<splits>>`: a leaf holding a `block`, or an internal node
+(`splits`). Rows are stored at leaves; internal nodes partition the space by dimension. `v->leaf()` is the
+block (what the engine reads); `v->log()` is an expanded copy as `rows` (tests, printing).
+Which leaf a row belongs to is decided in one place, `store::route(lattice, row)`: insert, delete and
+`split_leaf` all use it (`below()` is the rule: a row too short for the column, or under the boundary, goes
+to the lower child). It creates nothing; inserting creates the leaf.
 
 **Multiple paths to the same node are intentional**: different query paths through the
 lattice can converge on the same `vertex` object (sharing is enabled by `shared_ptr`).
@@ -321,48 +344,89 @@ pruning. Correct by construction (too simple to have index bugs). Used to valida
 `store` by running the same queries against both and checking agreement. The name is the
 conventional term: a reference implementation that defines correct external behaviour.
 
-### `lval` — two implementations, one active
+### `lval` — the handle
 
-**Non-coroutine `lval`** (~line 2660): Original iterator-based implementation.
-Uses `lattice::iterator` directly. **Appears dead** — all active query paths use the
-coroutine version. Confirm before deleting.
+`store::lval` holds a `path::requirements predicate` (a row prefix plus an optional expression).
+`operator[](const expr&)` returns a new handle with that predicate ANDed in (a second filter narrows the
+first); `operator[](row)` applies a prefix; `begin()` drives `dedup_search`. `h = row` inserts through
+`route()`; `h = nullptr` deletes the rows equal to the prefix. `store::erase_rows(rows)` deletes many rows in
+one pass per leaf (deleting one at a time rewrote a leaf per row and was quadratic; SQL `DELETE` uses it).
 
-**Coroutine `lval`** (~line 2781): **This is the active one.**
-Holds `shared_ptr<lattice>` and `path::requirements predicate`.
-`operator[](const expr&)` returns a new `lval` with the predicate applied.
-`operator[](const row&)` returns a new `lval` with a row prefix applied.
-`begin()` returns an iterator that drives `dedup_search`.
-
-**`co_lval`** (~line 3226): A second coroutine implementation with member functions
-`co_search_vertex` / `co_search_leaf`. Also **appears dead**. These member functions
-still use the `co_yield nested_gen` idiom (now correct but the class is superseded).
+**The old iterator engine** (`lattice::iterator`, `kve`, `kv`, `section`, `stack`, `split(ki)`, the
+non-coroutine `lval`) is fenced behind `#ifdef DTREE_LEGACY_ITERATOR`. It compiled until leaves became
+blocks (it takes pointers into a leaf's `rows`) and is **not maintained**; nothing outside the fence uses
+it. Delete it when nothing needs it for reference (phase 5 of `PREFIX_COMPRESSION_PLAN.md`).
+`co_lval` (member functions `co_search_vertex` / `co_search_leaf`) is also superseded.
 
 ### `search_vertex` / `search_leaf` / `dedup_search` (store.h, grep for signatures)
 
-`search_leaf(lattice, path, expr)` → `recursive_generator<row>`: yields rows from a
-leaf that satisfy the predicate. Since Phase 2 C2b it also accumulates per-leaf
-`sample<row> pass/fail` and triggers `split_leaf()` on leaf exhaustion — adaptive
-splitting (DESIGN_NOTES §14c) is live; queries teach the store where to split.
+`dedup_search(lattice, path, expr, prefix)` is the outermost entry point (it takes `path`/`optexpr` by
+value — C2a). It ANDs `column i == prefix[i]` into the expression the traversal uses, so a prefix handle
+prunes and splits on its prefix columns (before 2026-12-23 the prefix was only a filter on yielded rows,
+and every prefix query read the whole store); the filter stays as a check. It drops duplicates through an
+`unordered_set` of the rows' canonical encoded bytes (F11; memory is O(distinct results); canonical-path
+traversal, DESIGN_NOTES §31, remains the designed replacement). Duplicates exist because the lattice can
+reach the same row by more than one path.
 
-`search_vertex(lattice, path, expr)` → `recursive_generator<row>`: recursively
-traverses the lattice, pruning subtrees whose interval fails `re.admits(p2)`, where
-`re = e.range_form()` (2026-12-13). Only comparisons and MATCH may reject a range;
-`&&`, `||` and `~` pass verdicts through; everything else is unknown over a range.
-Testing `e` itself dropped matching rows for arithmetic and function predicates.
-`path` is taken BY VALUE — coroutine params bound to caller temporaries dangle
-(C2a); see the comment at the signature before changing any of these.
-**Currently uses `co_yield nested_gen` (idiomatic form)**. A `#if 0` block at ~line
-3198 preserves the flattened `for(auto r : ...) co_yield r` form that was used as a
-workaround when the std20 generator was broken. The comment explains the history.
+`search_vertex(lattice, path, expr, range_form)` walks the lattice. `re = e.range_form()` replaces every part
+that must not be judged over a range by unknown (only comparisons and MATCH may reject a range; `&&`, `||`
+and `~` pass verdicts through; arithmetic and functions are opaque), and a child is skipped when
+`re.admits(child path)` is F. At a leaf it computes a verdict over the leaf's path *narrowed by the values
+the leaf holds* (`narrowed_by_data`, using the block's per-column ranges):
+- **F** — the leaf cannot contain a match: it is not read (`leaves_skipped`).
+- **T** and the predicate is of a kind `optree::covered_columns()` trusts and no row is too short for a
+  column it reads (`block::min_columns()`) — the leaf's rows are returned without evaluating each
+  (`leaves_accepted`; store.h §54, §59). A short row gives U however the ranges look, which is why the
+  length check is needed.
+- otherwise `search_leaf` reads it.
+`use_leaf_ranges` and `whole_leaf_shortcut` switch these off for tests and timing.
 
-`dedup_search(lattice, path, expr, prefix)` → `recursive_generator<row>`: drops rows that do not begin with the handle's `prefix` (the traversal ignores it; 2026-12-13). It is the outermost
-query entry point (takes `path`/`optexpr` by value — C2a); wraps `search_vertex`,
-filters duplicates via an `unordered_set` of the rows' canonical encoded bytes
-(F11 short-term; memory still O(distinct results) — canonical-path traversal,
-DESIGN_NOTES §31, remains the designed replacement). Needed because the lattice
-can yield the same row from multiple paths (lattice overlaps).
+`search_leaf(lattice, path, expr)` evaluates each row, yields those that satisfy `e`, accumulates the
+`sample<row>` of rows that passed and failed, and then calls `split_leaf` (adaptive splitting, DESIGN_NOTES
+§14c — queries teach the store where to split). **It borrows the leaf's block**: it iterates a view of the
+bytes, copies nothing, and checks `block::generation()` after every row it hands out, throwing
+`std::runtime_error` if the store was modified while the query was reading it. Do not insert or delete
+inside a loop over a query's results; collect first (as SQL `DELETE` does).
+
+`split_leaf` is *choose, then apply*: `for_each_split_candidate` / `choose_split` pick a column and boundary
+from the query's hints and the samples (nothing is changed); `split_at_path(lattice, path, column,
+boundary)` and `split_at(lattice, row, column, boundary)` apply one to the leaf at a path or holding a row,
+and do nothing (returning false) if the boundary is outside the leaf's range, leaves a side empty, or there
+is no leaf. A boundary outside the range used to make one child's path equal its parent's: the parent became
+an interior vertex listing itself as a child and the next search recursed until the stack ended (§52).
+`store::split_on_read = false` makes a search change nothing and report the split it would have made to
+`store::learned_split(row, column, boundary)` (a reader of a mapped file cannot write; it records).
+
+Coroutine parameters: `path` is taken BY VALUE — params bound to caller temporaries dangle (C2a); see the
+comment at the signatures before changing any of these. `co_yield nested_gen` is the idiom in use.
 
 ---
+
+## Leaves are blocks (`qtl/block.h`)
+
+A **block** is one leaf's rows as their serialised bytes: a plain `std::string` of exactly what
+`rows::lex_t` holds for those rows, so a saved leaf is the block's bytes unchanged and databases written
+before blocks existed still load (the file format did not change). Alongside the bytes: `offsets_` (where each
+row starts), a row count, a `block_summary`, a generation counter. No `shared_ptr`, no `virtual`, no pointer
+into itself (a `static_assert` checks the vtable); memory comes from `operator new`.
+
+- **Reads write nothing.** Every const member only reads: the count and the summary are kept up to date by
+  insert, erase and split and computed once when a leaf is adopted from a file. Iteration works over a view of
+  the bytes (`lex::string(string_view)` only *views* — a scalar read out must be copied before it outlives the
+  block: `row_cursor::expand()` does it).
+- **`block_summary`**: row count, the fewest columns in any row, and per column the smallest and largest
+  encoded value among the rows that have it. A too-wide stale range only prunes less; a too-narrow one is
+  unsound (the tests fail if it is). This is the hook for `SUM`/`AVG`/`VARIANCE` (comments mark it).
+- **Encoding**: insert writes each column's bytes and its terminator straight into the buffer, then the row's
+  terminator; the block test checks the bytes against `lex::vector`'s own. Split copies each row's framed
+  bytes; erase compares bytes and compacts in place; `erase_rows` removes many rows in one pass.
+- **Order**: the first `sorted_rows()` rows are sorted (column by column on the encoded bytes, a row that
+  begins a longer one first), the rest is a tail in arrival order. `lower(key)` / `upper(key)` binary-search
+  column 0 of the sorted part; `row_at(i)`, `column(i, c)`, `cursor_at(i)` give random access; `merge()` sorts
+  the tail into the sorted part and `insert` calls it when the tail passes a quarter of the sorted part
+  (`block::auto_merge`). The order is not saved; a loaded leaf starts with everything in the tail.
+- **No column prefixes.** Prefix compression was measured and not done: prefixes from a leaf's range would save
+  0.7% of value bytes (`PREFIX_COMPRESSION_PLAN.md`, `tools/bench/BASELINE.md`).
 
 ## The `store::lval::begin()` lifetime trap
 
@@ -483,13 +547,22 @@ The syntax was chosen because `[lo,hi)` and `(lo,hi]` do not parse in C++ at all
 
 ## SQL layer (`sql.h`)
 
-Tables are row-prefixed: `INSERT INTO T1 VALUES (a, b)` stores row `{"T1", a, b}`.
-`SELECT ... FROM T1 WHERE ...` queries `store[{"T1"}][predicate]`.
+Statements: `SELECT cols FROM T [WHERE …]`, `INSERT INTO T VALUES …`, `DELETE FROM T [WHERE …]`, `CREATE`,
+`USING NAMESPACE`, `SET`/`ALIAS colname = expr`. Keywords and `and`/`or`/`not` are accepted in either case.
+Tables are row-prefixed: `INSERT INTO T1 VALUES (a, b)` stores row `{"T1", a, b}`, and
+`SELECT … FROM T1 WHERE …` queries `store[{"T1"}][predicate]` (so it uses the prefix pushdown above).
 
-`SET colname = expr` / `ALIAS colname = expr` define computed column aliases that map
-SQL column names to `_col` literal expressions.
+- Names resolve in the table's namespace, then the global one; variables are literals.
+- `DELETE` removes exactly what a `SELECT` with the same `WHERE` returns (a row whose condition is unknown
+  stays), in one batch (`store::erase_rows`).
+- `INSERT` stores single values: a range is refused (`error: a range cannot be stored`); `1/0` is the point at
+  infinity, which is the empty value, so it stores an empty value (like `''`).
+- Numeric literals are recognised as text (`e_num` in expr.h; digits, point, exponent) and converted by
+  `number::sem`, so `1E1000` parses; one the number type cannot hold exactly prints `number out of range` and
+  the statement fails (`1E7000`, `1E-7000`). A bare `inf` is a name, not a number.
+- `SET colname = expr` / `ALIAS` define computed column aliases that map SQL column names to `_col` literals.
 
-No JOIN support yet. Design planned in `JOINS_DESIGN.md`.
+No JOIN, UPDATE, ORDER BY, LIMIT or aggregates yet. Design for joins in `JOINS_DESIGN.md`.
 
 ---
 
@@ -514,6 +587,11 @@ and fire whenever that code path runs.
 
 | File | Contents |
 |---|---|
+| `DESIGN_NOTES.md` | Design rationale by topic; §14c adaptive splitting, §14d aggregate caching, §42 blocks and the current engine |
+| `PHASE2_PLAN.md` | The Phase 2 plan and its findings (C2c pruning soundness, with the cause found 2026-12-21) |
+| `PREFIX_COMPRESSION_PLAN.md` | The block/prefix plan, what was built (phases 0–2) and why phase 4 was not |
+| `REGEX_MATCH_DESIGN.md` | The regex engine |
+| `tools/bench/BASELINE.md` | Measurements, with what each number does and does not cover |
 | `JOINS_DESIGN.md` | Full join implementation plan: pipe-stage architecture, planner design, open questions |
 | `ARCH_RECOMMENDATIONS.md` | Prioritised refactoring recommendations with rationale |
 | `CONCEPTS.md` | Higher-level architectural overview (maintained by user) |
@@ -546,7 +624,11 @@ and fire whenever that code path runs.
   rebalancing is worth the cost. Conceptually related to splay trees and adaptive radix
   trees. Not implemented.
 - **Aggregate queries + node-level caching**: SUM, COUNT, AVG, VARIANCE are not yet
-  implemented. When implemented, a further optimisation is possible: once a trie node
+  implemented (no statement syntax either). The pieces under them exist: a leaf that a query covers entirely
+  is returned whole (`covered_leaf`), `block_summary` holds the row count and the per-column ranges and has
+  marked hooks for sum/mean/M2, and `combine()` merges two summaries. Open: how empty values and short rows
+  count (decided: a stored `''` counts iff it matches), strings in MIN/MAX, the result over no rows, syntax.
+  A further optimisation is possible: once a trie node
   is known to be fully included in a query's range, aggregate quantities for its entire
   subtree can be computed once and cached in the node. Caches would be updated (or
   invalidated) incrementally on insert/delete. The numerical stability of incremental
@@ -554,9 +636,11 @@ and fire whenever that code path runs.
   online algorithm (1962) for running variance, and Chan et al. (1979) for combining
   aggregates across subtrees (needed for merge after split). Decremental updates (on
   delete) are harder than incremental ones.
-- **Prefix-compressed string storage**: within a trie node, all values share the
-  node's path prefix by construction — storing that prefix in each value is redundant.
-  A `prefixed_string` class was envisioned to transparently store just the suffix plus
-  a reference to the shared prefix, reconstructing the full value on demand. The same
-  mechanism would apply to interval endpoints that share a common prefix, storing the
-  prefix once and only the diverging suffixes for each bound. Not implemented.
+- **Prefix-compressed storage**: measured and not done. Prefixes from a leaf's path range would save 0.7% of
+  value bytes (0.4% of the file; the plan's gate is 5%); prefixes from the rows themselves would save about
+  18% of value bytes on the benchmark data but need repacking on insert and a format version
+  (`PREFIX_COMPRESSION_PLAN.md`, `tools/bench/BASELINE.md`).
+- **Using the sorted part in the engine**: `block::lower/upper` exist but search does not call them yet; equality
+  and range predicates on column 0 could binary-search a leaf's sorted part.
+- **Exact arithmetic**: arithmetic uses `double`; a 34-digit decimal path (cpp_dec_float) for operands past 15
+  digits or ±1e300 is a possible option. Lower priority than errors, speed and size.

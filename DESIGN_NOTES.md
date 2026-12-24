@@ -190,7 +190,7 @@ a position in the multi-dimensional space. For a 3-column table, a path might be
 `[["A","B"), ["1","2"), ["10","20")]` — a box in 3D column-value space.
 
 The lattice has two node types:
-- **Leaf** (`rows`): a flat list of rows whose coordinates fall in this path's box
+- **Leaf** (`block`, since 2026-12-21; was a `vector<row>`): the rows whose coordinates fall in this path's box, held as their encoded bytes (§42)
 - **Internal node** (`splits`): a set of sub-interval divisions for one dimension,
   pointing to child vertices
 
@@ -514,7 +514,7 @@ returned whole, without evaluating its rows (`store::covered_leaf`, store.h sect
 if the predicate is of a kind `optree::covered_columns()` trusts (comparisons of columns and constants,
 `+ - *`, AND/OR/NOT; not MATCH, functions, names or division) and no row in the leaf is shorter than the
 columns the predicate reads, because such a row gives U whatever the leaf's ranges say (the router
-puts short rows in the lowest child). The leaf keeps `block_summary` (row count, fewest columns) in
+puts short rows in the lowest child). The leaf keeps `block_summary` (row count, fewest columns and, since 2026-12-23, the range of each column) in
 block.h; it is computed once, updated on insert, dropped on erase.
 
 **Where the aggregate hooks are** (marked `HOOK` in the code): (1) `block_summary` in block.h gets the
@@ -1402,3 +1402,113 @@ key type. This work is at prototype stage (extensive `#if 0` guards, incomplete
 **Future direction**: a persistent `store` backed by `shared_memory_allocator` would
 allow multiple processes to read/write the trie concurrently without serialisation
 overhead. The allocator infrastructure is complete; the integration work is substantial.
+
+---
+
+## 42. Blocks, borrowed reads and the current engine (2026-12-23)
+
+This records what the engine does now and why. Measurements are in `tools/bench/BASELINE.md`; the plan that
+led here is `PREFIX_COMPRESSION_PLAN.md`; the soundness history is in `PHASE2_PLAN.md` (C2c).
+
+### Leaves are blocks
+
+A leaf is a `block` (`qtl/block.h`): the leaf's rows as one `std::string` of exactly the bytes `rows::lex_t`
+holds, so the saved format did not change and older databases load. Why: a row used to be a `vector` of
+160-byte scalars (about 3.3 KB a row in memory against 45 B on disk); a block is the disk form. On the
+200,000-row benchmark, opening a saved database went from 655 MB to 90 MB and querying from 1.4 GB to 90-155 MB
+at the speed of the same code with rows (once the unrelated slowness below was fixed). Things that were
+learned on the way and are easy to lose:
+- Most of the time in every query was not in the leaves: `number(int)` parsed text with three regular
+  expressions, and `lex::string`'s iterator found every element end with `std::regex_search`. Both are now
+  direct code (the regex iterator path is kept as the test's reference). Profile before optimising.
+- The machine can be busy: wall-clock timings were off by 2x once. Use CPU time and paired A/B runs.
+
+### Rules the engine relies on
+
+- **Reads write nothing.** Every const member of `block` only reads; the count and summary are kept current by
+  the writers and computed once at adoption. (A mapped-file reader maps privately, and a read that wrote would
+  turn into a page to journal.) Test: store.h §57 compares every byte of the lattice before and after
+  read-only queries.
+- **A query borrows a leaf.** `search_leaf` iterates a view of the block's bytes and checks `generation()`
+  after each row; modifying the store while a query reads it throws `std::runtime_error`. The caller collects
+  results first (SQL `DELETE` does).
+- **`route()` is the single decision of which leaf holds a row**; `split_leaf` is *choose a boundary, then apply
+  it* (`split_at(row, column, boundary)` is a no-op if the boundary does not divide the leaf), so a read-only
+  reader can record what it learned (`store::learned_split`) and a writer apply it later.
+- **No column prefixes.** Measured: 0.7% of value bytes from ranges, under the plan's 5% gate. A prefix list
+  would be a format change; not planned.
+
+### What a leaf knows about itself
+
+`block_summary`: the row count, the fewest columns in any row, and per column the smallest and largest encoded
+value among the rows that have it. Used by `search_vertex` in two ways: the leaf's path is *narrowed by those
+ranges* before the predicate is judged over it (a leaf with no lower bound whose smallest value is 0 answers
+`x >= 0` whole; one that holds nothing below 100 is not read for `x < 50`), and `min_columns` guards the T
+verdict (a row too short for a column the predicate reads gives U however the ranges look). Ranges that are
+stale and too wide only prune less; too narrow would be unsound, and the tests fail if they are. The summary is
+also where SUM/AVG/VARIANCE would live (hooks are marked).
+
+The first `sorted_rows()` rows of a block are sorted and the rest is a tail; `lower`/`upper`/`column`/`row_at`/
+`cursor_at` give a port to a mapped file (or a later engine change) what it needs, `merge()` folds the tail in.
+Framed rows compare as bytes in the order of their columns for any bytes (tested on the framing's own bytes), so
+sorting is a plain byte comparison. The engine itself does not call `lower`/`upper` yet.
+
+### Soundness of range evaluation
+
+- **Unbounded ends.** A range such as `(-inf, 3)` has an end with no value, and interval `+`, `*`, `/` read that
+  empty value as the number 0 (`(-inf,3)+0` came out `[0,3)`; `[3,+inf)+0` wrapped to `x<0 || x>=3`). That was
+  the cause of the C2c finding that arithmetic rejected ranges with matching rows. Arithmetic with such an
+  operand now answers the universal interval (a sound superset); the boundary operators return the pole. Over
+  bounded ranges arithmetic was sound. store.h §50 sweeps nine expressions over bounded, half-unbounded and
+  universal boxes. Arithmetic is still `opaque` in `OP_TABLE` — making it prune needs the index to have
+  something to split on, which a predicate with no constants does not give.
+- **Sets of boundaries** for split candidates use `boundary_order` (value bytes, then the sign of the end),
+  because `basic_boundary::operator<` is the evaluator's ordering, in which a pole is below everything and
+  everything is below it — not a strict weak ordering, which `std::set` needs (§56). libc++'s hardened mode
+  found it; with libstdc++ it is undefined behaviour.
+- **A boundary outside a leaf's range** must not split it (§52): one child's path would equal the parent's.
+
+### The empty value and the projective infinity
+
+The empty value is the empty string, and in the range code it is also the projective infinity (the pole).
+They must not be confused: `col > ''` and equality lookups on `''` depend on string order. So
+`interval::infinity()` (what `1/0` and arithmetic with infinity return) carries a flag (`inf_`); stored values and
+literals never have it. (Marking the stored value by an end sign does not work: a boundary's copy constructor
+maps sign 0 to `infi`, and split hints rely on the empty value's lower end being the pole.) Decided by the owner:
+- Arithmetic: `inf+-inf`, `inf*0` and `inf/inf` are the universal range; `inf` with anything else is `inf`;
+  `x/inf` is 0; `x/0` is `inf` unless `x` contains 0, then universal.
+- Comparison, by position: on the *left* of any comparison infinity is the lowest value, on the *right* the
+  highest, so `<` and `<=` with infinity are T and `>` and `>=` are F; `inf == inf` is T. (`SPEC.md` §5.2
+  in `~/tmp/spec` words this by greater and lesser side and says T for all four; that differs for `>`/`>=` and
+  has not been changed.)
+- `INSERT … VALUES 1/0` stores the empty value. Infinity read back from a row is the empty string.
+
+### Numbers
+
+Literals are recognised as text and converted by `number::sem`, so any exponent parses; `fits()` says whether
+the value is representable (exponent up to 6144; nonzero values down to 1e-6175; 1e-6176 does not fit) and the statement
+parser refuses one that is not (`number out of range`), because it would be stored as the overflow code or as 0.
+The ceiling an application uses ("larger than anything stored") is the application's choice.
+Arithmetic goes through `double`: results are correct to about 16 digits and ±1e308; past that it saturates
+(`1E1000*2` is the overflow code) or loses digits (`12345678901234567+1`). An exact path (cpp_dec_float, 34
+digits, only when operands exceed 15 digits or ±1e300) is a possible option; lower priority than errors,
+speed and size.
+
+### How it is tested
+
+`make -B check` (store §37–§59, block model tests, sql statement tests); `make soak` (store against a plain
+model in Kleene logic, with the whole-leaf shortcut switched on and off at random; `--mixed`); `make harden`
+(ASan + UBSan + the library's checks); the conformance cases in `~/tmp/spec`. Every test that guards a
+fix was also run against the code without the fix and fails there; several soak and block controls break the
+code on purpose (a short-row check, a split guard, an off-by-one move) and are caught within the first trial.
+Not covered: Linux/libstdc++ by the author (another party runs it), tables beyond a few hundred rows in the
+soak, and arithmetic/MATCH/NOT predicates in the soak.
+
+### Known gaps
+
+- Rendered expressions do not read back (literals and columns do not keep their kind).
+- Explicit `(std::string)` casts of a `lex::string` still decode (a named `decode()` was suggested).
+- `MATCH`-only queries never split the index (MATCH gives no hints).
+- The old iterator engine is fenced behind `DTREE_LEGACY_ITERATOR` and no longer compiles.
+- A single delete is linear in the leaf (batch delete is one pass); using the sorted part would fix lookups.
+

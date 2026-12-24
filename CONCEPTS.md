@@ -365,9 +365,10 @@ for (auto r : w) { /* r is a qtl::row */ }
 The `lattice` class is `std::map<path, std::shared_ptr<vertex>>`.
 Every entry maps a coordinate path to a tree vertex.
 
-**Vertex types** (`vertex = std::variant<rows, std::vector<splits>>`):
-- **Leaf** (`index()==0`, `is_leaf()==true`): holds `rows` — a `std::vector<row>` of actual records.
-  `v->log()` returns the rows stored here. Multiple rows may share a leaf.
+**Vertex types** (`vertex = std::variant<block, std::vector<splits>>`):
+- **Leaf** (`index()==0`, `is_leaf()==true`): holds a `block` — the leaf's records as their encoded bytes (see
+  `CODEBASE_GUIDE.md`, "Leaves are blocks"). `v->leaf()` is the block the engine reads; `v->log()` returns the
+  rows expanded into a `rows` (a copy). Multiple rows may share a leaf.
 - **Internal** (`index()==1`, `is_leaf()==false`): holds `divs()` — a `std::vector<splits>`, one entry per dimension.
   Contains no data directly; drives recursive traversal into children.
 
@@ -386,9 +387,12 @@ Every entry maps a coordinate path to a tree vertex.
 - `choose(v->divs())` selects which dimension to traverse — currently always returns `0` (dimension 0 only).
 
 **Insertion** (`lval::operator=(const row&)`):
-- `lattice::iterator` descends the tree following prefix-match rules until it reaches a leaf.
-- The row suffix is appended via `push_back` — **no deduplication on insert**.
-- If the same row is inserted twice, it appears twice in `log()`.
+- `store::route(lattice, row)` descends from the root, at each interior vertex taking the child whose range holds
+  the row's value in the split column (a row too short for that column goes to the lowest child), until it reaches
+  a leaf. Delete and splitting use the same function.
+- The row is appended to the block's tail (and merged into its sorted part once the tail is long) —
+  **no deduplication on insert**.
+- If the same row is inserted twice, it appears twice in `log()` (queries return it once: `dedup_search`).
 
 **`save()` / `get()`** (round-trip serialisation):
 - `save()` serialises the lattice to a binary file; `get()` deserialises it.
@@ -397,7 +401,7 @@ Every entry maps a coordinate path to a tree vertex.
 
 **Invariants that hold:**
 1. Leaf and internal are mutually exclusive — `variant` enforces this.
-2. `log()` is only valid on leaves; `divs()` only on internal nodes.
+2. `leaf()`/`log()` are only valid on leaves; `divs()` only on internal nodes.
 3. Sub-intervals in each `divs()[d]` are non-overlapping.
 4. Each insertion reaches exactly one leaf.
 5. Paths narrow monotonically during traversal (AND semantics).
@@ -407,8 +411,8 @@ Every entry maps a coordinate path to a tree vertex.
 - Root causes are any of: (a) duplicate rows in a single leaf's `log()` (from repeated insertion);
   (b) the same leaf reachable via multiple paths when the lattice map has overlapping entries;
   (c) save/get round-trip artefacts.
-- `dedup_search` wraps `search_vertex` with a `std::set<row>` filter at the `store::lval::iterator`
-  level as a safe containment fix; the deeper structural cause remains to be diagnosed.
+- `dedup_search` wraps `search_vertex` with a filter keyed on the rows' encoded bytes (it also applies the handle's
+  row prefix) as a safe containment fix; the deeper structural cause remains to be diagnosed.
 
 **`test::lval` — cross-check harness:**
 - Simultaneously advances `store::lval::iterator` (s) and `model::lval::iterator` (m, a filtered
@@ -465,7 +469,7 @@ Every entry maps a coordinate path to a tree vertex.
 // C++20 coroutine-based recursive_generator<T>
 // Drop-in replacement for cppcoro::recursive_generator (no external dependency)
 // Supports co_yield value and co_yield nested_generator for recursive traversal
-// Used by lval::co_search_vertex / co_search_leaf to lazily produce matching rows
+// Used by store::search_vertex / search_leaf / dedup_search to lazily produce matching rows
 // Requires compiler support for <coroutine> (clang 14+ / g++ 11+)
 ```
 
