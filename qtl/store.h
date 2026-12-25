@@ -1,4 +1,5 @@
 #pragma once
+#include <random>
 //#define _LIBCPP_BEGIN_NAMESPACE_STD namespace std{
 //#define _LIBCPP_END_NAMESPACE_STD }
 #include "bounds.h"
@@ -3684,6 +3685,58 @@ using namespace lex::literals;
       qtl::traversal_stats::print(std::cerr);
       assert(qtl::traversal_stats::vertices_pruned > 0);
       std::cerr << "§45 C2c exact pruning test PASSED (" << preds.size() << " predicates)\n";
+    }
+
+    // §45b a function of a column may be answered over a leaf's range (FLOOR, CEIL, TRUNC, ROUND say so in functab:
+    // range_exact). The column here holds numbers AND strings and arbitrary bytes, which share the byte space; a
+    // leaf's range then spans both, and the answer over it must still hold every number's row. Compared with the
+    // answer from evaluating each row; a control (a range answer one end too narrow) makes this fail.
+    {
+      using qtl::op;
+      qtl::test epl;
+      std::vector<std::string> junk{"a","abc","x","zz","~","","\x01x","\x81","\x82\x01","\xff","\xfe\xfe","\x03\xad\xfe\xfe\xfc\xff","\x7f"};
+      std::mt19937_64 g(21);
+      for( int i=0; i<60; ++i ){ std::string t(1+g()%5,'\0'); for( char &c : t ){ c=(char)(1+g()%255); } junk.push_back(t); }
+      std::vector<double> nums;
+      for( int k=-80; k<=80; ++k ){ nums.push_back(k/8.0); }
+      for( double d : {-1e6,-123456.5,123456.5,1e6,1e30,-1e30,1e-30,-1e-30} ){ nums.push_back(d); }
+      for( double d : nums ){ epl[qtl::row()] = qtl::row{lex::string(qtl::interval(d).l().value().raw())}; }
+      for( auto const &t : junk ){ epl[qtl::row()] = qtl::row{lex::string(t)}; epl[qtl::row()] = qtl::row{lex::string(t), lex::string(std::string("c"))}; }
+      auto c0 = qtl::expr(op::column, std::string("0"));
+      auto lit = [](const auto &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+      auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+      auto fn  = [](const char *n, const qtl::expr &a){ return qtl::expr(qtl::operation(op::function, std::string(n)), {a}); };
+      std::vector<qtl::expr> preds;
+      for( const char *f : {"FLOOR","CEIL","TRUNC","ROUND"} ){
+        for( double d : {0.0,1.0,2.0,-1.0,5.0,1e6} ){
+          preds.push_back(bin(op::equal_to, fn(f,c0), lit(d)));
+          preds.push_back(bin(op::less, fn(f,c0), lit(d)));
+          preds.push_back(bin(op::greater_equal, fn(f,c0), lit(d)));
+        }
+      }
+      preds.push_back(bin(op::logical_and, bin(op::greater, fn("FLOOR",c0), lit(-3.0)), bin(op::less, fn("CEIL",c0), lit(4.0))));
+      preds.push_back(bin(op::logical_or, bin(op::equal_to, fn("ROUND",c0), lit(0.0)), bin(op::equal_to, fn("TRUNC",c0), lit(2.0))));
+      preds.push_back(bin(op::less, fn("FLOOR",fn("CEIL",c0)), lit(1.0)));          // a call of a call
+      auto adm = [](const qtl::expr &e, const qtl::row &r){
+        std::vector<qtl::interval> ivv;
+        for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+        return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e).admits(qtl::intvec<lex::scalar>(ivv));
+      };
+      int f45b = 0; unsigned long pruned = 0, wanted = 0;
+      for( int pass=0; pass<3; ++pass ){
+        for( auto const &e : preds ){
+          std::set<qtl::row> want, got;
+          for( auto r : epl.s[std::vector<lex::scalar>{}] ){ if( adm(e, r) == qtl::kleen::T ){ want.insert(r); } }
+          qtl::traversal_stats::reset();
+          for( auto r : epl.s[e] ){ got.insert(r); }
+          pruned += qtl::traversal_stats::vertices_pruned; wanted += want.size();
+          if( got != want ){ ++f45b; std::cerr << "§45b FAIL pass " << pass << " " << e.stringify() << ": want " << want.size() << " rows, got " << got.size() << "\n"; }
+        }
+      }
+      assert(f45b == 0);
+      assert(wanted > 0);   // the predicates select something
+      assert(pruned > 0);   // and the range answer is used
+      std::cerr << "§45b rounding functions over mixed numbers and strings PASSED (" << preds.size() << " predicates, " << wanted << " rows wanted, " << pruned << " vertices pruned)\n";
     }
 
     // §46 a handle's prefix restricts it: queries (and so SQL FROM, and SQL

@@ -1512,3 +1512,29 @@ soak, and arithmetic/MATCH/NOT predicates in the soak.
 - The old iterator engine is fenced behind `DTREE_LEGACY_ITERATOR` and no longer compiles.
 - A single delete is linear in the leaf (batch delete is one pass); using the sorted part would fix lookups.
 
+
+## 43. Functions over ranges: `range_exact` (2026-12-24)
+
+**What changed.** A comparison whose operand is a call of FLOOR, CEIL, TRUNC or ROUND can now be evaluated over a
+leaf's column ranges, so leaves that cannot hold a match are skipped. Before, every function call was opaque: the
+range form (`optree::to_range_form`) turned it into "unknown". The switch is the per-function flag `range_exact`
+in `functab` (tree.h), set on those four only. `op::function` itself stays `opaque` in OP_TABLE: PRINT, ISNULL and
+NUMERIC_TO_STRING answer for the range, not for the values in it, and must never be evaluated that way.
+
+**What the flag promises.** Called with a range, the function returns a range that holds its answer for every value
+in it (never too narrow). A too-wide answer only prunes less.
+
+**The trap (found by test, not by thought).** Numbers and strings share the byte space; a string is not tagged. Byte
+order equals numeric order only among well-formed numbers, so a range whose end is a string says nothing about the
+numbers between its ends, and rounding such an end as if it were a number loses rows. `rounded` therefore asks
+`lex::is_canonical_number` of both ends: a point that is not a number is unknown, a range with such an end is the
+universal range. `tests/interval.h` `rounded_tests` (mixed ends) fails without that guard (13M number points checked,
+about 50,000 ranges with a non-number end); store §45b alone did NOT catch its removal, so it is not the evidence.
+`is_canonical_number` looks at the bytes first (no NUL, a known prefix, enough bytes) and only then decodes, because
+decoding arbitrary bytes asserts on a NUL and reads past the end of a short string; it compares the magnitude's
+encoding and does the complement itself. Fuzzed with 400,000 random byte strings; every number the library writes
+(about 250,000, including the extremes) is accepted.
+
+**Not done (and why).** ABS is not flagged (its interval code has `assert(false)` paths on unbounded ranges; it needs
+its own argument and test). `hints()` (split boundaries) and `covered_columns()` (whole-leaf accept) ignore functions:
+`FLOOR(x)==0` giving the split hint `0 <= x < 1` is a separate soundness argument.

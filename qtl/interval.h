@@ -1338,6 +1338,11 @@ arcsinh((sqrt(x^2+1)/e)^x /Gamma[x])/(1/2+log sqrt(x^2+e^2)
     static basic_interval rounded(const basic_interval &a, lex::to_integer how){
       if( a.is_inf_point() || a.is_null() ){ return a; }
       if( a.is_universal() || a.unbounded() || a.bipole() ){ return basic_interval(); }
+      // a value that is not a number (a string) has no integer part: unknown for a point, and a range with such
+      // an end says nothing (byte order is numeric order only among numbers). A string inside a range of numbers
+      // is unknown when evaluated alone, which a verdict of F never has to account for.
+      const bool numeric_l=lex::is_canonical_number((lex::number)a.l().value()), numeric_u=lex::is_canonical_number((lex::number)a.u().value());
+      if( !numeric_l || !numeric_u ){ return a.is_point() ? basic_interval(nullptr) : basic_interval(); }
       auto f=[&](const S &v){ return S(lex::integer_of((lex::number)v,how)); };
       return basic_interval(f(a.l().value()),infi,f(a.u().value()),supre);
     }
@@ -1654,6 +1659,45 @@ static void rounded_tests(){
         }
       }
     }
+  }
+  // strings: a point is unknown, a range with a string end says nothing, and a range of numbers keeps its answer
+  {
+    const lex::scalar str(lex::string(std::string_view("abc"))), n1(lex::number(1.5)), n2(lex::number(7.25));
+    for( auto hw : how ){
+      assert( qtl::interval::rounded(qtl::interval(str),hw).is_null() );
+      assert( qtl::interval::rounded(qtl::interval(str,qtl::infi,n2,qtl::supre),hw).is_universal() );
+      assert( qtl::interval::rounded(qtl::interval(n1,qtl::infi,str,qtl::supre),hw).is_universal() );
+      assert( !qtl::interval::rounded(qtl::interval(n1,qtl::infi,n2,qtl::supre),hw).is_universal() );
+    }
+  }
+  // mixed ends: ends and points drawn from real numbers and from arbitrary bytes. For every NUMBER inside the range
+  // (by bytes, as the store orders them) the answer must hold that number's own answer.
+  {
+    std::mt19937_64 g(33);
+    std::vector<lex::scalar> pool;
+    for( int k=-40; k<=40; ++k ){ pool.push_back(lex::scalar(lex::number(k/4.0))); }
+    for( double d : {1e9,-1e9,1e-9,-1e-9,1e300,-1e300} ){ pool.push_back(lex::scalar(lex::number(d))); }
+    for( int i=0; i<300; ++i ){
+      std::string t(1+g()%4,'\0');
+      for( char &c : t ){ const int m=g()%4; c=(char)(m==0?0x80+g()%6:m==1?(0x7f-(int)(g()%6)):(1+g()%255)); }
+      pool.push_back(lex::scalar(lex::string(t)));
+    }
+    long checks=0, with_junk_end=0; int bad=0;
+    for( int n=0; n<60000; ++n ){
+      const lex::scalar &x=pool[g()%pool.size()], &y=pool[g()%pool.size()];
+      qtl::interval r=x<=y ? qtl::interval(x,qtl::infi,y,qtl::supre) : qtl::interval(y,qtl::infi,x,qtl::supre);
+      if( !lex::is_canonical_number((lex::number)r.l().value()) || !lex::is_canonical_number((lex::number)r.u().value()) ){ ++with_junk_end; }
+      for( auto hw : how ){
+        const auto out=qtl::interval::rounded(r,hw);
+        for( auto const &q : pool ){
+          if( !lex::is_canonical_number((lex::number)q) || !r.contains(q) ){ continue; }
+          ++checks;
+          if( !out.contains(lex::scalar(lex::integer_of((lex::number)q,hw))) ){ if( ++bad<4 ){ std::cerr << "rounded FAIL (mixed ends) " << r << " lost a number\n"; } }
+        }
+      }
+    }
+    assert( bad==0 && checks>1000 && with_junk_end>1000 );
+    std::cerr << "rounded mixed-ends test PASSED (" << checks << " number points, " << with_junk_end << " ranges with a non-number end)\n";
   }
   // the infinity point and the universal range
   assert( qtl::interval::rounded(qtl::interval::infinity(),to_integer::floor).is_inf_point() );

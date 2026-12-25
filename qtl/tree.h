@@ -527,6 +527,11 @@ operand_t  make_interval(const operand_t &a, const operand_t &b){
     struct functab_entry{
       std::function<operand_t(const std::vector<operand_t>&)> fn;
       bool pure;
+      // range_exact: called with a range of values it answers with a range that holds the answer for every value in
+      // it (never too narrow), so a comparison of the call may be evaluated over the leaf's ranges to skip leaves.
+      // Only functions that never decrease, or whose range version is argued sound, may say so; PRINT, ISNULL and
+      // NUMERIC_TO_STRING must not (they answer for the range itself, not for the values in it).
+      bool range_exact=false;
     };
 // all the digits of a number: plain notation for moderate sizes, else d.ddde±n
 static inline std::string decimal_text(const lex::number &x){
@@ -553,19 +558,19 @@ inline static const std::map<std::string,functab_entry>functab={
        {"FLOOR",{[](const std::vector<operand_t> &v){
           if( v.size()!=1 ){ return operand_t(); }
           return operand_t::rounded(v[0],lex::to_integer::floor);
-	 }, /*pure=*/true}},
+	 }, /*pure=*/true, /*range_exact=*/true}},
        {"CEIL",{[](const std::vector<operand_t> &v){
           if( v.size()!=1 ){ return operand_t(); }
           return operand_t::rounded(v[0],lex::to_integer::ceil);
-	 }, /*pure=*/true}},
+	 }, /*pure=*/true, /*range_exact=*/true}},
        {"TRUNC",{[](const std::vector<operand_t> &v){
           if( v.size()!=1 ){ return operand_t(); }
           return operand_t::rounded(v[0],lex::to_integer::trunc);
-	 }, /*pure=*/true}},
+	 }, /*pure=*/true, /*range_exact=*/true}},
        {"ROUND",{[](const std::vector<operand_t> &v){
           if( v.size()!=1 ){ return operand_t(); }
           return operand_t::rounded(v[0],lex::to_integer::round);
-	 }, /*pure=*/true}},
+	 }, /*pure=*/true, /*range_exact=*/true}},
        // ISNULL(x): T when x is unknown (a missing column, a null interval), else F. A range is not unknown.
        {"ISNULL",{[](const std::vector<operand_t> &v){
           if( v.size()!=1 ){ return operand_t(); }
@@ -1181,6 +1186,16 @@ class optree:public BASE_T{
    return r;
  }
  private:
+ // a call of a function marked range_exact, whose arguments are columns, constants or such calls
+ static bool range_exact_call(const base_t &t){
+   if( t.o!=qtl::op::function || !t.identifier ){ return false; }
+   auto f=OP::functab.find(*t.identifier);
+   if( f==OP::functab.end() || !f->second.range_exact ){ return false; }
+   for( auto const &b:t.branches ){
+     if( !(b.o==qtl::op::column || !uses_column(b) || range_exact_call(b)) ){ return false; }
+   }
+   return true;
+ }
  static bool uses_column(const base_t &t){
    if( t.o==qtl::op::column ){ return true; }
    for( auto const &b:t.branches ){
@@ -1192,9 +1207,9 @@ class optree:public BASE_T{
    if( !uses_column(t) ){ return; } // constant: evaluate as usual
    switch( qtl::capability(t.o) ){
    case qtl::range_capability::prunes:{
-     bool plain=true; // every operand a column or a constant
+     bool plain=true; // every operand a column, a constant, or a range-exact function of those
      for( auto const &b:t.branches ){
-       plain = plain && (b.o==qtl::op::column || !uses_column(b));
+       plain = plain && (b.o==qtl::op::column || !uses_column(b) || range_exact_call(b));
      }
      // a MATCH pattern must be a constant
      if( t.o==qtl::op::match && uses_column(t.branches[1]) ){ plain=false; }

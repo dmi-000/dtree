@@ -1035,6 +1035,34 @@ TABLE_CMP
  // lets a range be answered by rounding its two ends. round breaks ties to the even integer
  // (IEEE 754 roundTiesToEven, Knuth's recommendation), so round(0.5)=0, round(1.5)=2, round(2.5)=2.
  // An overflow value (the IEEE infinities here) is returned as it is.
+ // Is this value the encoding of a number? Numbers and strings share the byte space (a string is not tagged),
+ // and byte order is numeric order only among well-formed numbers, so a function that reasons about a range
+ // of numbers must treat anything else as not-a-number. Decoding arbitrary bytes is not safe (a NUL byte
+ // trips an assert, a short string is read past its end), so the shape is checked first: no NUL byte, a
+ // known prefix, at least as many bytes as that prefix's entry needs; only then is it decoded and encoded
+ // again, and accepted when the bytes come back the same. The overflow codes (the IEEE infinities) are numbers.
+ inline bool is_canonical_number(const number &x){
+   const std::string raw(std::string_view(x.raw()._this));
+   if( raw.empty() || raw.find('\0')!=std::string::npos ){ return false; }
+   if( raw=="\xff\xff" || raw=="\x01\x01" ){ return true; }
+   if( raw=="\x80" ){ return true; }
+   std::string pos=raw;                                   // the positive form of the bytes
+   if( (unsigned char)raw[0]<0x80 ){ for( char &c : pos ){ c=(char)(0x100-(unsigned char)c); } }
+   else if( (unsigned char)raw[0]==0x80 ){ return false; }
+   const auto &schema=number::schema;
+   auto i=std::upper_bound(schema.begin(),schema.end(),number::p(std::string_view(pos)));
+   if( i==schema.begin() || i==schema.end() ){ return false; }
+   --i;
+   if( pos.size()<(std::size_t)i->b.b ){ return false; }
+   try{
+     number::sem v=number::sem(x);
+     if( v.s==0 || v.m.empty() || v.is_inf() || (v.s<0)!=((unsigned char)raw[0]<0x80) ){ return false; }
+     v.s=1;   // encode the magnitude: the negative form is its complement, and that is done above, not by
+              // the library (which asserts on bytes that only garbage produces)
+     if( !v.fits() ){ return false; }
+     return std::string(std::string_view(number(v).raw()._this))==pos;
+   }catch( ... ){ return false; }
+ }
  enum class to_integer { floor, ceil, trunc, round };
  inline number integer_of(const number &x, to_integer how){
    if( x.is_inf() ){ return x; }
@@ -1218,6 +1246,30 @@ static void rounding_tests(){
   expect("tiny ceils to 1 / 0",same(lex::integer_of(lex::number("1e-6000"),to_integer::ceil),lex::number(1))
                              && same(lex::integer_of(lex::number("-1e-6000"),to_integer::ceil),lex::number(0)));
   expect("zero",same(lex::integer_of(lex::number(0),to_integer::floor),lex::number(0)));
+  { // every number the library writes is accepted
+    std::mt19937_64 g(5); long n=0, bad=0;
+    auto check=[&](const lex::number &x){ ++n; if( !lex::is_canonical_number(x) ){ if( ++bad<4 ){ std::cerr << "rejected a real number: " << x << "\n"; } } };
+    for( int k=-4000; k<=4000; ++k ){ check(lex::number(k/8.0)); check(lex::number(k)); }
+    for( int e=-6175; e<=6144; e+=7 ){ for( const char *m : {"1","9.99999","5","1.23456789012345678901234"} ){
+      std::string t=std::string(m)+"e"+std::to_string(e); check(lex::number(t)); check(lex::number("-"+t)); } }
+    for( int i=0; i<200000; ++i ){ std::string t; const int d=1+g()%30; for( int j=0;j<d;++j ){ t+=(char)('0'+g()%10); } t.insert(1+g()%t.size(),"."); t+="e"+std::to_string((int)(g()%400)-200); if( g()%2 ){ t="-"+t; } check(lex::number(t)); }
+    check(lex::number(0)); check(lex::number("inf")); check(lex::number("-inf"));
+    expect("every number the library writes is accepted ("+std::to_string(n)+" tried, "+std::to_string(bad)+" rejected)",bad==0);
+  }
+  expect("canonical: numbers",lex::is_canonical_number(lex::number("12.5"))&&lex::is_canonical_number(lex::number("-3e40"))&&lex::is_canonical_number(lex::number(0))
+                            &&lex::is_canonical_number(lex::number("inf"))&&lex::is_canonical_number(lex::number("-inf")));
+  expect("strings are not canonical numbers",!lex::is_canonical_number(lex::number(lex::raw(std::string("abc"))))&&!lex::is_canonical_number(lex::number(lex::raw(std::string("x\0y",3))))&&!lex::is_canonical_number(lex::number(lex::raw(std::string()))));
+  { // random bytes never crash the check, and what it accepts is the encoding of a number
+    std::mt19937_64 g(11); long accepted=0;
+    for( int n=0; n<400000; ++n ){
+      std::string raw(1+g()%9,'\0');
+      for( char &c : raw ){ const int m=g()%6; c=(char)(m==0?0x80+g()%4:m==1?(0xfe - (int)(g()%3)):m==2?1+g()%3:(1+g()%255)); }
+      const lex::number v=lex::number(lex::raw(raw));
+      if( lex::is_canonical_number(v) ){ ++accepted; expect("accepted bytes are a number's encoding",std::string(std::string_view(lex::number(lex::number::sem(v)).raw()._this))==raw||v.is_inf()); }
+    }
+    expect("the fuzz accepted some and rejected most",accepted>10);
+    std::cerr << "canonical-number fuzz: " << accepted << " of 400000 random byte strings accepted\n";
+  }
   expect("overflow stays",same(lex::integer_of(lex::number("inf"),to_integer::floor),lex::number("inf")));
   assert(failures==0);
   std::cerr << "rounding tests PASSED\n";
