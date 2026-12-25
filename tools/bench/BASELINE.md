@@ -156,3 +156,7 @@ Not run: a second repetition of any row of this table; the timings carry the usu
 Profile after this (arithmetic query, repeated): no single hotspot. The largest items are
 `lex::number` copying (about 17% of samples), `snprintf` in `sem(double)` for values that are
 not whole numbers, and `lex::string` temporaries.
+
+## Functions over ranges (2026-12-24, `tools/bench/rounded.cpp`)
+200,000 rows, 300 queries `FLOOR(col0) == k`: off 119.8 s CPU, 60,000,000 rows evaluated; on 4.4 s, 2,172,996 rows
+evaluated (answers and checksum identical). See DESIGN_NOTES.md section 43.

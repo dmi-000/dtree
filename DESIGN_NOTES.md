@@ -1538,3 +1538,11 @@ encoding and does the complement itself. Fuzzed with 400,000 random byte strings
 **Not done (and why).** ABS is not flagged (its interval code has `assert(false)` paths on unbounded ranges; it needs
 its own argument and test). `hints()` (split boundaries) and `covered_columns()` (whole-leaf accept) ignore functions:
 `FLOOR(x)==0` giving the split hint `0 <= x < 1` is a separate soundness argument.
+
+**Measured (`tools/bench/rounded.cpp`, 200,000 rows of numbers, 300 queries `FLOOR(col0) == k`, CPU time).**
+Function ranges off (every call opaque, no split hints): 119.8 s, 60,000,000 rows evaluated, 0 vertices pruned.
+On: 4.4 s, 2,172,996 rows evaluated, 5,118 vertices pruned; 59,812 answers and the same checksum in both. About 27x.
+The range answer alone would have bought nothing here: a freshly loaded table is one leaf, and a leaf is only split
+where a query's split hints say. So `hints()` now isolates the integers around the constant for `f(column) <op>
+constant` with a range-exact f (hints choose where to split and cannot change an answer). `qtl::use_function_ranges`
+switches both off for measuring.

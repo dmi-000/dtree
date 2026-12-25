@@ -27,6 +27,8 @@ namespace qtl{
 #undef X
 }; // end class op
   // the last column of OP_TABLE, see operators.h
+  // switch for measuring: false makes every function call opaque to ranges and to split hints, as before store 45b
+  inline bool use_function_ranges=true;
   enum class range_capability{ prunes, transparent, opaque };
   constexpr range_capability capability(op o){
     switch( o ){
@@ -1190,7 +1192,7 @@ class optree:public BASE_T{
  static bool range_exact_call(const base_t &t){
    if( t.o!=qtl::op::function || !t.identifier ){ return false; }
    auto f=OP::functab.find(*t.identifier);
-   if( f==OP::functab.end() || !f->second.range_exact ){ return false; }
+   if( !qtl::use_function_ranges || f==OP::functab.end() || !f->second.range_exact ){ return false; }
    for( auto const &b:t.branches ){
      if( !(b.o==qtl::op::column || !uses_column(b) || range_exact_call(b)) ){ return false; }
    }
@@ -1252,6 +1254,37 @@ class optree:public BASE_T{
        }
      }
    };
+   // f(column) <op> constant, f a range-exact function (FLOOR, CEIL, TRUNC, ROUND): the x that matter lie within one
+   // of the integers around the constant, so isolate those integers. Hints only choose where to split (a split
+   // anywhere is correct), so this cannot change an answer; it makes the function's range answer prune something.
+   auto call_hint=[&]()->bool{
+     auto is_call=[&](const base_t &b)->const base_t *{
+       if( !qtl::use_function_ranges || b.o!=qtl::op::function || !b.identifier || b.branches.size()!=1
+           || b.branches[0].o!=qtl::op::column || !b.branches[0].identifier ){ return nullptr; }
+       auto f=OP::functab.find(*b.identifier);
+       return (f!=OP::functab.end() && f->second.range_exact) ? &b : nullptr;
+     };
+     const base_t *call=nullptr; const base_t *cst=nullptr;
+     if( (call=is_call(this->branches[0])) && this->branches[1].cachevalue ){ cst=&this->branches[1]; }
+     else if( (call=is_call(this->branches[1])) && this->branches[0].cachevalue ){ cst=&this->branches[0]; }
+     else{ return false; }
+     try{
+       const auto i=std::stoul(*call->branches[0].identifier);
+       const double d=(double)(lex::number)cst->cachevalue->l().value();
+       if( !std::isfinite(d) || std::fabs(d)>1e15 ){ return false; }
+       for( double p : {std::floor(d)-1,std::floor(d),std::floor(d)+1,std::floor(d)+2} ){
+         const lex::scalar v{lex::number(p)};
+         ret[i].insert({v,sign(-1)});
+         ret[i].insert({v,sign(1)});
+       }
+     }catch( ... ){ return false; }
+     return true;
+   };
+   switch( this->o ){
+   case qtl::op::equal_to: case qtl::op::not_equal_to: case qtl::op::less: case qtl::op::greater_equal:
+   case qtl::op::greater: case qtl::op::less_equal: if( this->branches.size()==2 ){ call_hint(); } break;
+   default: break;
+   }
    switch( this->o ){
    case qtl::op::equal_to: case qtl::op::not_equal_to: { set(sign(0)); }; break;
    case qtl::op::less: case qtl::op::greater_equal:{ set(sign(-1)); }; break;
