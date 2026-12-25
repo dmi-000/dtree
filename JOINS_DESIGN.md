@@ -33,6 +33,24 @@ Why not the pipe/fork plan: its costs (row serialisation, expression serialisati
 parallelism, but the in-process probe already skips whole leaves and needs none of them. The pipe plan stays
 available later for joins with no usable key (hash or sort-merge on large inputs).
 
+### Measured (2026-12-24), first implementation: `SELECT ... FROM a JOIN b ON cond [WHERE cond]` in sql.h
+- The recommended store probe (a query on b per row of a) was built first and measured: 200 x 100,000 rows,
+  11.6 s against 11.7 s for scanning b each time. A freshly loaded table is one big leaf not split on the key,
+  so every probe read it whole; adaptive splitting cannot keep up with 20,000 distinct keys in 200 queries.
+  The index-probe idea needs leaves already split on the key (a table that has been queried on it before, or
+  a sorted/clustered load); it does not hold in general. Do not rely on it.
+- Replaced by a hash of b's key column built in one pass (equal stored values have equal bytes; the whole
+  condition is still checked on every pair): 0.14 s for the same join, 85x faster, identical output
+  (`tools/bench/join.cpp`; 5,000 x 200,000 rows in 0.36 s). It holds b's rows in memory.
+- What it covers: inner join; ON/WHERE any expression of the two tables' qualified names; the hash path is used
+  when ON is exactly `a.x == b.y` (either order), else a nested loop. Rows of a are collected first, so
+  nothing modifies the store during the loops. A missing column is unknown, so the pair is not returned.
+- What it does not: LEFT JOIN, more than two tables, table aliases, unqualified names for b's columns,
+  hashing when ON is a conjunction with other terms (those take the nested loop, correct but O(|a||b|)).
+  Select-list evaluation pads a short row of a with the empty value (the condition treats it as unknown).
+- Unevaluated: the two-table predicates with infinity and with strings against numbers beyond the tests in
+  sql.h (join cases, equal spellings 1 / 1.0 / 1e0 / 0.2e1, strings, the empty value, a short row).
+
 ### Later, if needed
 - Sort-merge join for equi-joins with no useful index: both inputs are produced in trie order, which is
   not key order unless the key is the leading data column; otherwise a sort is needed. Use the old

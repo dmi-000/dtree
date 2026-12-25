@@ -387,6 +387,121 @@ static auto const select_clause=
 	 NOTRACE( std::cout << file << '\n'; );
       })]
   ;
+
+// SELECT list FROM a JOIN b ON cond [WHERE cond]: an inner join. Rows of `a` and of `b` are collected first (a
+// query borrows the store). For each row of `a` the rows of `b` are found: by a hash of b's column when cond
+// is `a.x == b.y` (one pass over b, then one lookup per row of a), else by scanning b. (A per-row query on b
+// was tried first and was no faster than the scan on a freshly loaded table: its one big leaf is not split
+// on the key, so every probe read it whole.) cond && WHERE is always evaluated on the pair, so the probe is
+// only a way to find fewer candidates. In the pair, b's columns come after a's: column k of b is column
+// width(a)+k, where width(a) is the longest row of a; a missing column is unknown, not empty.
+// Names must be qualified (a.x, b.y) or colN (which means a's columns).
+inline static bool join_probe=true;
+static auto const select_join_clause=
+  (no_case[lit("SELECT")] >> (string("*") | list_rule) >> no_case[lit("FROM")] >> name_rule
+   >> no_case[lit("JOIN")] >> name_rule >> no_case[lit("ON")] >> expr_rule >> -where_clause)
+  [ ([](auto& ctx){
+         using boost::fusion::at_c;
+         auto &at=_attr(ctx);
+         auto &onx=at_c<3>(at);
+         auto &wh=at_c<4>(at);
+         const bool star = at_c<0>(at).which()==0;
+         const std::string from1=at_c<1>(at), from2=at_c<2>(at);
+         std::cout << "SELECT ";
+         if( star ){ std::cout << "*\n"; }
+         else{ for( auto x: boost::get<std::vector<qtl::expr>>(at_c<0>(at)) ){ std::cout << x.stringify() << '\n'; } }
+         std::cout << "FROM " << from1 << " JOIN " << from2 << "\nON " << onx.stringify() << "\n";
+         if( wh ){ std::cout << "WHERE " << wh->stringify() << '\n'; }
+
+         auto count_of=[](const qtl::row &r){ std::size_t n=0; for( auto const &x:r ){ (void)x; ++n; } return n; };
+         std::vector<qtl::row> left;
+         for( auto r : file[from1] ){ left.push_back(r); }
+         std::size_t w1=0;
+         for( auto const &r : left ){ w1=std::max(w1,count_of(r)); }
+
+         // names: a's own, and every qualified name of b with its column moved past a's
+         std::map<std::string,expr> names=names_for(from1);
+         if( auto g=symtab.find(""); g!=symtab.end() ){
+           for( auto const &x : g->second ){
+             if( x.first.compare(0,from2.size()+sep.size(),from2+sep)!=0 ){ continue; }
+             qtl::expr e=x.second;
+             std::function<void(qtl::tree<qtl::operation<>>&)> shift=[&](qtl::tree<qtl::operation<>> &t){
+               if( t.o==op::column && t.identifier ){
+                 try{ t.identifier=std::to_string(std::stoi(*t.identifier)+(int)w1); }catch( ... ){ }
+               }
+               for( auto &b : t.branches ){ shift(b); }
+             };
+             shift(e);
+             names[x.first]=e;
+           }
+         }
+         qtl::expr cond=onx.bind(names);
+         if( wh ){ cond=qtl::expr(op::logical_and,{cond,wh->bind(names)}); }
+         auto on=onx.bind(names);
+
+         // a probe: ON is column(i of a) == column(j of b)
+         int pa=-1, pb=-1;
+         if( join_probe && on.o==op::equal_to && on.branches.size()==2
+             && on.branches[0].o==op::column && on.branches[1].o==op::column
+             && on.branches[0].identifier && on.branches[1].identifier ){
+           try{
+             int x=std::stoi(*on.branches[0].identifier), y=std::stoi(*on.branches[1].identifier);
+             if( x<(int)w1 && y>=(int)w1 ){ pa=x; pb=y-(int)w1; }
+             else if( y<(int)w1 && x>=(int)w1 ){ pa=y; pb=x-(int)w1; }
+           }catch( ... ){ }
+         }
+         std::vector<qtl::row> all2;
+
+         auto pair_ok=[&](const qtl::row &r1,const qtl::row &r2){
+           std::vector<qtl::interval> iv;
+           for( auto const &c : r1 ){ iv.push_back(qtl::interval(c)); }
+           while( iv.size()<w1 ){ iv.push_back(qtl::interval(nullptr)); }
+           for( auto const &c : r2 ){ iv.push_back(qtl::interval(c)); }
+           return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(cond).admits(qtl::intvec<lex::scalar>(iv))==qtl::kleen::T;
+         };
+         auto emit=[&](const qtl::row &r1,const qtl::row &r2){
+           if( star ){
+             int i=0;
+             for( auto const &x : r1 ){ if( i++!=0 ){ if( i>2 ){ std::cout << ", "; } std::cout << x; } }
+             i=0;
+             for( auto const &x : r2 ){ if( i++!=0 ){ std::cout << ", "; std::cout << x; } }
+           }else{
+             qtl::row cat=r1;
+             for( std::size_t n=count_of(r1); n<w1; ++n ){ cat=cat+qtl::row{lex::string(std::string_view(""))}; }
+             cat=cat+r2;
+             auto p=path()+cat;
+             for( auto e: boost::get<std::vector<qtl::expr>>(at_c<0>(at)) ){
+               std::cout << e.bind(names).eval({},p) << ',';
+             }
+           }
+           std::cout << '\n';
+         };
+         // the key of a value is its encoded bytes: stored values that are equal have equal bytes (numbers are
+         // normalised), so b's rows can be found by a hash of column pb; pair_ok still decides every pair
+         auto key_of=[](const lex::scalar &c){ return std::string(std::string_view(c._this._this)); };
+         auto column_of=[](const qtl::row &r,int k)->const lex::scalar *{
+           int i=0; for( auto const &c : r ){ if( i++==k ){ return &c; } } return nullptr;
+         };
+         std::unordered_multimap<std::string,std::size_t> index;
+         for( auto r2 : file[from2] ){
+           all2.push_back(r2);
+           if( pa>=0 ){ if( auto c=column_of(all2.back(),pb) ){ index.emplace(key_of(*c),all2.size()-1); } }
+         }
+         for( auto const &r1 : left ){
+           if( pa>=0 ){
+             const lex::scalar *v=column_of(r1,pa);
+             if( !v ){ continue; }  // a missing column equals nothing
+             auto range=index.equal_range(key_of(*v));
+             std::vector<std::size_t> hits;
+             for( auto i=range.first; i!=range.second; ++i ){ hits.push_back(i->second); }
+             std::sort(hits.begin(),hits.end());  // b's rows in the order the store gives them
+             for( auto i : hits ){ if( pair_ok(r1,all2[i]) ){ emit(r1,all2[i]); } }
+           }else{
+             for( auto const &r2 : all2 ){ if( pair_ok(r1,r2) ){ emit(r1,r2); } }
+           }
+         }
+      })]
+  ;
 static auto const delete_clause=
   (no_case[lit("DELETE") > lit("FROM")]> name_rule >> -where_clause)
   [ ([](auto& ctx){
@@ -416,7 +531,7 @@ static auto const delete_clause=
   ;
 
  static auto const sql_rule=
-   ( (select_clause | set_clause | alias_clause | insert_clause | delete_clause | create_table_clause) > (lit(";")|x3::eoi) )
+   ( (select_join_clause | select_clause | set_clause | alias_clause | insert_clause | delete_clause | create_table_clause) > (lit(";")|x3::eoi) )
    ;
 
 } // end namespace qtl
@@ -629,6 +744,79 @@ static void statement_tests(){
   run({"DELETE FROM s5 WHERE col1 == 'qq';"});
   expect("delete by colN", run({"SELECT col1 FROM s5;"}), "\"qq\"", 0);
 
+  // FLOOR, CEIL, TRUNC, ROUND (ties to even) on rows
+  run({"INSERT INTO rd VALUES 2.5;","INSERT INTO rd VALUES 3.5;","INSERT INTO rd VALUES -0.5;","INSERT INTO rd VALUES 7.2;","INSERT INTO rd VALUES -7.2;"});
+  auto nrows=[&](const std::string &where){ return count(run({"SELECT col1 FROM rd WHERE "+where+";"}),"_s,"); };
+  if( nrows("ROUND(col1) == 2")!=1 || nrows("ROUND(col1) == 4")!=1 || nrows("ROUND(col1) == 0")!=1 ){ ++failures; std::cerr << "statement test FAIL: ROUND\n"; }
+  if( nrows("FLOOR(col1) == -8")!=1 || nrows("FLOOR(col1) == -1")!=1 || nrows("FLOOR(col1) == 7")!=1 ){ ++failures; std::cerr << "statement test FAIL: FLOOR\n"; }
+  if( nrows("CEIL(col1) == 8")!=1 || nrows("CEIL(col1) == 0")!=1 || nrows("CEIL(col1) == -7")!=1 ){ ++failures; std::cerr << "statement test FAIL: CEIL\n"; }
+  if( nrows("TRUNC(col1) == -7")!=1 || nrows("TRUNC(col1) == 0")!=1 || nrows("TRUNC(col1) == 3")!=1 ){ ++failures; std::cerr << "statement test FAIL: TRUNC\n"; }
+  // JOIN ... ON: inner join; the probe on b's column and the plain scan must agree, and match a model
+  {
+    run({"CREATE TABLE j1 ( k varchare, a varchare );","CREATE TABLE j2 ( k varchare, b varchare );","CREATE TABLE j3 ( k varchare );"});
+    const std::vector<std::pair<int,const char*>> t1{{1,"a1"},{2,"a2"},{3,"a3"},{2,"a2b"},{5,"a5"}}, t2{{2,"b2"},{3,"b3"},{4,"b4"},{2,"b2b"},{5,"b5"}};
+    for( auto const &x : t1 ){ run({"INSERT INTO j1 VALUES "+std::to_string(x.first)+",'"+x.second+"';"}); }
+    for( auto const &x : t2 ){ run({"INSERT INTO j2 VALUES "+std::to_string(x.first)+",'"+x.second+"';"}); }
+    // the result lines of a join query: lines holding a value, as a sorted list
+    auto lines=[&](const std::string &q){
+      std::multiset<std::string> out;
+      std::istringstream in(run({q}));
+      for( std::string l; std::getline(in,l); ){ if( l.find("_s,")!=std::string::npos && l.find("SELECT")==std::string::npos ){ out.insert(l); } }
+      return out;
+    };
+    // model: pairs a,b with a test on the keys
+    auto model=[&](auto keep,auto wh){
+      std::multiset<std::string> out;
+      for( auto const &x : t1 ){ for( auto const &y : t2 ){ if( keep(x.first,y.first) && wh(y.second) ){ out.insert(std::string("\"")+x.second+"\"_s,\""+y.second+"\"_s,"); } } }
+      return out;
+    };
+    auto all=[](const char *){ return true; };
+    struct { const char *sql; std::function<bool(int,int)> keep; std::function<bool(const char*)> wh; } cases[]={
+      {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON j1.k == j2.k;", [](int a,int b){ return a==b; }, all},
+      {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON j1.k == j2.k WHERE j2.b == 'b2b';", [](int a,int b){ return a==b; }, [](const char *b){ return std::string(b)=="b2b"; }},
+      {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON j2.k == j1.k;", [](int a,int b){ return a==b; }, all},                     // sides swapped
+      {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON j1.k < j2.k;", [](int a,int b){ return a<b; }, all},                        // no probe
+      {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON j1.k + 1 == j2.k;", [](int a,int b){ return a+1==b; }, all},                // no probe
+      {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON j1.k == j2.k && j1.k > 2;", [](int a,int b){ return a==b && a>2; }, all},   // probe on a conjunction? no: scan
+    };
+    for( bool probe : {true,false} ){
+      qtl::join_probe=probe;
+      for( auto const &c : cases ){
+        auto got=lines(c.sql), want=model(c.keep,c.wh);
+        if( got!=want ){
+          ++failures;
+          std::cerr << "statement test FAIL (join, probe=" << probe << "): " << c.sql << " got " << got.size() << " rows, want " << want.size() << '\n';
+          for( auto const &l : got ){ std::cerr << "  got  " << l << '\n'; }
+          for( auto const &l : want ){ std::cerr << "  want " << l << '\n'; }
+        }
+      }
+    }
+    qtl::join_probe=true;
+    // equal values with different spellings, strings, the empty value and a short row: hash and scan must agree
+    {
+      run({"CREATE TABLE j4 ( k varchare, x varchare );","CREATE TABLE j5 ( k varchare, y varchare );"});
+      run({"INSERT INTO j4 VALUES 1,'p1';","INSERT INTO j4 VALUES 2.0,'p2';","INSERT INTO j4 VALUES 'x','p3';","INSERT INTO j4 VALUES '','p4';",
+           "INSERT INTO j4 VALUES 1e0,'p5';","INSERT INTO j4 VALUES 7;"});
+      run({"INSERT INTO j5 VALUES 1.0,'q1';","INSERT INTO j5 VALUES 2,'q2';","INSERT INTO j5 VALUES 'x','q3';","INSERT INTO j5 VALUES '','q4';",
+           "INSERT INTO j5 VALUES 7,'q5';","INSERT INTO j5 VALUES 0.2e1,'q6';"});
+      const std::string q="SELECT j4.x, j5.y FROM j4 JOIN j5 ON j4.k == j5.k;";
+      qtl::join_probe=true;  auto h=lines(q);
+      qtl::join_probe=false; auto sc=lines(q);
+      qtl::join_probe=true;
+      if( h!=sc ){ ++failures; std::cerr << "statement test FAIL (join edge keys): hash " << h.size() << " rows, scan " << sc.size() << '\n';
+                   for( auto const &l : h ){ std::cerr << "  hash " << l << '\n'; } for( auto const &l : sc ){ std::cerr << "  scan " << l << '\n'; } }
+      // 1, 1e0 match 1.0 (two rows); 2.0 matches 2 and 0.2e1 (two rows); 'x' matches 'x'; a pair with 7 has a short row on the left
+      if( sc.count("\"p1\"_s,\"q1\"_s,")!=1 || sc.count("\"p5\"_s,\"q1\"_s,")!=1 || sc.count("\"p2\"_s,\"q2\"_s,")!=1
+          || sc.count("\"p2\"_s,\"q6\"_s,")!=1 || sc.count("\"p3\"_s,\"q3\"_s,")!=1 ){
+        ++failures; std::cerr << "statement test FAIL (join edge keys): expected pairs missing, scan gave " << sc.size() << " rows\n";
+        for( auto const &l : sc ){ std::cerr << "  scan " << l << '\n'; } }
+    }
+    // an empty table on either side
+    expect("join with an empty table", run({"SELECT j1.a, j3.k FROM j1 JOIN j3 ON j1.k == j3.k;"}), "_s,", 0);
+    expect("join, empty left", run({"SELECT j3.k, j1.a FROM j3 JOIN j1 ON j3.k == j1.k;"}), "_s,", 0);
+    // SELECT * prints both rows
+    expect("join *", run({"SELECT * FROM j1 JOIN j2 ON j1.k == j2.k WHERE j2.b == 'b3';"}), "\"a3\"", 1);
+  }
   // a string with a NUL byte is one value
   run({"INSERT INTO s8 VALUES 'a\\0b';"});
   expect("NUL in a selected string", run({"SELECT * FROM s8;"}), "\"a\\0b\"", 1);
