@@ -1,6 +1,8 @@
 #pragma once
 #define __STDC_WANT_DEC_FP__
 #include <stdlib.h>
+#include <cfenv>
+#include <cmath>
 #include <string>
 #include <assert.h> 
 #include <boost/core/demangle.hpp>
@@ -1027,6 +1029,49 @@ TABLE_CMP
     return number(i);
   }
  }
+
+ // The integer nearest a number, by the digits of its decimal form (no double, so every digit of a
+ // long value counts). floor/ceil/trunc/round are monotone: x<=y gives f(x)<=f(y), which is what
+ // lets a range be answered by rounding its two ends. round breaks ties to the even integer
+ // (IEEE 754 roundTiesToEven, Knuth's recommendation), so round(0.5)=0, round(1.5)=2, round(2.5)=2.
+ // An overflow value (the IEEE infinities here) is returned as it is.
+ enum class to_integer { floor, ceil, trunc, round };
+ inline number integer_of(const number &x, to_integer how){
+   if( x.is_inf() ){ return x; }
+   const number::sem v=(number::sem)x;
+   if( v.s==0 ){ return x; }
+   // digits of the integer part and what follows the point; the value is s * m[0].m[1]... * 10^e
+   std::string ip, fp;
+   if( v.e>=0 ){
+     const std::size_t n=(std::size_t)v.e+1;
+     ip=v.m.substr(0,std::min(n,v.m.size()));
+     if( ip.size()<n ){ ip.append(n-ip.size(),'0'); }
+     if( v.m.size()>n ){ fp=v.m.substr(n); }
+   }else{
+     ip="0";
+     fp=std::string((std::size_t)(-v.e-1),'0')+v.m;
+   }
+   const bool inexact=!fp.empty();           // normalize() strips trailing zeros, so any digit is nonzero
+   auto bump=[&](std::string &d){            // d+1 on a digit string
+     std::size_t i=d.size();
+     while( i>0 && d[i-1]=='9' ){ d[--i]='0'; }
+     if( i==0 ){ d.insert(d.begin(),'1'); }else{ ++d[i-1]; }
+   };
+   bool up=false;                            // does the magnitude go up by one?
+   switch( how ){
+   case to_integer::trunc: break;
+   case to_integer::floor: up = v.s<0 && inexact; break;
+   case to_integer::ceil:  up = v.s>0 && inexact; break;
+   case to_integer::round:{
+     if( !inexact ){ break; }
+     const char f0=fp[0];
+     if( f0>'5' || (f0=='5' && fp.size()>1) ){ up=true; }
+     else if( f0=='5' ){ up=((ip.back()-'0')&1)!=0; } // an exact tie: to the even integer
+   };break;
+   }
+   if( up ){ bump(ip); }
+   return number(number::sem(v.s,(int)ip.size()-1,ip));
+ }
 } // end namespace lex
 
 
@@ -1132,9 +1177,55 @@ static void byte_string_tests(){
   assert(failures==0);
   std::cerr << "byte string tests PASSED (" << v.size() << " values)\n";
 }
+// floor/ceil/trunc/round by decimal digits, against the answer from exact arithmetic on eighths
+// (k/8 is exact in binary, so std::floor and std::nearbyint are exact oracles), long digit strings that a
+// double cannot hold, ties, and the monotone property the interval code relies on.
+static void rounding_tests(){
+  int failures=0;
+  auto expect=[&](const std::string &what,bool ok){ if( !ok ){ ++failures; std::cerr << "rounding test FAIL: " << what << "\n"; } };
+  auto same=[](const lex::number &a,const lex::number &b){ return a.raw()==b.raw(); };
+  using lex::to_integer;
+  std::fesetround(FE_TONEAREST);
+  lex::number prev[4]; bool have=false;
+  for( int k=-320; k<=320; ++k ){
+    const double d=k/8.0;
+    const lex::number x(d);
+    const double want[4]={std::floor(d),std::ceil(d),std::trunc(d),std::nearbyint(d)};
+    const to_integer how[4]={to_integer::floor,to_integer::ceil,to_integer::trunc,to_integer::round};
+    for( int i=0; i<4; ++i ){
+      const lex::number got=lex::integer_of(x,how[i]);
+      expect("k/8 mode "+std::to_string(i)+" of "+std::to_string(d),same(got,lex::number(want[i])));
+      if( have ){ expect("monotone mode "+std::to_string(i)+" at "+std::to_string(d),!(got<prev[i])); }
+      prev[i]=got;
+    }
+    have=true;
+  }
+  // ties go to the even integer, in both signs
+  for( auto [t,w] : std::vector<std::pair<const char*,const char*>>{{"0.5","0"},{"1.5","2"},{"2.5","2"},{"3.5","4"},{"-0.5","0"},{"-1.5","-2"},{"-2.5","-2"},
+                                                                    {"0.51","1"},{"0.4999999999999999999999999","0"},{"2.5000000000000000000000001","3"},{"9.5","10"},{"99.5","100"},{"-99.5","-100"}} ){
+    expect(std::string("round ")+t,same(lex::integer_of(lex::number(t),to_integer::round),lex::number(w)));
+  }
+  // more digits than a double holds
+  const lex::number big("12345678901234567890123.5");
+  expect("floor long",same(lex::integer_of(big,to_integer::floor),lex::number("12345678901234567890123")));
+  expect("ceil long",same(lex::integer_of(big,to_integer::ceil),lex::number("12345678901234567890124")));
+  expect("round long tie to even",same(lex::integer_of(big,to_integer::round),lex::number("12345678901234567890124")));
+  expect("floor long negative",same(lex::integer_of(lex::number("-12345678901234567890123.5"),to_integer::floor),lex::number("-12345678901234567890124")));
+  expect("carry",same(lex::integer_of(lex::number("999999999999999999999.9"),to_integer::ceil),lex::number("1000000000000000000000")));
+  expect("integers unchanged",same(lex::integer_of(lex::number("1e30"),to_integer::round),lex::number("1e30")));
+  expect("tiny floors to 0 / -1",same(lex::integer_of(lex::number("1e-6000"),to_integer::floor),lex::number(0))
+                               && same(lex::integer_of(lex::number("-1e-6000"),to_integer::floor),lex::number(-1)));
+  expect("tiny ceils to 1 / 0",same(lex::integer_of(lex::number("1e-6000"),to_integer::ceil),lex::number(1))
+                             && same(lex::integer_of(lex::number("-1e-6000"),to_integer::ceil),lex::number(0)));
+  expect("zero",same(lex::integer_of(lex::number(0),to_integer::floor),lex::number(0)));
+  expect("overflow stays",same(lex::integer_of(lex::number("inf"),to_integer::floor),lex::number("inf")));
+  assert(failures==0);
+  std::cerr << "rounding tests PASSED\n";
+}
 int main(int argc, char *argv[]){
   byte_string_tests();
   overflow_tests();
+  rounding_tests();
 if( argc==1 || argv[1][0] == '<' ){
   std::ifstream in;
   std::streambuf *cinbuf;

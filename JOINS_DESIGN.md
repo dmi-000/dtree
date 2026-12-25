@@ -1,5 +1,73 @@
 # Plan: Join Implementation for qtl store
 
+## UPDATE 2026-12-24 — plan on top of blocks (supersedes the pipe/fork plan below; kept for reference)
+
+Status: proposal by Claude, not yet decided by the owner. Nothing is implemented. Written after the block
+rework (leaves are `block`s; prefix handles are pushed into the traversal; per-leaf column ranges and the
+whole-leaf shortcut exist). The old plan below predates all of that.
+
+### What changed
+- A table is a first-column prefix (DESIGN_NOTES §8): rows are `{"customers", name, age}`. Column 0 is the
+  table name, so a leaf's sorted part orders rows by table, then by the first data column, and so on.
+  `block::lower/upper` search column 0 only (the table name); they are not a probe on a join key.
+- A prefix query `(T2, key)` IS an index probe: the handle becomes `column i == prefix[i]` in the traversal
+  and prunes whole leaves by their column ranges (measured 13-67x faster than before; `tools/bench/prefix.cpp`).
+- DESIGN_NOTES §37 showed a cross-column predicate (`column(0) == column(2)`) prunes a stored cross product
+  to about |T1| work. That needs the cross product stored, which is not a join of two stored tables.
+
+### Recommended approach: nested-loop join with an index probe, in process
+1. Parse `FROM t1 JOIN t2 ON t1.a = t2.b [AND ...]` into: left query (t1 with its own WHERE conjuncts),
+   and for each left row a right query `t2 WHERE b = <left value> AND <t2's own conjuncts>`.
+2. Conjuncts that mention only one table are pushed to that table's query. Conjuncts that mention both are
+   evaluated on the concatenated row `left + right` (`row::operator+` already exists) after the probe.
+3. The probe is a prefix handle when b is the leading data column of t2; otherwise it is an ordinary
+   equality predicate and leaf ranges prune what they can. (Whether traversal can enter from a later
+   column cheaply is unverified: CODEBASE_GUIDE only says the path can be traversed from any column.)
+4. Order of tables: probe the table with the better key. A planner rule can start with "left of JOIN is the
+   outer loop"; choosing by estimated size needs per-leaf counts (`block_summary.count`) and is a later step.
+5. LEFT JOIN: if the probe returns nothing, emit `left + NULLs`. Needs a NULL decision (below).
+6. Do not modify the store while the loops run: a query borrows leaf bytes and throws if the store changes.
+   Both loops only read, so this holds; collect results before any DELETE.
+
+Why not the pipe/fork plan: its costs (row serialisation, expression serialisation, a sort process) buy
+parallelism, but the in-process probe already skips whole leaves and needs none of them. The pipe plan stays
+available later for joins with no usable key (hash or sort-merge on large inputs).
+
+### Later, if needed
+- Sort-merge join for equi-joins with no useful index: both inputs are produced in trie order, which is
+  not key order unless the key is the leading data column; otherwise a sort is needed. Use the old
+  Stage 4 algorithm unchanged.
+- Hash join for large unsorted inputs. Needs a hash of encoded scalar bytes (equal values encode equally).
+- Whole-leaf shortcut for joins: a leaf of t2 whose key range does not overlap t1's key range can be skipped
+  by comparing `block_summary` ranges (zone-map join); this needs no new machinery beyond reading the ranges.
+
+### Steps
+0. Decide the open questions below. Add `table.col` scoping to the SQL parser (old Stage 6; colN in SQL is
+   still unbound, see memory note), since a join cannot be written without it.
+1. In-process `join_rows(left_query, probe_fn, on_extra)` generator in store.h; model test against a
+   brute-force nested loop over the model (the soak's pattern), including empty tables, duplicate keys,
+   short rows, and the empty value / infinity as a key.
+2. Parser: `JOIN ... ON` and `FROM a, b WHERE ...` as the same plan.
+3. Benchmark against cross product + filter (the §37 approach) on 10^3 x 10^5 rows; CPU time, paired A/B.
+4. LEFT JOIN, then planner choice of outer table.
+
+### Owner decisions needed
+- NULL for outer joins: no NULL type exists. Options: the missing column (a short row; fits "rows with fewer
+  columns"), or the empty value (collides with the infinity point).
+- Key equality: `=` on encoded bytes, so `1` and `1.0` must encode equally (they do if numbers normalise;
+  to be checked with a test), and a stored `''` joins only another `''`.
+- Whether `JOIN` result rows keep both tables' name columns (`{"t1",...,"t2",...}`) or drop them.
+- Syntax scope: INNER and LEFT only first? USING? multiple joins (chains of probes)?
+
+### Risks / unevaluated
+- No measurement of join cost exists. Everything above about speed is an expectation from the prefix-query
+  numbers, not a result.
+- Soundness of pushdown with infinity and short rows is untested for two-table predicates.
+
+---
+
+# Older plan (2026-05, pipe stages) — superseded above, kept as written
+
 ## Summary
 
 Implement SQL-style joins as a pipeline of composable process stages.

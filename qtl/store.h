@@ -3615,6 +3615,11 @@ using namespace lex::literals;
         bin(op::less, bin(op::multiplies, c0, lit(-2.0)), lit(1.0)),
         bin(op::greater, fn("ABS", c0), lit(2.0)),
         bin(op::equal_to, fn("NUMERIC_TO_STRING", c0), lit(std::string("-100"))),
+        // floor/ceil/trunc/round never decrease, so a range is answered by rounding its ends
+        bin(op::equal_to, fn("FLOOR", c0), lit(0.0)), bin(op::less, fn("CEIL", c0), lit(1.0)),
+        bin(op::greater, fn("TRUNC", c0), lit(-1.0)), bin(op::equal_to, fn("ROUND", c0), lit(2.0)),
+        bin(op::equal_to, fn("ROUND", c0), lit(0.0)), bin(op::equal_to, fn("CEIL", c0), lit(-0.0)),
+        bin(op::logical_and, bin(op::greater_equal, fn("FLOOR", c0), lit(-1.0)), bin(op::less_equal, fn("ROUND", c0), lit(1.0))),
       };
       // every operator OP_TABLE lets speak for a range must appear above
       std::set<op> used;

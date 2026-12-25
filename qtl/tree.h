@@ -550,6 +550,22 @@ inline static const std::map<std::string,functab_entry>functab={
           }
 	  return operand_t::abs(v[0]);
 	 }, /*pure=*/true}},
+       {"FLOOR",{[](const std::vector<operand_t> &v){
+          if( v.size()!=1 ){ return operand_t(); }
+          return operand_t::rounded(v[0],lex::to_integer::floor);
+	 }, /*pure=*/true}},
+       {"CEIL",{[](const std::vector<operand_t> &v){
+          if( v.size()!=1 ){ return operand_t(); }
+          return operand_t::rounded(v[0],lex::to_integer::ceil);
+	 }, /*pure=*/true}},
+       {"TRUNC",{[](const std::vector<operand_t> &v){
+          if( v.size()!=1 ){ return operand_t(); }
+          return operand_t::rounded(v[0],lex::to_integer::trunc);
+	 }, /*pure=*/true}},
+       {"ROUND",{[](const std::vector<operand_t> &v){
+          if( v.size()!=1 ){ return operand_t(); }
+          return operand_t::rounded(v[0],lex::to_integer::round);
+	 }, /*pure=*/true}},
        {"NUMERIC_TO_STRING",{[](const std::vector<operand_t> &v){
           std::stringstream s;
 	  int i=0;

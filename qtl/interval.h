@@ -1331,6 +1331,16 @@ arcsinh((sqrt(x^2+1)/e)^x /Gamma[x])/(1/2+log sqrt(x^2+e^2)
       }
       assert( false );
     }
+    // floor/ceil/trunc/round of a range. They never decrease, so the answer is the closed range between the
+    // function of the lower end and of the upper end (a closed end where the input's was open is a wider,
+    // safe answer). A range with an unbounded end, one that wraps through infinity, or the universal
+    // range is answered with the universal range; the infinity point and a null stay as they are.
+    static basic_interval rounded(const basic_interval &a, lex::to_integer how){
+      if( a.is_inf_point() || a.is_null() ){ return a; }
+      if( a.is_universal() || a.unbounded() || a.bipole() ){ return basic_interval(); }
+      auto f=[&](const S &v){ return S(lex::integer_of((lex::number)v,how)); };
+      return basic_interval(f(a.l().value()),infi,f(a.u().value()),supre);
+    }
     static basic_interval min(const basic_interval &a){
       return {a.l(),a.l()};
     }
@@ -1620,8 +1630,40 @@ static const std::regex num_re(
     "(?:([\\[\\]\\(\\)]|--(?:\\s*(?:x::x\\s*)\\[)?)\\s*)?([-+]?(?:" NUM_RE "))"
      "(?:(?:_s|[fFlL]|[uU]?[lL]{0,2}|[lL]{1,2}[uU])?\\s*((?:\\]\\s*)?\\+\\+|[\\[\\]\\(\\)]))?"  ,std::regex::optimize);
 std::default_random_engine gen(1);
+// floor/ceil/trunc/round of a range must contain the function of every value in the range (a too-narrow
+// answer would lose rows); checked on every eighth in -6..6 for every pair of ends and all four ends' kinds.
+static void rounded_tests(){
+  int failures=0, checked=0;
+  using lex::to_integer;
+  const to_integer how[4]={to_integer::floor,to_integer::ceil,to_integer::trunc,to_integer::round};
+  auto sc=[](int k){ return lex::scalar(lex::number(k/8.0)); };
+  for( int a=-48; a<=48; ++a ){
+    for( int b=a; b<=48; ++b ){
+      for( qtl::lim L : {qtl::infi,qtl::supre} ){
+        for( qtl::lim U : {qtl::infi,qtl::supre} ){
+          if( a==b && !(L==qtl::infi && U==qtl::supre) ){ continue; }  // a one-value range must be closed
+          const qtl::interval r(sc(a),L,sc(b),U);
+          for( int h=0; h<4; ++h ){
+            const qtl::interval out=qtl::interval::rounded(r,how[h]);
+            for( int k=a; k<=b; ++k ){
+              if( !r.contains(sc(k)) ){ continue; }
+              ++checked;
+              if( !out.contains(lex::scalar(lex::integer_of(lex::number(k/8.0),how[h]))) ){ ++failures; if( failures<5 ){ std::cerr << "rounded FAIL " << r << " mode " << h << " at " << k/8.0 << " -> " << out << "\n"; } }
+            }
+          }
+        }
+      }
+    }
+  }
+  // the infinity point and the universal range
+  assert( qtl::interval::rounded(qtl::interval::infinity(),to_integer::floor).is_inf_point() );
+  assert( qtl::interval::rounded(qtl::interval(),to_integer::round).is_universal() );
+  assert( failures==0 );
+  std::cerr << "rounded tests PASSED (" << checked << " points)\n";
+}
 int main(int argc, char *argv[]){
 if( argc==1 || argv [1][0] == '<' ){
+  rounded_tests();
   std::ifstream in;
   std::streambuf *cinbuf;
   if( argc>1 && argv[1][0] == '<' ){
