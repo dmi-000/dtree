@@ -445,17 +445,22 @@ static auto const select_join_clause=
          const qtl::expr on_template=on;   // before anything evaluates it (evaluation caches flags in the nodes)
          std::optional<qtl::expr> whc; if( wh ){ whc=wh->bind(names); }
 
-         // a probe: ON is column(i of a) == column(j of b)
+         // a hash key: ON, or one term of a conjunction (&&) in it, is column(i of a) == column(j of b). Only that
+         // term is used to find candidates; the whole condition is still checked on every pair.
          int pa=-1, pb=-1;
-         if( join_probe && on.o==op::equal_to && on.branches.size()==2
-             && on.branches[0].o==op::column && on.branches[1].o==op::column
-             && on.branches[0].identifier && on.branches[1].identifier ){
-           try{
-             int x=std::stoi(*on.branches[0].identifier), y=std::stoi(*on.branches[1].identifier);
-             if( x<(int)w1 && y>=(int)w1 ){ pa=x; pb=y-(int)w1; }
-             else if( y<(int)w1 && x>=(int)w1 ){ pa=y; pb=x-(int)w1; }
-           }catch( ... ){ }
-         }
+         std::function<void(const qtl::tree<qtl::operation<>> &)> find_key=[&](const qtl::tree<qtl::operation<>> &t){
+           if( pa>=0 ){ return; }
+           if( t.o==op::logical_and ){ for( auto const &b : t.branches ){ find_key(b); } return; }
+           if( t.o==op::equal_to && t.branches.size()==2 && t.branches[0].o==op::column && t.branches[1].o==op::column
+               && t.branches[0].identifier && t.branches[1].identifier ){
+             try{
+               int x=std::stoi(*t.branches[0].identifier), y=std::stoi(*t.branches[1].identifier);
+               if( x<(int)w1 && y>=(int)w1 ){ pa=x; pb=y-(int)w1; }
+               else if( y<(int)w1 && x>=(int)w1 ){ pa=y; pb=x-(int)w1; }
+             }catch( ... ){ }
+           }
+         };
+         if( join_probe ){ find_key(on); }
          std::vector<qtl::row> all2;
 
          // does the condition hold (is it T) on the pair? a missing column is unknown
@@ -941,6 +946,21 @@ static void statement_tests(){
         if( sb!=sc || sc.empty() ){ ++failures; std::cerr << "statement test FAIL (large join, " << on << "): substituted " << sb.size() << " rows, scan " << sc.size() << '\n'; }
       }
       qtl::join_probe=true; qtl::join_substitute=true;
+    }
+    // a hash on one term of a conjunction: hash, substituted and scan must give the same rows, for JOIN and LEFT JOIN
+    {
+      for( const char *q : {
+             "SELECT j1.a, j2.b FROM j1 JOIN j2 ON j1.k == j2.k && j2.b != 'b2';",
+             "SELECT j1.a, j2.b FROM j1 JOIN j2 ON j2.b == 'b2b' && j2.k == j1.k;",
+             "SELECT j1.a, j2.b FROM j1 JOIN j2 ON j1.a != 'a2' && j1.k == j2.k && j2.b != 'b3';",
+             "SELECT j1.a, j2.b FROM j1 LEFT JOIN j2 ON j1.k == j2.k && j2.b == 'b2b';",
+             "SELECT j1.a, j2.b FROM j1 LEFT JOIN j2 ON j1.k == j2.k && j1.a == 'a2';",
+             "SELECT j1.a FROM j1 LEFT JOIN j2 ON j2.k == j1.k && j2.b == 'b2b' WHERE ISNULL(j2.b);" } ){
+        std::multiset<std::string> r[3];
+        for( int mode=0; mode<3; ++mode ){ qtl::join_probe=(mode==0); qtl::join_substitute=(mode<2); qtl::join_substitute_min_rows=0; r[mode]=lines(q); }
+        qtl::join_probe=true; qtl::join_substitute=true; qtl::join_substitute_min_rows=2000;
+        if( r[0]!=r[2] || r[1]!=r[2] || r[2].empty() ){ ++failures; std::cerr << "statement test FAIL (join, hash on a conjunct): " << q << " hash " << r[0].size() << ", substituted " << r[1].size() << ", scan " << r[2].size() << '\n'; }
+      }
     }
     // an empty table on either side
     expect("join with an empty table", run({"SELECT j1.a, j3.k FROM j1 JOIN j3 ON j1.k == j3.k;"}), "_s,", 0);
