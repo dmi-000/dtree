@@ -70,8 +70,9 @@ available later for joins with no usable key (hash or sort-merge on large inputs
 - Also added: the hash is used on one equality term of a conjunction in ON (the rest is checked per pair);
   `RIGHT JOIN` (the two tables exchanged, LEFT JOIN; `SELECT *` still prints the tables as written, and a row with no
   match prints only its own table's columns); `STRING_TO_NUMBER(s)` (a plain decimal number, else unknown).
-  FULL JOIN is not done: its b-only rows need a's columns to be unknown in the middle of the concatenated row, and
-  the select-list evaluation pads with the empty value, not unknown.
+  FULL JOIN (added with the wide rows, which can hold unknown columns anywhere): the LEFT JOIN rows plus each row of the
+  new table that no wide row matched, with the earlier columns unknown; `OUTER` and `INNER` are accepted and ignored.
+  Works in chains.
 - Table aliases (`FROM j1 x JOIN j1 y ON x.k == y.k`: a self join) and chains of any number of tables
   (`a JOIN b ON .. LEFT JOIN c ON ..`, left to right). The executor now works on "wide rows": the columns of the
   tables so far as intervals (a point, or the null interval where a column is missing), table by table at offsets;

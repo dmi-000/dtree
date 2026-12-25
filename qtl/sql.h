@@ -407,8 +407,9 @@ inline static std::size_t join_substitute_min_rows=2000;
 #define KW(w) x3::lexeme[no_case[lit(w)] >> !(x3::alnum | x3::char_('_'))]
 static auto const select_join_clause=
   (no_case[lit("SELECT")] >> (string("*") | list_rule) >> no_case[lit("FROM")]
-   >> name_rule >> -( !(KW("LEFT") | KW("RIGHT") | KW("JOIN")) >> name_rule )          // table, alias
-   >> +( -(KW("LEFT") >> x3::attr(true)) >> -(KW("RIGHT") >> x3::attr(true)) >> KW("JOIN")
+   >> name_rule >> -( !(KW("LEFT") | KW("RIGHT") | KW("FULL") | KW("OUTER") | KW("INNER") | KW("JOIN")) >> name_rule )          // table, alias
+   >> +( -(KW("LEFT") >> x3::attr(true)) >> -(KW("RIGHT") >> x3::attr(true)) >> -(KW("FULL") >> x3::attr(true))
+         >> -(KW("OUTER")|KW("INNER")) >> KW("JOIN")
          >> name_rule >> -( !KW("ON") >> name_rule )                                    // table, alias
          >> no_case[lit("ON")] >> expr_rule )
    >> -where_clause)
@@ -417,12 +418,12 @@ static auto const select_join_clause=
          auto &at=_attr(ctx);
          const bool star = at_c<0>(at).which()==0;
          struct tab_t { std::string table, alias; int side=0; std::optional<qtl::expr> on; };   // side: 0 inner, 1 left
-         std::vector<tab_t> tabs;                                                                // as written
+         std::vector<tab_t> tabs;                                                                // as written; side: 0 inner, 1 left, 2 right, 3 full
          tabs.push_back({at_c<1>(at), at_c<2>(at) ? *at_c<2>(at) : at_c<1>(at), 0, std::nullopt});
          bool right=false;
          for( auto const &g : at_c<3>(at) ){
-           tab_t t; t.table=at_c<2>(g); t.alias=at_c<3>(g) ? *at_c<3>(g) : t.table; t.on=at_c<4>(g);
-           t.side = at_c<0>(g) ? 1 : at_c<1>(g) ? 2 : 0;
+           tab_t t; t.table=at_c<3>(g); t.alias=at_c<4>(g) ? *at_c<4>(g) : t.table; t.on=at_c<5>(g);
+           t.side = at_c<0>(g) ? 1 : at_c<1>(g) ? 2 : at_c<2>(g) ? 3 : 0;
            if( t.side==2 ){ right=true; }
            tabs.push_back(t);
          }
@@ -432,7 +433,7 @@ static auto const select_join_clause=
          else{ for( auto x: boost::get<std::vector<qtl::expr>>(at_c<0>(at)) ){ std::cout << x.stringify() << '\n'; } }
          std::cout << "FROM " << tabs[0].table << (tabs[0].alias!=tabs[0].table?" "+tabs[0].alias:"");
          for( std::size_t k=1; k<tabs.size(); ++k ){
-           std::cout << (tabs[k].side==1?" LEFT JOIN ":tabs[k].side==2?" RIGHT JOIN ":" JOIN ") << tabs[k].table << (tabs[k].alias!=tabs[k].table?" "+tabs[k].alias:"")
+           std::cout << (tabs[k].side==1?" LEFT JOIN ":tabs[k].side==2?" RIGHT JOIN ":tabs[k].side==3?" FULL JOIN ":" JOIN ") << tabs[k].table << (tabs[k].alias!=tabs[k].table?" "+tabs[k].alias:"")
                      << "\nON " << tabs[k].on->stringify() << "\n";
          }
          if( wh ){ std::cout << "WHERE " << wh->stringify() << '\n'; }
@@ -553,13 +554,15 @@ static auto const select_join_clause=
              }
            }
            std::vector<wide_t> next;
+           std::set<qtl::row> used;            // rows of this table some wide row matched (FULL JOIN adds the others)
            for( auto const &w : cur ){
              bool matched=false;
              auto consider=[&](const qtl::row &r2){
                wide_t c=w; while( (int)c.size()<W ){ c.push_back(qtl::interval(nullptr)); }
                for( auto const &x : r2 ){ c.push_back(qtl::interval(x)); }
                if( !holds(on,c) ){ return; }
-               matched=true; next.push_back(std::move(c));
+               matched=true; if( ex[k].side==3 ){ used.insert(r2); }
+               next.push_back(std::move(c));
              };
              if( pa>=0 ){
                const qtl::interval key=at_k(w,pa);
@@ -581,7 +584,15 @@ static auto const select_join_clause=
              }else{
                for( auto const &r2 : R ){ consider(r2); }
              }
-             if( !matched && ex[k].side==1 ){ next.push_back(w); }
+             if( !matched && (ex[k].side==1 || ex[k].side==3) ){ next.push_back(w); }
+           }
+           if( ex[k].side==3 ){                // rows of this table no wide row matched: the earlier columns are unknown
+             for( auto const &r2 : R ){
+               if( used.count(r2) ){ continue; }
+               wide_t c(W,qtl::interval(nullptr));
+               for( auto const &x : r2 ){ c.push_back(qtl::interval(x)); }
+               next.push_back(std::move(c));
+             }
            }
            cur=std::move(next);
          }
@@ -1046,6 +1057,41 @@ static void statement_tests(){
       }
       qtl::join_probe=true; qtl::join_substitute=true; qtl::join_substitute_min_rows=2000;
       expect("RIGHT JOIN in a chain is refused", run({"SELECT * FROM j1 RIGHT JOIN j2 ON j1.k == j2.k JOIN j8 ON j2.k == j8.k;"}), "error: RIGHT JOIN", 1);
+    }
+    // FULL JOIN: the LEFT JOIN rows plus each row of b that matched nothing, with a's columns unknown
+    {
+      auto fmodel=[&](auto keep,auto wh_b,bool where_given){
+        std::multiset<std::string> out;
+        for( auto const &x : t1 ){
+          bool any=false;
+          for( auto const &y : t2 ){ if( keep(x.first,y.first) ){ any=true; if( wh_b(y.second) ){ out.insert(std::string("\"")+x.second+"\"_s,\""+y.second+"\"_s,"); } } }
+          if( !any && !where_given ){ out.insert(std::string("\"")+x.second+"\"_s,NULL,"); }
+        }
+        for( auto const &y : t2 ){
+          bool any=false; for( auto const &x : t1 ){ if( keep(x.first,y.first) ){ any=true; break; } }
+          if( !any && wh_b(y.second) ){ out.insert(std::string("NULL,\"")+y.second+"\"_s,"); }
+        }
+        return out;
+      };
+      struct { const char *sql; std::function<bool(int,int)> keep; std::function<bool(const char*)> wh; bool where_given; } fc[]={
+        {"SELECT j1.a, j2.b FROM j1 FULL JOIN j2 ON j1.k == j2.k;", [](int a,int b){ return a==b; }, all, false},
+        {"SELECT j1.a, j2.b FROM j1 FULL OUTER JOIN j2 ON j2.k == j1.k;", [](int a,int b){ return a==b; }, all, false},
+        {"SELECT j1.a, j2.b FROM j1 FULL JOIN j2 ON j1.k < j2.k;", [](int a,int b){ return a<b; }, all, false},
+        {"SELECT j1.a, j2.b FROM j1 FULL JOIN j2 ON j1.k == j2.k WHERE j2.b != 'b2';", [](int a,int b){ return a==b; },
+         [](const char *b){ return std::string(b)!="b2"; }, true},
+      };
+      for( int probe=0; probe<3; ++probe ){
+        qtl::join_probe=(probe==0); qtl::join_substitute=(probe<2); qtl::join_substitute_min_rows=0;
+        for( auto const &c : fc ){
+          auto got=lines(c.sql), want=fmodel(c.keep,c.wh,c.where_given);
+          if( got!=want || want.empty() ){ ++failures; std::cerr << "statement test FAIL (full join, mode " << probe << "): " << c.sql << " got " << got.size() << " want " << want.size() << '\n';
+                                           for( auto const &l : got ){ std::cerr << "  got  " << l << '\n'; } for( auto const &l : want ){ std::cerr << "  want " << l << '\n'; } }
+        }
+        if( lines("SELECT j1.a, j2.b FROM j1 LEFT OUTER JOIN j2 ON j1.k == j2.k;")!=lines("SELECT j1.a, j2.b FROM j1 LEFT JOIN j2 ON j1.k == j2.k;")
+            || lines("SELECT j1.a, j2.b FROM j1 INNER JOIN j2 ON j1.k == j2.k;")!=lines("SELECT j1.a, j2.b FROM j1 JOIN j2 ON j1.k == j2.k;") ){
+          ++failures; std::cerr << "statement test FAIL: OUTER / INNER spellings, mode " << probe << '\n'; }
+      }
+      qtl::join_probe=true; qtl::join_substitute=true; qtl::join_substitute_min_rows=2000;
     }
     // table aliases, and a join of a table with itself
     {
