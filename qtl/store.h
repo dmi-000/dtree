@@ -4318,6 +4318,9 @@ using namespace lex::literals;
         }
         std::cerr << "§55 " << cols << "-column prefix: rows evaluated " << first_eval << " (first pass) then " << last_eval << " (fourth)\n";
         expect("the index learns the prefix", last_eval < first_eval / 4);
+        // a leaf that holds one value of column 0 is accepted whole, so a one-column prefix evaluates no row once learned. (After a
+        // fast sorted split that inherited the parent's ranges this was 2,699 rows on pass 4; the halves' column 0 is exact now.)
+        if( cols==1 ){ expect("a one-column prefix is answered without evaluating rows once learned", last_eval==0); }
       }
       assert(f55 == 0);
       std::cerr << "§55 prefix handles use the index PASSED\n";

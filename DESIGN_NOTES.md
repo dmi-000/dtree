@@ -1571,3 +1571,16 @@ None is range_exact: a non-canonical input is not in order with its output. A co
 through string order as it is. A string that is not a date sorts by bytes like any string (above every date when it starts
 with a letter). Rejected: week and ordinal dates, lowercase t/z, 24:00, leap seconds, a day the month lacks, text after the end.
 
+## 45. A fast sorted split keeps column 0 exact (2026-12-25)
+
+Found by Chris's review of `c2f7ea9`: store 55's one-column prefix query evaluated 2,699 rows on its fourth pass where
+`c412b45` (before the fast split) evaluated 0. The fast split (`split_sorted_column0`) gave each half the parent's whole
+summary, so a leaf holding the single value `w5` of column 0 had a range wider than `[w5, w5]`, no longer looked like a point
+range, and the whole-leaf shortcut (return the rows without evaluating them) was lost. Now column 0 of each half is exact: the
+sorted part is ordered by column 0, so a run's smallest and largest values are those of its first and last rows that have the
+column (O(1)), and each tail row's column 0 is read anyway to place it. The other columns still inherit the parent's range
+(wider, never narrower; they would need a pass over every row). Cost: none measurable (paired, 200,000 rows: 0.23-0.28 ms
+before, 0.24-0.28 ms after). Tests: the block model test now requires column 0 to be EXACT in both halves (fails with the
+inherited range and with the tail left out; the second also loses rows in store 46, which is what too-narrow ranges do);
+store 55 asserts a one-column prefix evaluates 0 rows once learned.
+

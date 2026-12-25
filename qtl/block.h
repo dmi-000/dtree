@@ -261,9 +261,10 @@ public:
   // pass over the offsets, not a walk through every row's columns. Only the tail is decided row by row. `at` is the
   // boundary's value as encoded bytes; rows whose column 0 equals it go low if `equal_goes_low` (a boundary just above the
   // value), else high (just below it); a row without column 0 goes low. This block is not changed.
-  // The halves inherit this block's summary ranges and fewest-columns count with their own row counts: a range that is
-  // too wide only prunes less (it is tightened by the next recompute), never wrongly, and a fewest-columns count that is
-  // too small only withholds the whole-leaf shortcut. The other split functions give exact summaries.
+  // The halves inherit this block's summary ranges and fewest-columns count with their own row counts, except column 0,
+  // which is exact (below): a range that is too wide only prunes less (it is tightened by the next recompute), never wrongly,
+  // and a fewest-columns count that is too small only withholds the whole-leaf shortcut. The other split functions give
+  // exact summaries.
   std::pair<block, block> split_sorted_column0(std::string_view at, bool equal_goes_low) const {
     std::pair<block, block> ret;
     const std::size_t k = equal_goes_low ? upper(at) : lower(at);          // rows [0, k) of the sorted part go low
@@ -280,6 +281,15 @@ public:
     copy_run(ret.second, k, sorted_);
     ret.first.sorted_ = ret.first.n_;
     ret.second.sorted_ = ret.second.n_;
+    // Column 0 of each half is known exactly, for nothing: the sorted part is ordered by it, so a run's smallest and largest
+    // values are those of its first and last rows that have the column, and each tail row's column 0 is read to place it.
+    // (Without this a leaf of one value would no longer look like a point range, and the whole-leaf shortcut,
+    // which needs it, would be lost after a fast split: store 55.)
+    std::optional<std::string_view> lo0[2], hi0[2];                          // [0] the low half, [1] the high half
+    auto first_c0 = [&](std::size_t a, std::size_t b){ for( std::size_t i = a; i < b; ++i ){ if( auto c = row_at(i).column_view(0) ){ return c; } } return std::optional<std::string_view>(); };
+    auto last_c0  = [&](std::size_t a, std::size_t b){ for( std::size_t i = b; i > a; --i ){ if( auto c = row_at(i-1).column_view(0) ){ return c; } } return std::optional<std::string_view>(); };
+    lo0[0] = first_c0(0, k);       hi0[0] = last_c0(0, k);
+    lo0[1] = first_c0(k, sorted_); hi0[1] = last_c0(k, sorted_);
     for( std::size_t i = sorted_; i < n_; ++i ){                            // the tail, row by row
       const auto c0 = row_at(i).column_view(0);
       const bool low = !c0 || (equal_goes_low ? *c0 <= at : *c0 < at);
@@ -288,10 +298,16 @@ public:
       const std::string_view f = framed_bytes(i);
       dst.bytes_.append(f.data(), f.size());
       ++dst.n_;
+      if( c0 ){ const int h = low ? 0 : 1; if( !lo0[h] || *c0 < *lo0[h] ){ lo0[h] = c0; } if( !hi0[h] || *hi0[h] < *c0 ){ hi0[h] = c0; } }
     }
+    int h = 0;
     for( block *b : {&ret.first, &ret.second} ){
       b->summary_ = summary_;
       b->summary_.count = b->n_;
+      if( b->summary_.lo.empty() ){ b->summary_.lo.resize(1); b->summary_.hi.resize(1); }
+      b->summary_.lo[0] = lo0[h] ? std::optional<std::string>(std::string(*lo0[h])) : std::nullopt;
+      b->summary_.hi[0] = hi0[h] ? std::optional<std::string>(std::string(*hi0[h])) : std::nullopt;
+      ++h;
     }
     return ret;
   }
@@ -723,6 +739,8 @@ int main(){
         for( block *h : {&lo, &hi} ){
           const block exact(h->bytes());                                       // recomputed from the bytes
           if( h->size() != exact.size() || h->summary().count != exact.size() || h->summary().min_cols > exact.summary().min_cols ){ ++bad; }
+          { auto t0 = exact.column_range(0), g0 = h->column_range(0);           // column 0 is exact, not only never narrower
+            if( (bool)t0 != (bool)g0 || (t0 && (t0->first != g0->first || t0->second != g0->second)) ){ ++bad; } }
           for( std::size_t c=0;c<exact.columns_seen();++c ){                   // never narrower than the truth
             auto t = exact.column_range(c), g = h->column_range(c);
             if( t && (!g || g->first > t->first || g->second < t->second) ){ ++bad; }
