@@ -884,6 +884,27 @@ static void statement_tests(){
     if( !ok ){ ++failures; std::cerr << "statement test FAIL: STRING_TO_NUMBER (>5: " << n_of("STRING_TO_NUMBER(col1) > 5") << ", <0: " << n_of("STRING_TO_NUMBER(col1) < 0")
                                       << ", ==0.5: " << n_of("STRING_TO_NUMBER(col1) == 0.5") << ", ==2: " << n_of("STRING_TO_NUMBER(col1) == 2") << ", unknown: " << n_of("ISNULL(STRING_TO_NUMBER(col1))") << ")\n"; }
   }
+  // DATE, DATE_TO_DAYS, DAYS_TO_DATE: dates are ISO 8601 strings; a value that is not one is unknown
+  {
+    run({"INSERT INTO dt VALUES '2026-12-24';","INSERT INTO dt VALUES '2026-12-25';","INSERT INTO dt VALUES '2027-01-01T04:00:00';",
+         "INSERT INTO dt VALUES '2026-06-15T10:00:00.5';","INSERT INTO dt VALUES 'not a date';","INSERT INTO dt VALUES '2024-02-29';"});
+    auto rows=[&](const std::string &w){ return count(run({"SELECT col1 FROM dt WHERE "+w+";"}),"_s,"); };
+    auto has=[&](const std::string &w,const char *v){ return count(run({"SELECT col1 FROM dt WHERE "+w+";"}),std::string("\"")+v+"\"_s,")==1; };
+    std::vector<std::pair<std::string,bool>> checks;
+    // a comparison with a normalised constant is a comparison of strings (so it prunes); a string that is no date sorts by bytes
+    // like any string, here above every date: it is in the result of >= and not of <
+    checks.push_back({"col1 >= DATE('2026-12-25') (3 rows)", rows("col1 >= DATE('2026-12-25')")==3 && has("col1 >= DATE('2026-12-25')","2026-12-25") && has("col1 >= DATE('2026-12-25')","2027-01-01T04:00:00")});
+    checks.push_back({"offset converted first (2 rows)", rows("col1 >= DATE('2026-12-31T20:00:00-08:00')")==2 && has("col1 >= DATE('2026-12-31T20:00:00-08:00')","2027-01-01T04:00:00")});
+    checks.push_back({"basic format constant", rows("col1 < DATE('20240301')")==1 && has("col1 < DATE('20240301')","2024-02-29")});
+    // DATE() of stored text; unknown for text that is not a date
+    checks.push_back({"DATE(col1) == '2026-12-25'", rows("DATE(col1) == '2026-12-25'")==1});
+    checks.push_back({"ISNULL(DATE(col1))", rows("ISNULL(DATE(col1))")==1 && has("ISNULL(DATE(col1))","not a date")});
+    checks.push_back({"DATE_TO_DAYS", rows("DATE_TO_DAYS(col1) == 20812")==1 && has("DATE_TO_DAYS(col1) == 20812","2026-12-25")});
+    checks.push_back({"date arithmetic, +7 days", rows("DAYS_TO_DATE(DATE_TO_DAYS(col1) + 7) == '2027-01-01'")==1 && has("DAYS_TO_DATE(DATE_TO_DAYS(col1) + 7) == '2027-01-01'","2026-12-25")});
+    checks.push_back({"difference in days", rows("DATE_TO_DAYS(col1) - DATE_TO_DAYS('2026-12-24') == 1")==1});
+    checks.push_back({"a constant call (all rows)", rows("DAYS_TO_DATE(0) == '1970-01-01'")==6 && rows("ISNULL(DAYS_TO_DATE(0.5))")==6 && rows("ISNULL(DAYS_TO_DATE(1e9))")==6});
+    for( auto const &c : checks ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: dates: " << c.first << "\n"; } }
+  }
   // JOIN ... ON: inner join; the probe on b's column and the plain scan must agree, and match a model
   {
     run({"CREATE TABLE j1 ( k varchare, a varchare );","CREATE TABLE j2 ( k varchare, b varchare );","CREATE TABLE j3 ( k varchare );"});

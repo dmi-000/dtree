@@ -1553,3 +1553,21 @@ The range answer alone would have bought nothing here: a freshly loaded table is
 where a query's split hints say. So `hints()` now isolates the integers around the constant for `f(column) <op>
 constant` with a range-exact f (hints choose where to split and cannot change an answer). `qtl::use_function_ranges`
 switches both off for measuring.
+
+## 44. Dates are ISO 8601 strings (2026-12-25)
+
+A date is not a type. It is a string in a canonical form whose byte order is chronological order, so `d >= '2026-01-01'`
+already works, with range pruning, through string order. Canonical date `YYYY-MM-DD`; canonical datetime
+`YYYY-MM-DDThh:mm:ss[.f...]` in UTC (years 0000..9999, proleptic Gregorian, fraction 1..9 digits with no trailing 0).
+**No trailing `Z`**: with it string order breaks, `..:00.55Z` sorting before `..:00.5Z` ('5' < 'Z'); UTC is implied, an input
+with an offset is converted to UTC, an input with none is taken to be UTC. A date sorts before the datetimes of its day.
+
+`qtl/date.h` (`canonical_date`, day numbers by Hinnant's algorithm; self-testing: every day 0000-01-01..9999-12-31 round
+trips, calendar and offset cases, 20,000 random canonical texts are fixed points and in chronological order, and each of the
+four deliberate bugs - offset sign, trailing Z, leap rule, trailing zeros - fails the test). SQL functions (functab):
+`DATE(s)` canonical form or unknown; `DATE_TO_DAYS(d)` days since 1970-01-01 of the date part; `DAYS_TO_DATE(n)` the date n
+days after 1970-01-01 (unknown for a non-integer or outside the years). Date arithmetic is `DAYS_TO_DATE(DATE_TO_DAYS(d)+30)`.
+None is range_exact: a non-canonical input is not in order with its output. A comparison with a constant `DATE(...)` prunes
+through string order as it is. A string that is not a date sorts by bytes like any string (above every date when it starts
+with a letter). Rejected: week and ordinal dates, lowercase t/z, 24:00, leap seconds, a day the month lacks, text after the end.
+

@@ -10,6 +10,7 @@
 #include <typeinfo>
 #include <optional>
 #include "operators.h"
+#include "date.h"
 #include "../re_and/re_interval.h"
 namespace qtl{
   // PHASE2 B1 §43 test hook: counts invocations of the "COUNT_CALLS" functab
@@ -599,6 +600,30 @@ inline static const std::map<std::string,functab_entry>functab={
           const lex::number::sem d(t);
           if( !d.fits() ){ return operand_t(nullptr); }
           return operand_t(lex::scalar(lex::number(d)));
+       }, /*pure=*/true}},
+       // Dates are ISO 8601 strings (qtl/date.h). DATE(s): the canonical form of the date or datetime in s (UTC, order-preserving),
+       // or unknown when s is not one. DATE_TO_DAYS(d): days since 1970-01-01 of d's date part (a number), unknown if d is not a
+       // date. DAYS_TO_DATE(n): the date n days after 1970-01-01 as 'YYYY-MM-DD', unknown outside years 0000..9999 or when n is
+       // not a whole number. Date arithmetic is then DAYS_TO_DATE(DATE_TO_DAYS(d) + 30). Not range_exact (a non-canonical input is
+       // not in order with its output); a comparison against a constant DATE(...) prunes through string order as it is.
+       {"DATE",{[](const std::vector<operand_t> &v)->operand_t{
+          if( v.size()!=1 || !v[0].is_point() ){ return operand_t(nullptr); }
+          const auto c=qtl::date::canonical_date((std::string)(lex::string)v[0].l().value());
+          return c ? operand_t(std::string(*c)) : operand_t(nullptr);
+       }, /*pure=*/true}},
+       {"DATE_TO_DAYS",{[](const std::vector<operand_t> &v)->operand_t{
+          if( v.size()!=1 || !v[0].is_point() ){ return operand_t(nullptr); }
+          const auto d=qtl::date::day_number((std::string)(lex::string)v[0].l().value());
+          return d ? operand_t(lex::scalar(lex::number((double)*d))) : operand_t(nullptr);
+       }, /*pure=*/true}},
+       {"DAYS_TO_DATE",{[](const std::vector<operand_t> &v)->operand_t{
+          if( v.size()!=1 || !v[0].is_point() ){ return operand_t(nullptr); }
+          const lex::number n=(lex::number)v[0].l().value();
+          if( !lex::is_canonical_number(n) ){ return operand_t(nullptr); }
+          const double x=(double)n;
+          if( !(x>=-800000 && x<=3000000) || x!=std::floor(x) ){ return operand_t(nullptr); }
+          const auto t=qtl::date::date_text((std::int64_t)x);
+          return t ? operand_t(std::string(*t)) : operand_t(nullptr);
        }, /*pure=*/true}},
        {"NUMERIC_TO_STRING",{[](const std::vector<operand_t> &v){
           std::stringstream s;
