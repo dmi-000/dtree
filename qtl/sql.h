@@ -397,6 +397,11 @@ static auto const select_clause=
 // width(a)+k, where width(a) is the longest row of a; a missing column is unknown, not empty.
 // Names must be qualified (a.x, b.y) or colN (which means a's columns).
 inline static bool join_probe=true;
+// a join whose ON is not a bare a.x == b.y: put a's row into the condition as constants and query b with what is
+// left, so the store can skip leaves of b (the condition is still checked on every pair). false: scan b.
+inline static bool join_substitute=true;
+// ... but only when b has at least this many rows: below it the plain scan is faster than a query per row of a
+inline static std::size_t join_substitute_min_rows=2000;
 static auto const select_join_clause=
   (no_case[lit("SELECT")] >> (string("*") | list_rule) >> no_case[lit("FROM")] >> name_rule
    >> -(no_case[lit("LEFT")] >> x3::attr(true)) >> no_case[lit("JOIN")] >> name_rule >> no_case[lit("ON")] >> expr_rule >> -where_clause)
@@ -437,6 +442,7 @@ static auto const select_join_clause=
            }
          }
          auto on=onx.bind(names);
+         const qtl::expr on_template=on;   // before anything evaluates it (evaluation caches flags in the nodes)
          std::optional<qtl::expr> whc; if( wh ){ whc=wh->bind(names); }
 
          // a probe: ON is column(i of a) == column(j of b)
@@ -488,6 +494,51 @@ static auto const select_join_clause=
            all2.push_back(r2);
            if( pa>=0 ){ if( auto c=column_of(all2.back(),pb) ){ index.emplace(key_of(*c),all2.size()-1); } }
          }
+         // the condition with a's columns replaced by r1's values and b's columns renumbered from 0
+         auto substituted=[&](const qtl::row &r1)->std::optional<qtl::expr>{
+           qtl::expr q=on_template;
+           bool uses_b=false;
+           std::function<void(qtl::tree<qtl::operation<>>&)> sub=[&](qtl::tree<qtl::operation<>> &t){
+             if( t.o==op::column && t.identifier ){
+               int k=-1; try{ k=std::stoi(*t.identifier); }catch( ... ){ }
+               if( k>=0 && k<(int)w1 ){
+                 const lex::scalar *v=column_of(r1,k);
+                 static_cast<qtl::operation<>&>(t)=qtl::operation<>(op::lit, v ? qtl::interval(*v) : qtl::interval(nullptr));
+                 t.branches.clear();
+               }else if( k>=(int)w1 ){ t.identifier=std::to_string(k-(int)w1); uses_b=true; }
+               return;
+             }
+             for( auto &b : t.branches ){ sub(b); }
+           };
+           sub(q);
+           if( !uses_b ){ return std::nullopt; }
+           return q;
+         };
+         // Substituting only pays when b's leaves can be skipped, and a freshly loaded table is one leaf (a leaf is
+         // split where queries' hints say, a few cuts per query, too slowly for a join). So before the outer loop b is
+         // cut on the columns the condition reads, at evenly spaced values, median first (N log B row copies).
+         const bool use_subst = pa<0 && join_substitute && all2.size()>=join_substitute_min_rows;
+         if( use_subst ){
+           std::set<int> bcols;
+           std::function<void(const qtl::tree<qtl::operation<>>&)> walk=[&](const qtl::tree<qtl::operation<>> &t){
+             if( t.o==op::column && t.identifier ){ try{ int k=std::stoi(*t.identifier); if( k>=(int)w1 ){ bcols.insert(k-(int)w1); } }catch( ... ){ } }
+             for( auto const &b : t.branches ){ walk(b); }
+           };
+           walk(on_template);
+           for( int c : bcols ){
+             std::vector<std::pair<lex::scalar,std::size_t>> keys;
+             for( std::size_t i=0; i<all2.size(); ++i ){ if( auto v=column_of(all2[i],c) ){ keys.emplace_back(*v,i); } }
+             std::sort(keys.begin(),keys.end(),[](auto const &x,auto const &y){ return x.first<y.first; });
+             const std::size_t parts=std::clamp<std::size_t>(keys.size()/32,2,4096);
+             std::function<void(std::size_t,std::size_t)> cut=[&](std::size_t lo,std::size_t hi){   // parts lo..hi-1
+               if( lo>=hi ){ return; }
+               const std::size_t mid=(lo+hi)/2, at=(mid+1)*keys.size()/(parts+1);
+               if( at<keys.size() ){ store::split_at(store::root,all2[keys[at].second],c,boundary_t(keys[at].first,infi)); }
+               cut(lo,mid); cut(mid+1,hi);
+             };
+             cut(0,parts);
+           }
+         }
          const qtl::row none;
          for( auto const &r1 : left ){
            bool matched=false;
@@ -503,6 +554,14 @@ static auto const select_join_clause=
                for( auto i=range.first; i!=range.second; ++i ){ hits.push_back(i->second); }
                std::sort(hits.begin(),hits.end());  // b's rows in the order the store gives them
                for( auto i : hits ){ consider(all2[i]); }
+             }
+           }else if( use_subst ){
+             if( auto q=substituted(r1) ){
+               std::vector<qtl::row> cand;
+               for( auto r2 : file[from2][*q] ){ cand.push_back(r2); }
+               for( auto const &r2 : cand ){ consider(r2); }
+             }else{
+               for( auto const &r2 : all2 ){ consider(r2); }
              }
            }else{
              for( auto const &r2 : all2 ){ consider(r2); }
@@ -787,9 +846,12 @@ static void statement_tests(){
       {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON j1.k < j2.k;", [](int a,int b){ return a<b; }, all},                        // no probe
       {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON j1.k + 1 == j2.k;", [](int a,int b){ return a+1==b; }, all},                // no probe
       {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON j1.k == j2.k && j1.k > 2;", [](int a,int b){ return a==b && a>2; }, all},   // probe on a conjunction? no: scan
+      {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON j2.k >= j1.k && j2.k < j1.k + 2;", [](int a,int b){ return b>=a && b<a+2; }, all},   // a band
+      {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON FLOOR(j2.k) == j1.k;", [](int a,int b){ return a==b; }, all},              // a function of b's column
+      {"SELECT j1.a, j2.b FROM j1 JOIN j2 ON ROUND(j2.k) > j1.k + 1 && CEIL(j1.k) < j2.k;", [](int a,int b){ return b>a+1 && a<b; }, all},
     };
-    for( bool probe : {true,false} ){
-      qtl::join_probe=probe;
+    for( int probe=0; probe<3; ++probe ){   // 0: hash on a bare equality; 1: query b with a's row substituted; 2: scan b
+      qtl::join_probe=(probe==0); qtl::join_substitute=(probe<2); qtl::join_substitute_min_rows=0;   // small tables too
       for( auto const &c : cases ){
         auto got=lines(c.sql), want=model(c.keep,c.wh);
         if( got!=want ){
@@ -821,8 +883,8 @@ static void statement_tests(){
         {"SELECT j1.a, j2.b FROM j1 LEFT JOIN j2 ON j1.k == j2.k WHERE j2.b == 'b2b';", [](int a,int b){ return a==b; },
          [](const char *b){ return std::string(b)=="b2b"; }, false},                                    // WHERE is unknown on a NULL row: the row goes
       };
-      for( bool probe : {true,false} ){
-        qtl::join_probe=probe;
+      for( int probe=0; probe<3; ++probe ){
+        qtl::join_probe=(probe==0); qtl::join_substitute=(probe<2); qtl::join_substitute_min_rows=0;   // small tables too
         for( int n=0; n<4; ++n ){
           auto got=lines(lc[n].sql), want=lmodel(lc[n].keep,lc[n].wh,lc[n].nulls);
           if( got!=want ){
@@ -835,7 +897,7 @@ static void statement_tests(){
         std::multiset<std::string> want{"\"a1\"_s,"};
         if( got!=want ){ ++failures; std::cerr << "statement test FAIL (left join ISNULL anti-join, probe=" << probe << "): got " << got.size() << " rows\n"; for( auto const &l : got ){ std::cerr << "  got  " << l << '\n'; } }
       }
-      qtl::join_probe=true;
+      qtl::join_probe=true; qtl::join_substitute=true;
       // ISNULL on its own: a missing column is unknown, a stored value is not
       expect("ISNULL of a value", run({"SELECT col1 FROM s2 WHERE ISNULL(col1);"}), "_s,", 0);
       expect("ISNULL of a missing column", run({"SELECT col1 FROM s2 WHERE ISNULL(col9);"}), "_s,", 2);
@@ -849,9 +911,12 @@ static void statement_tests(){
       run({"INSERT INTO j5 VALUES 1.0,'q1';","INSERT INTO j5 VALUES 2,'q2';","INSERT INTO j5 VALUES 'x','q3';","INSERT INTO j5 VALUES '','q4';",
            "INSERT INTO j5 VALUES 7,'q5';","INSERT INTO j5 VALUES 0.2e1,'q6';"});
       const std::string q="SELECT j4.x, j5.y FROM j4 JOIN j5 ON j4.k == j5.k;";
-      qtl::join_probe=true;  auto h=lines(q);
-      qtl::join_probe=false; auto sc=lines(q);
-      qtl::join_probe=true;
+      qtl::join_substitute_min_rows=0;
+      qtl::join_probe=true;  qtl::join_substitute=true;  auto h=lines(q);
+      qtl::join_probe=false; qtl::join_substitute=true;  auto sb=lines(q);
+      qtl::join_probe=false; qtl::join_substitute=false; auto sc=lines(q);
+      qtl::join_probe=true;  qtl::join_substitute=true; qtl::join_substitute_min_rows=2000;
+      if( sb!=sc ){ ++failures; std::cerr << "statement test FAIL (join edge keys): substituted " << sb.size() << " rows, scan " << sc.size() << '\n'; }
       if( h!=sc ){ ++failures; std::cerr << "statement test FAIL (join edge keys): hash " << h.size() << " rows, scan " << sc.size() << '\n';
                    for( auto const &l : h ){ std::cerr << "  hash " << l << '\n'; } for( auto const &l : sc ){ std::cerr << "  scan " << l << '\n'; } }
       // 1, 1e0 match 1.0 (two rows); 2.0 matches 2 and 0.2e1 (two rows); 'x' matches 'x'; a pair with 7 has a short row on the left
@@ -859,6 +924,23 @@ static void statement_tests(){
           || sc.count("\"p2\"_s,\"q6\"_s,")!=1 || sc.count("\"p3\"_s,\"q3\"_s,")!=1 ){
         ++failures; std::cerr << "statement test FAIL (join edge keys): expected pairs missing, scan gave " << sc.size() << " rows\n";
         for( auto const &l : sc ){ std::cerr << "  scan " << l << '\n'; } }
+    }
+    // large tables (above join_substitute_min_rows): b is cut on the columns the condition reads before the outer loop;
+    // the answers must be those of the scan, for a band, a function of b's column, and a condition that reads two of b's columns
+    {
+      run({"CREATE TABLE j6 ( k varchare, a varchare );","CREATE TABLE j7 ( k varchare, m varchare, b varchare );"});
+      std::mt19937_64 g(17);
+      auto num=[](int d){ return lex::string(qtl::interval((double)d).l().value().raw()); };
+      for( int i=0; i<150; ++i ){ qtl::file[std::string("j6")] = std::vector<lex::string>{ num((int)(g()%900)), lex::string(std::string("a")+std::to_string(i)) }; }
+      for( int i=0; i<3000; ++i ){ qtl::file[std::string("j7")] = std::vector<lex::string>{ num((int)(g()%900)), num((int)(g()%50)), lex::string(std::string("b")+std::to_string(i)) }; }
+      for( const char *on : { "j7.k >= j6.k && j7.k < j6.k + 3", "FLOOR(j7.k) == j6.k", "j7.k >= j6.k && j7.m < 5 && j7.k < j6.k + 20", "ROUND(j7.k / 2) == j6.k - 1" } ){
+        const std::string q=std::string("SELECT j6.a, j7.b FROM j6 JOIN j7 ON ")+on+";";
+        qtl::join_probe=false; qtl::join_substitute=false; auto sc=lines(q);
+        qtl::join_substitute=true; qtl::join_substitute_min_rows=2000; auto sb=lines(q);
+        qtl::join_substitute_min_rows=2000;
+        if( sb!=sc || sc.empty() ){ ++failures; std::cerr << "statement test FAIL (large join, " << on << "): substituted " << sb.size() << " rows, scan " << sc.size() << '\n'; }
+      }
+      qtl::join_probe=true; qtl::join_substitute=true;
     }
     // an empty table on either side
     expect("join with an empty table", run({"SELECT j1.a, j3.k FROM j1 JOIN j3 ON j1.k == j3.k;"}), "_s,", 0);

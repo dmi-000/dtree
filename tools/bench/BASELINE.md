@@ -160,3 +160,8 @@ not whole numbers, and `lex::string` temporaries.
 ## Functions over ranges (2026-12-24, `tools/bench/rounded.cpp`)
 200,000 rows, 300 queries `FLOOR(col0) == k`: off 119.8 s CPU, 60,000,000 rows evaluated; on 4.4 s, 2,172,996 rows
 evaluated (answers and checksum identical). See DESIGN_NOTES.md section 43.
+
+## Joins (2026-12-24, `tools/bench/join.cpp`)
+- `ON a.k == b.k`, 200 x 100,000: hash 0.14 s, scan 12.0 s (identical output). 5,000 x 200,000: hash 0.36 s.
+- band `b.k >= a.k && b.k < a.k + 2`, 300 x 50,000: substituted query on a pre-split b 0.84 s, scan 58.4 s.
+- `FLOOR(b.k) == a.k`, 300 x 50,000: 0.82 s against 40.6 s. Band 5,000 x 200,000: 5.7 s.

@@ -56,6 +56,19 @@ available later for joins with no usable key (hash or sort-merge on large inputs
 - Unevaluated: the two-table predicates with infinity and with strings against numbers beyond the tests in
   sql.h (join cases, equal spellings 1 / 1.0 / 1e0 / 0.2e1, strings, the empty value, a short row).
 
+### Second step (2026-12-24, branch `generalize`): any ON, by substitution
+- When ON is not a bare `a.x == b.y` (a band, a function of either side's columns, several terms), and b has at
+  least `join_substitute_min_rows` (2000) rows, each row of a is put into the condition as constants, b's columns
+  are renumbered from 0, and the result is an ordinary query on b. The whole condition is still checked on every
+  pair, so the query only has to return a superset. Controls: wrong renumbering, wrong source column for a's value.
+- It needs b's leaves split on the columns the condition reads. Adaptive splitting is far too slow for this (a few
+  cuts per query: 300 x 50,000 took 34 s against 54 s for the scan, and at 1,000 x 1,000 it was slower than the scan,
+  5.6 s against 3.6 s). So before the outer loop b is cut at about N/32 evenly spaced values of each such column,
+  median first (`store::split_at`, N log B row copies). Then: band join 300 x 50,000: 0.84 s against 58.4 s for the scan;
+  `FLOOR(b.k) == a.k`: 0.82 s against 40.6 s; identical answers. Band 5,000 x 200,000: 5.7 s. Below 2,000 rows the scan.
+- Pruning through `FLOOR`/`CEIL`/`TRUNC`/`ROUND` is what lets a function of b's column prune (DESIGN_NOTES section 43).
+- Order of the rows in the answer is not promised (the hash path returns b's rows in store order; the others in query order).
+
 ### Later, if needed
 - Sort-merge join for equi-joins with no useful index: both inputs are produced in trie order, which is
   not key order unless the key is the leading data column; otherwise a sort is needed. Use the old

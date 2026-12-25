@@ -564,7 +564,7 @@ Tables are row-prefixed: `INSERT INTO T1 VALUES (a, b)` stores row `{"T1", a, b}
   the statement fails (`1E7000`, `1E-7000`). A bare `inf` is a name, not a number.
 - `SET colname = expr` / `ALIAS` define computed column aliases that map SQL column names to `_col` literals.
 
-No JOIN, UPDATE, ORDER BY, LIMIT or aggregates yet. Design for joins in `JOINS_DESIGN.md`.
+`JOIN` and `LEFT JOIN` of two tables exist (sql.h `select_join_clause`; plan and measurements in `JOINS_DESIGN.md`). No UPDATE, ORDER BY, LIMIT or aggregates yet.
 
 ---
 
@@ -594,7 +594,7 @@ and fire whenever that code path runs.
 | `PREFIX_COMPRESSION_PLAN.md` | The block/prefix plan, what was built (phases 0–2) and why phase 4 was not |
 | `REGEX_MATCH_DESIGN.md` | The regex engine |
 | `tools/bench/BASELINE.md` | Measurements, with what each number does and does not cover |
-| `JOINS_DESIGN.md` | Full join implementation plan: pipe-stage architecture, planner design, open questions |
+| `JOINS_DESIGN.md` | Joins: what is built (hash on a bare equality, substitution into a query on b for other conditions, LEFT JOIN), the measurements, the older pipe-stage plan, open questions |
 | `ARCH_RECOMMENDATIONS.md` | Prioritised refactoring recommendations with rationale |
 | `CONCEPTS.md` | Higher-level architectural overview (maintained by user) |
 
@@ -609,7 +609,7 @@ and fire whenever that code path runs.
 - **Regex match/substitute predicates**: pattern matching in `expr` tree.
 - **Non-leftmost trie traversal**: trie currently defaults to leftmost-first; traversal
   from arbitrary column is noted as possible but details not confirmed in code.
-- **Joins**: see `JOINS_DESIGN.md`. No implementation started.
+- **Joins**: see `JOINS_DESIGN.md`. Two-table inner and LEFT JOIN are implemented.
   **Key design insight**: join *logic* requires no new machinery. An interval expression
   `lo <= x::x < hi` with non-constant `lo`/`hi` (e.g., column references from a second
   store) evaluates to `U` at interior trie nodes (bounds unresolved) and to `T`/`F` at
