@@ -578,6 +578,28 @@ inline static const std::map<std::string,functab_entry>functab={
           if( v.size()!=1 ){ return operand_t(); }
           return operand_t(v[0].is_null() ? kleen::T : kleen::F);
 	 }, /*pure=*/true}},
+       // STRING_TO_NUMBER(s): the number written in the string s, or unknown when s is not a plain decimal number
+       // (optional sign, digits with an optional point, optional exponent; no spaces, no inf, nothing else) or does not
+       // fit the number type. A range of strings is unknown. Not range_exact: string order is not number order.
+       {"STRING_TO_NUMBER",{[](const std::vector<operand_t> &v)->operand_t{
+          if( v.size()!=1 || !v[0].is_point() ){ return operand_t(nullptr); }
+          const std::string t=(std::string)(lex::string)v[0].l().value();
+          std::size_t i=0; const std::size_t n=t.size();
+          if( i<n && (t[i]=='-'||t[i]=='+') ){ ++i; }
+          std::size_t digits=0;
+          while( i<n && std::isdigit((unsigned char)t[i]) ){ ++i; ++digits; }
+          if( i<n && t[i]=='.' ){ ++i; while( i<n && std::isdigit((unsigned char)t[i]) ){ ++i; ++digits; } }
+          if( digits==0 || n>6600 ){ return operand_t(nullptr); }
+          if( i<n && (t[i]=='e'||t[i]=='E') ){
+            ++i; if( i<n && (t[i]=='-'||t[i]=='+') ){ ++i; }
+            std::size_t ed=0; while( i<n && std::isdigit((unsigned char)t[i]) ){ ++i; ++ed; }
+            if( ed==0 || ed>6 ){ return operand_t(nullptr); }
+          }
+          if( i!=n ){ return operand_t(nullptr); }
+          const lex::number::sem d(t);
+          if( !d.fits() ){ return operand_t(nullptr); }
+          return operand_t(lex::scalar(lex::number(d)));
+       }, /*pure=*/true}},
        {"NUMERIC_TO_STRING",{[](const std::vector<operand_t> &v){
           std::stringstream s;
 	  int i=0;

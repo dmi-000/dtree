@@ -67,6 +67,11 @@ available later for joins with no usable key (hash or sort-merge on large inputs
   median first (`store::split_at`, N log B row copies). Then: band join 300 x 50,000: 0.84 s against 58.4 s for the scan;
   `FLOOR(b.k) == a.k`: 0.82 s against 40.6 s; identical answers. Band 5,000 x 200,000: 5.7 s. Below 2,000 rows the scan.
 - Pruning through `FLOOR`/`CEIL`/`TRUNC`/`ROUND` is what lets a function of b's column prune (DESIGN_NOTES section 43).
+- Also added: the hash is used on one equality term of a conjunction in ON (the rest is checked per pair);
+  `RIGHT JOIN` (the two tables exchanged, LEFT JOIN; `SELECT *` still prints the tables as written, and a row with no
+  match prints only its own table's columns); `STRING_TO_NUMBER(s)` (a plain decimal number, else unknown).
+  FULL JOIN is not done: its b-only rows need a's columns to be unknown in the middle of the concatenated row, and
+  the select-list evaluation pads with the empty value, not unknown.
 - Order of the rows in the answer is not promised (the hash path returns b's rows in store order; the others in query order).
 
 ### Later, if needed

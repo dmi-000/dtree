@@ -404,19 +404,21 @@ inline static bool join_substitute=true;
 inline static std::size_t join_substitute_min_rows=2000;
 static auto const select_join_clause=
   (no_case[lit("SELECT")] >> (string("*") | list_rule) >> no_case[lit("FROM")] >> name_rule
-   >> -(no_case[lit("LEFT")] >> x3::attr(true)) >> no_case[lit("JOIN")] >> name_rule >> no_case[lit("ON")] >> expr_rule >> -where_clause)
+   >> -(no_case[lit("LEFT")] >> x3::attr(true)) >> -(no_case[lit("RIGHT")] >> x3::attr(true)) >> no_case[lit("JOIN")] >> name_rule >> no_case[lit("ON")] >> expr_rule >> -where_clause)
   [ ([](auto& ctx){
          using boost::fusion::at_c;
          auto &at=_attr(ctx);
-         auto &onx=at_c<4>(at);
-         auto &wh=at_c<5>(at);
-         const bool left_join = (bool)at_c<2>(at);   // LEFT JOIN: a row of a with no match is kept, b's columns missing
+         auto &onx=at_c<5>(at);
+         auto &wh=at_c<6>(at);
+         const int side = at_c<2>(at) ? 1 : at_c<3>(at) ? 2 : 0;   // 0 JOIN, 1 LEFT JOIN, 2 RIGHT JOIN
+         const bool left_join = side!=0;     // a row of the first table with no match is kept, the other's columns missing
+         const bool swapped = side==2;       // RIGHT JOIN is LEFT JOIN with the tables exchanged (a * prints them as written)
          const bool star = at_c<0>(at).which()==0;
-         const std::string from1=at_c<1>(at), from2=at_c<3>(at);
+         const std::string from1=swapped ? at_c<4>(at) : at_c<1>(at), from2=swapped ? at_c<1>(at) : at_c<4>(at);
          std::cout << "SELECT ";
          if( star ){ std::cout << "*\n"; }
          else{ for( auto x: boost::get<std::vector<qtl::expr>>(at_c<0>(at)) ){ std::cout << x.stringify() << '\n'; } }
-         std::cout << "FROM " << from1 << (left_join?" LEFT JOIN ":" JOIN ") << from2 << "\nON " << onx.stringify() << "\n";
+         std::cout << "FROM " << (swapped?from2:from1) << (side==1?" LEFT JOIN ":side==2?" RIGHT JOIN ":" JOIN ") << (swapped?from1:from2) << "\nON " << onx.stringify() << "\n";
          if( wh ){ std::cout << "WHERE " << wh->stringify() << '\n'; }
 
          auto count_of=[](const qtl::row &r){ std::size_t n=0; for( auto const &x:r ){ (void)x; ++n; } return n; };
@@ -473,10 +475,12 @@ static auto const select_join_clause=
          };
          auto emit=[&](const qtl::row &r1,const qtl::row &r2){
            if( star ){
-             int i=0;
-             for( auto const &x : r1 ){ if( i++!=0 ){ if( i>2 ){ std::cout << ", "; } std::cout << x; } }
-             i=0;
-             for( auto const &x : r2 ){ if( i++!=0 ){ std::cout << ", "; std::cout << x; } }
+             const qtl::row &first=swapped?r2:r1, &second=swapped?r1:r2;   // as written in the query
+             const char *sep="";
+             for( auto const *part : {&first,&second} ){
+               int i=0;
+               for( auto const &x : *part ){ if( i++!=0 ){ std::cout << sep << x; sep=", "; } }
+             }
            }else{
              qtl::row cat=r1;
              for( std::size_t n=count_of(r1); n<w1; ++n ){ cat=cat+qtl::row{lex::string(std::string_view(""))}; }
@@ -824,6 +828,20 @@ static void statement_tests(){
   if( nrows("FLOOR(col1) == -8")!=1 || nrows("FLOOR(col1) == -1")!=1 || nrows("FLOOR(col1) == 7")!=1 ){ ++failures; std::cerr << "statement test FAIL: FLOOR\n"; }
   if( nrows("CEIL(col1) == 8")!=1 || nrows("CEIL(col1) == 0")!=1 || nrows("CEIL(col1) == -7")!=1 ){ ++failures; std::cerr << "statement test FAIL: CEIL\n"; }
   if( nrows("TRUNC(col1) == -7")!=1 || nrows("TRUNC(col1) == 0")!=1 || nrows("TRUNC(col1) == 3")!=1 ){ ++failures; std::cerr << "statement test FAIL: TRUNC\n"; }
+  // STRING_TO_NUMBER and NUMERIC_TO_STRING: text that is not a plain decimal number is unknown, not a number
+  {
+    run({"INSERT INTO cv VALUES '10';","INSERT INTO cv VALUES '2';","INSERT INTO cv VALUES 'abc';","INSERT INTO cv VALUES '1e3';","INSERT INTO cv VALUES ' 7';",
+         "INSERT INTO cv VALUES '-3.5';","INSERT INTO cv VALUES '';","INSERT INTO cv VALUES '12abc';","INSERT INTO cv VALUES '1e';","INSERT INTO cv VALUES '.5';","INSERT INTO cv VALUES '1e9999';"});
+    auto has=[&](const std::string &w,const char *v){ return count(run({"SELECT col1 FROM cv WHERE "+w+";"}),std::string("\"")+v+"\"_s,")==1; };
+    auto n_of=[&](const std::string &w){ return count(run({"SELECT col1 FROM cv WHERE "+w+";"}),"_s,"); };
+    bool ok = n_of("STRING_TO_NUMBER(col1) > 5")==2 && has("STRING_TO_NUMBER(col1) > 5","10") && has("STRING_TO_NUMBER(col1) > 5","1e3")      // 10 and 1000
+           && n_of("STRING_TO_NUMBER(col1) < 0")==1 && has("STRING_TO_NUMBER(col1) < 0","-3.5")
+           && n_of("STRING_TO_NUMBER(col1) == 0.5")==1 && has("STRING_TO_NUMBER(col1) == 0.5",".5")
+           && n_of("STRING_TO_NUMBER(col1) == 2")==1
+           && n_of("ISNULL(STRING_TO_NUMBER(col1))")==6;     // 'abc', ' 7', '', '12abc', '1e', '1e9999' (exponent too large)
+    if( !ok ){ ++failures; std::cerr << "statement test FAIL: STRING_TO_NUMBER (>5: " << n_of("STRING_TO_NUMBER(col1) > 5") << ", <0: " << n_of("STRING_TO_NUMBER(col1) < 0")
+                                      << ", ==0.5: " << n_of("STRING_TO_NUMBER(col1) == 0.5") << ", ==2: " << n_of("STRING_TO_NUMBER(col1) == 2") << ", unknown: " << n_of("ISNULL(STRING_TO_NUMBER(col1))") << ")\n"; }
+  }
   // JOIN ... ON: inner join; the probe on b's column and the plain scan must agree, and match a model
   {
     run({"CREATE TABLE j1 ( k varchare, a varchare );","CREATE TABLE j2 ( k varchare, b varchare );","CREATE TABLE j3 ( k varchare );"});
@@ -946,6 +964,40 @@ static void statement_tests(){
         if( sb!=sc || sc.empty() ){ ++failures; std::cerr << "statement test FAIL (large join, " << on << "): substituted " << sb.size() << " rows, scan " << sc.size() << '\n'; }
       }
       qtl::join_probe=true; qtl::join_substitute=true;
+    }
+    // RIGHT JOIN: every row of b once per match, or once with a's columns unknown; columns print as written
+    {
+      auto rmodel=[&](auto keep,auto wh,bool nulls_pass){
+        std::multiset<std::string> out;
+        for( auto const &y : t2 ){
+          bool any=false;
+          for( auto const &x : t1 ){ if( keep(x.first,y.first) ){ any=true; if( wh(x.second) ){ out.insert(std::string("\"")+x.second+"\"_s,\""+y.second+"\"_s,"); } } }
+          if( !any && nulls_pass ){ out.insert(std::string("NULL,\"")+y.second+"\"_s,"); }
+        }
+        return out;
+      };
+      struct { const char *sql; std::function<bool(int,int)> keep; std::function<bool(const char*)> wh; bool nulls; } rc[]={
+        {"SELECT j1.a, j2.b FROM j1 RIGHT JOIN j2 ON j1.k == j2.k;", [](int a,int b){ return a==b; }, all, true},
+        {"SELECT j1.a, j2.b FROM j1 RIGHT JOIN j2 ON j2.k == j1.k;", [](int a,int b){ return a==b; }, all, true},
+        {"SELECT j1.a, j2.b FROM j1 RIGHT JOIN j2 ON j1.k < j2.k;", [](int a,int b){ return a<b; }, all, true},
+        {"SELECT j1.a, j2.b FROM j1 RIGHT JOIN j2 ON j1.k == j2.k WHERE j1.a == 'a2b';", [](int a,int b){ return a==b; },
+         [](const char *x){ return std::string(x)=="a2b"; }, false},
+      };
+      for( int probe=0; probe<3; ++probe ){
+        qtl::join_probe=(probe==0); qtl::join_substitute=(probe<2); qtl::join_substitute_min_rows=0;
+        for( auto const &c : rc ){
+          auto got=lines(c.sql), want=rmodel(c.keep,c.wh,c.nulls);
+          if( got!=want ){ ++failures; std::cerr << "statement test FAIL (right join, mode " << probe << "): " << c.sql << " got " << got.size() << " want " << want.size() << '\n';
+                           for( auto const &l : got ){ std::cerr << "  got  " << l << '\n'; } for( auto const &l : want ){ std::cerr << "  want " << l << '\n'; } }
+        }
+      }
+      qtl::join_probe=true; qtl::join_substitute=true; qtl::join_substitute_min_rows=2000;
+      // * prints the tables as written: a's columns, then b's; a row of b with no match prints b's alone
+      auto last_line=[](std::string t){ while( !t.empty() && t.back()=='\n' ){ t.pop_back(); } auto i=t.rfind('\n'); return i==std::string::npos?t:t.substr(i+1); };
+      auto m=last_line(run({"SELECT * FROM j1 RIGHT JOIN j2 ON j1.k == j2.k WHERE j2.b == 'b3';"}));
+      if( m.find("\"a3\"")==std::string::npos || m.find("\"b3\"")==std::string::npos || m.find("\"a3\"")>m.find("\"b3\"") ){ ++failures; std::cerr << "statement test FAIL (right join *): columns not in the written order:\n" << m << '\n'; }
+      auto u=last_line(run({"SELECT * FROM j1 RIGHT JOIN j2 ON j1.k == j2.k WHERE j2.b == 'b4';"}));
+      if( u.find("\"b4\"")==std::string::npos || u.find("\"a")!=std::string::npos ){ ++failures; std::cerr << "statement test FAIL (right join * unmatched):\n" << u << '\n'; }
     }
     // a hash on one term of a conjunction: hash, substituted and scan must give the same rows, for JOIN and LEFT JOIN
     {
