@@ -1311,7 +1311,8 @@ int main(){
   {
     std::pair t{&decltype(test)::i,"i"};
       std::cout << qtl::type_name<decltype(t)>() << "\n";
-      std::cout << named_members( test,  std::pair{&decltype(test)::i,"i"}, std::pair{&decltype(test)::d,"dbl"} ) << "\n";
+      // (g++ cannot print the unnamed struct through plain std::cout, which has no aggregate printer; qtl::cout above does)
+      //std::cout << named_members( test,  std::pair{&decltype(test)::i,"i"}, std::pair{&decltype(test)::d,"dbl"} ) << "\n";
   }
   #endif
       //      std::cout << named_members( test,  {&decltype(test)::i,"i"}, {&decltype(test)::d,"dbl"} ) << "\n";

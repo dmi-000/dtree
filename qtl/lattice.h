@@ -357,9 +357,9 @@ public:
   operator auto(){
     std::tuple<std::vector<splits>,rows> ret;
     if( index()==0 ){
-      ret={{},log()};
+      ret=std::tuple<std::vector<splits>,rows>{std::vector<splits>{},log()};
     }else{
-      ret={divs(),{}};
+      ret=std::tuple<std::vector<splits>,rows>{divs(),rows{}};
     }
     return ret;
   }
@@ -446,7 +446,7 @@ inline std::ostream &operator<<(std::ostream &os, const vertex &o){
     auto& n(){ return std::get<i>(*this); } \
 // end define
 
-#define BASE_T std::tuple<path,std::shared_ptr<vertex>>
+#define BASE_T std::tuple<qtl::path,std::shared_ptr<vertex>>   /* qualified: the member function path() below must not change what `path` means in this class (g++) */
 class vertex_ptr : public BASE_T {
   using base_t = BASE_T;
 #undef BASE_T

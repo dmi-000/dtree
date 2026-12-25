@@ -1118,6 +1118,10 @@ class optree:public BASE_T{
      this->branches.push_back(static_cast<const base_t&>(i));
    }
  }
+ // A braced list of operands, optree(op, {a,b}): an exact match, so it beats both the vector above and the inherited
+ // operation(op, const V&) (an interval can be made from {x} too). Without these g++ reports the call ambiguous.
+ optree(enum op o,std::initializer_list<optree> vo):optree(o,std::vector<optree>(vo)){}
+ optree(const OP &o,std::initializer_list<optree> vo):optree(o,std::vector<optree>(vo)){}
 // optree(enum op o,const V &v):base_t(OP(o,v)){}
 #if 0
  optree(enum op o,const std::string &id,const std::vector<optree> &vo={}):base_t(OP(o,id)){
@@ -1514,7 +1518,8 @@ std::cout << e.stringify() << std::endl;
 #define ₍ U+208D SUBSCRIPT LEFT PARENTHESIS
 #define ₎ U+208E SUBSCRIPT RIGHT PARENTHESIS
 #endif
-#define \uFE5F ﹟                    ⟺
+// (g++ rejects the extended character in this macro name even in a skipped #ifdef, so it is a comment; nothing used it)
+//#define \uFE5F ﹟                    ⟺
 //#define ⟺	 U+27FA
 //#define \u27FA LONG LEFT RIGHT DOUBLE ARROW
    //#define  ﹌   U+FE4C

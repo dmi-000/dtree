@@ -164,11 +164,15 @@ soak: build/soak
 # checking on (bad iterators, out-of-range access, and a comparator that is not a strict weak ordering).
 # The checking is chosen by the standard library the compiler uses (probed with a preprocessor run), not by the
 # operating system: libc++ gets its hardened mode, libstdc++ gets _GLIBCXX_DEBUG. Override with HARDEN_DEFS=.
-STDLIB_MACROS := $(shell echo '\#include <cstddef>' | $(CXX) -x c++ -std=c++20 -dM -E - 2>/dev/null)
+# a literal # inside $(shell) must reach the shell: GNU make 4.3 keeps the backslash of '\#', so spell it through a variable
+H := \#
+STDLIB_MACROS := $(shell echo '$(H)include <cstddef>' | $(CXX) -x c++ -std=c++20 -dM -E - 2>/dev/null)
 ifneq ($(findstring _LIBCPP_VERSION,$(STDLIB_MACROS)),)
   HARDEN_DEFS ?= -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG
 else ifneq ($(findstring __GLIBCXX__,$(STDLIB_MACROS)),)
   HARDEN_DEFS ?= -D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS
+else ifeq ($(origin HARDEN_DEFS),undefined)
+  $(warning harden: neither libc++ nor libstdc++ was recognized from '$(CXX)', so 'make harden' runs the sanitizers without the library's checks; pass HARDEN_DEFS=)
 endif
 HARDEN_DEFS ?=
 HARDEN_FLAGS = -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(HARDEN_DEFS) $(BOOST_INC) -iquote .
