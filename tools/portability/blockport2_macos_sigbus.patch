@@ -1,0 +1,49 @@
+diff --git a/qtl/dtree_tx.h b/qtl/dtree_tx.h
+index 9da4eb2..eb9f5d9 100644
+--- a/qtl/dtree_tx.h
++++ b/qtl/dtree_tx.h
+@@ -73,7 +73,7 @@ struct tx {
+   static inline int index_reg[64];             // the region of each power of 2 (-1: none), the header is apart
+   static inline off_t committed_len = 0;
+   static inline uint64_t seen_seq = 0;         // a reader: the commit it has mapped
+-  static inline struct sigaction old_segv;
++  static inline struct sigaction old_segv, old_bus;   // macOS raises SIGBUS, not SIGSEGV, for a write to a read-only mapping
+   static inline bool handler_on = false;
+   static inline size_t page = (size_t) sysconf(_SC_PAGE_SIZE);
+ 
+@@ -182,7 +182,8 @@ struct tx {
+   }
+   static void on_segv(int sig, siginfo_t *si, void *uc) {
+     char *a = (char *) si->si_addr;
+-    if (active && si->si_code == SEGV_ACCERR)
++    // macOS: SIGBUS, with a si_code that is not SEGV_ACCERR (seen: 1); the address test below keeps it to our own regions
++    if (active && (si->si_code == SEGV_ACCERR || sig == SIGBUS))
+       for (int i = 0; i < nregs; ++i) {
+         region &r = regs[i];
+         if (a < r.base || a >= r.base + r.size) continue;
+@@ -196,14 +197,22 @@ struct tx {
+     { char b[160]; int in = -1; for (int i = 0; i < nregs; ++i) if (a >= regs[i].base && a < regs[i].base + regs[i].size) in = i;
+       int n = snprintf(b, sizeof b, "dtree_tx: a fault that is not a first write: address %p, code %d, region %d of %d, active %d\n", (void *) a, si->si_code, in, nregs, (int) active);
+       if (n > 0 && write(2, b, (size_t) n) < 0) {} if (getenv("DTREE_TX_ABORT")) abort(); }
+-    sigaction(SIGSEGV, &old_segv, nullptr); // the program's own fault: let it happen as it would have
++    sigaction(sig == SIGBUS ? SIGBUS : SIGSEGV, sig == SIGBUS ? &old_bus : &old_segv, nullptr); // the program's own fault: let it happen as it would have
+   }
+   static void install_handler() {
+     if (handler_on) return;
+     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_segv; sa.sa_flags = SA_SIGINFO | SA_RESTART; sigemptyset(&sa.sa_mask);
+-    if (sigaction(SIGSEGV, &sa, &old_segv)) fail("sigaction"); handler_on = true;
++    if (sigaction(SIGSEGV, &sa, &old_segv)) fail("sigaction");
++#ifdef __APPLE__
++    if (sigaction(SIGBUS, &sa, &old_bus)) fail("sigaction");
++#endif
++    handler_on = true;
+   }
+-  static void remove_handler() { if (handler_on) { sigaction(SIGSEGV, &old_segv, nullptr); handler_on = false; } }
++  static void remove_handler() { if (handler_on) { sigaction(SIGSEGV, &old_segv, nullptr);
++#ifdef __APPLE__
++    sigaction(SIGBUS, &old_bus, nullptr);
++#endif
++    handler_on = false; } }
+   // The allocator has opened (or made) the file with shared mappings: map every block privately instead.
+   static void start_writer(alloc *a) {
+     hdr *h = (hdr *) a->get_header();
