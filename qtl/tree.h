@@ -566,6 +566,11 @@ inline static const std::map<std::string,functab_entry>functab={
           if( v.size()!=1 ){ return operand_t(); }
           return operand_t::rounded(v[0],lex::to_integer::round);
 	 }, /*pure=*/true}},
+       // ISNULL(x): T when x is unknown (a missing column, a null interval), else F. A range is not unknown.
+       {"ISNULL",{[](const std::vector<operand_t> &v){
+          if( v.size()!=1 ){ return operand_t(); }
+          return operand_t(v[0].is_null() ? kleen::T : kleen::F);
+	 }, /*pure=*/true}},
        {"NUMERIC_TO_STRING",{[](const std::vector<operand_t> &v){
           std::stringstream s;
 	  int i=0;

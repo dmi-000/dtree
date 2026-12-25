@@ -45,7 +45,12 @@ available later for joins with no usable key (hash or sort-merge on large inputs
 - What it covers: inner join; ON/WHERE any expression of the two tables' qualified names; the hash path is used
   when ON is exactly `a.x == b.y` (either order), else a nested loop. Rows of a are collected first, so
   nothing modifies the store during the loops. A missing column is unknown, so the pair is not returned.
-- What it does not: LEFT JOIN, more than two tables, table aliases, unqualified names for b's columns,
+- LEFT JOIN (added the same day): a row of a with no match is kept once, with b's columns missing, so they are
+  unknown (printed NULL). ON decides the match; WHERE is applied afterwards, so it removes NULL rows unless it
+  holds for them (as in SQL). `ISNULL(x)` (T when x is unknown) finds the unmatched rows. No NULL value is
+  stored: a NULL in the middle of a row would need the reversible-transform design discussed with the owner
+  (order-preserving `enc`, a code outside the data, `DEC` returning the null interval).
+- What it does not: RIGHT/FULL JOIN, more than two tables, table aliases, unqualified names for b's columns,
   hashing when ON is a conjunction with other terms (those take the nested loop, correct but O(|a||b|)).
   Select-list evaluation pads a short row of a with the empty value (the condition treats it as unknown).
 - Unevaluated: the two-table predicates with infinity and with strings against numbers beyond the tests in

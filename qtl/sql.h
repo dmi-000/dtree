@@ -399,18 +399,19 @@ static auto const select_clause=
 inline static bool join_probe=true;
 static auto const select_join_clause=
   (no_case[lit("SELECT")] >> (string("*") | list_rule) >> no_case[lit("FROM")] >> name_rule
-   >> no_case[lit("JOIN")] >> name_rule >> no_case[lit("ON")] >> expr_rule >> -where_clause)
+   >> -(no_case[lit("LEFT")] >> x3::attr(true)) >> no_case[lit("JOIN")] >> name_rule >> no_case[lit("ON")] >> expr_rule >> -where_clause)
   [ ([](auto& ctx){
          using boost::fusion::at_c;
          auto &at=_attr(ctx);
-         auto &onx=at_c<3>(at);
-         auto &wh=at_c<4>(at);
+         auto &onx=at_c<4>(at);
+         auto &wh=at_c<5>(at);
+         const bool left_join = (bool)at_c<2>(at);   // LEFT JOIN: a row of a with no match is kept, b's columns missing
          const bool star = at_c<0>(at).which()==0;
-         const std::string from1=at_c<1>(at), from2=at_c<2>(at);
+         const std::string from1=at_c<1>(at), from2=at_c<3>(at);
          std::cout << "SELECT ";
          if( star ){ std::cout << "*\n"; }
          else{ for( auto x: boost::get<std::vector<qtl::expr>>(at_c<0>(at)) ){ std::cout << x.stringify() << '\n'; } }
-         std::cout << "FROM " << from1 << " JOIN " << from2 << "\nON " << onx.stringify() << "\n";
+         std::cout << "FROM " << from1 << (left_join?" LEFT JOIN ":" JOIN ") << from2 << "\nON " << onx.stringify() << "\n";
          if( wh ){ std::cout << "WHERE " << wh->stringify() << '\n'; }
 
          auto count_of=[](const qtl::row &r){ std::size_t n=0; for( auto const &x:r ){ (void)x; ++n; } return n; };
@@ -435,9 +436,8 @@ static auto const select_join_clause=
              names[x.first]=e;
            }
          }
-         qtl::expr cond=onx.bind(names);
-         if( wh ){ cond=qtl::expr(op::logical_and,{cond,wh->bind(names)}); }
          auto on=onx.bind(names);
+         std::optional<qtl::expr> whc; if( wh ){ whc=wh->bind(names); }
 
          // a probe: ON is column(i of a) == column(j of b)
          int pa=-1, pb=-1;
@@ -452,7 +452,8 @@ static auto const select_join_clause=
          }
          std::vector<qtl::row> all2;
 
-         auto pair_ok=[&](const qtl::row &r1,const qtl::row &r2){
+         // does the condition hold (is it T) on the pair? a missing column is unknown
+         auto pair_ok=[&](const qtl::expr &cond,const qtl::row &r1,const qtl::row &r2){
            std::vector<qtl::interval> iv;
            for( auto const &c : r1 ){ iv.push_back(qtl::interval(c)); }
            while( iv.size()<w1 ){ iv.push_back(qtl::interval(nullptr)); }
@@ -487,18 +488,26 @@ static auto const select_join_clause=
            all2.push_back(r2);
            if( pa>=0 ){ if( auto c=column_of(all2.back(),pb) ){ index.emplace(key_of(*c),all2.size()-1); } }
          }
+         const qtl::row none;
          for( auto const &r1 : left ){
+           bool matched=false;
+           auto consider=[&](const qtl::row &r2){
+             if( !pair_ok(on,r1,r2) ){ return; }
+             matched=true;
+             if( !whc || pair_ok(*whc,r1,r2) ){ emit(r1,r2); }
+           };
            if( pa>=0 ){
-             const lex::scalar *v=column_of(r1,pa);
-             if( !v ){ continue; }  // a missing column equals nothing
-             auto range=index.equal_range(key_of(*v));
-             std::vector<std::size_t> hits;
-             for( auto i=range.first; i!=range.second; ++i ){ hits.push_back(i->second); }
-             std::sort(hits.begin(),hits.end());  // b's rows in the order the store gives them
-             for( auto i : hits ){ if( pair_ok(r1,all2[i]) ){ emit(r1,all2[i]); } }
+             if( const lex::scalar *v=column_of(r1,pa) ){   // a missing column equals nothing
+               auto range=index.equal_range(key_of(*v));
+               std::vector<std::size_t> hits;
+               for( auto i=range.first; i!=range.second; ++i ){ hits.push_back(i->second); }
+               std::sort(hits.begin(),hits.end());  // b's rows in the order the store gives them
+               for( auto i : hits ){ consider(all2[i]); }
+             }
            }else{
-             for( auto const &r2 : all2 ){ if( pair_ok(r1,r2) ){ emit(r1,r2); } }
+             for( auto const &r2 : all2 ){ consider(r2); }
            }
+           if( !matched && left_join && (!whc || pair_ok(*whc,r1,none)) ){ emit(r1,none); }
          }
       })]
   ;
@@ -792,6 +801,46 @@ static void statement_tests(){
       }
     }
     qtl::join_probe=true;
+    // LEFT JOIN: every row of a once per match, or once with b's columns unknown (printed NULL)
+    {
+      auto lmodel=[&](auto keep,auto wh,bool nulls_pass){
+        std::multiset<std::string> out;
+        for( auto const &x : t1 ){
+          bool any=false;
+          for( auto const &y : t2 ){
+            if( keep(x.first,y.first) ){ any=true; if( wh(y.second) ){ out.insert(std::string("\"")+x.second+"\"_s,\""+y.second+"\"_s,"); } }
+          }
+          if( !any && nulls_pass ){ out.insert(std::string("\"")+x.second+"\"_s,NULL,"); }
+        }
+        return out;
+      };
+      struct { const char *sql; std::function<bool(int,int)> keep; std::function<bool(const char*)> wh; bool nulls; } lc[]={
+        {"SELECT j1.a, j2.b FROM j1 LEFT JOIN j2 ON j1.k == j2.k;", [](int a,int b){ return a==b; }, all, true},
+        {"SELECT j1.a, j2.b FROM j1 LEFT JOIN j2 ON j2.k == j1.k;", [](int a,int b){ return a==b; }, all, true},
+        {"SELECT j1.a, j2.b FROM j1 LEFT JOIN j2 ON j1.k < j2.k;", [](int a,int b){ return a<b; }, all, true},          // scan; the largest key has none
+        {"SELECT j1.a, j2.b FROM j1 LEFT JOIN j2 ON j1.k == j2.k WHERE j2.b == 'b2b';", [](int a,int b){ return a==b; },
+         [](const char *b){ return std::string(b)=="b2b"; }, false},                                    // WHERE is unknown on a NULL row: the row goes
+      };
+      for( bool probe : {true,false} ){
+        qtl::join_probe=probe;
+        for( int n=0; n<4; ++n ){
+          auto got=lines(lc[n].sql), want=lmodel(lc[n].keep,lc[n].wh,lc[n].nulls);
+          if( got!=want ){
+            ++failures; std::cerr << "statement test FAIL (left join, probe=" << probe << "): " << lc[n].sql << " got " << got.size() << " want " << want.size() << '\n';
+            for( auto const &l : got ){ std::cerr << "  got  " << l << '\n'; } for( auto const &l : want ){ std::cerr << "  want " << l << '\n'; }
+          }
+        }
+        // the rows of a with no match, by ISNULL on a column of b
+        auto got=lines("SELECT j1.a FROM j1 LEFT JOIN j2 ON j1.k == j2.k WHERE ISNULL(j2.k);");
+        std::multiset<std::string> want{"\"a1\"_s,"};
+        if( got!=want ){ ++failures; std::cerr << "statement test FAIL (left join ISNULL anti-join, probe=" << probe << "): got " << got.size() << " rows\n"; for( auto const &l : got ){ std::cerr << "  got  " << l << '\n'; } }
+      }
+      qtl::join_probe=true;
+      // ISNULL on its own: a missing column is unknown, a stored value is not
+      expect("ISNULL of a value", run({"SELECT col1 FROM s2 WHERE ISNULL(col1);"}), "_s,", 0);
+      expect("ISNULL of a missing column", run({"SELECT col1 FROM s2 WHERE ISNULL(col9);"}), "_s,", 2);
+      expect("ISNULL false on present", run({"SELECT col1 FROM s2 WHERE NOT ISNULL(col2);"}), "_s,", 2);
+    }
     // equal values with different spellings, strings, the empty value and a short row: hash and scan must agree
     {
       run({"CREATE TABLE j4 ( k varchare, x varchare );","CREATE TABLE j5 ( k varchare, y varchare );"});
