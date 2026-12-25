@@ -1530,9 +1530,12 @@ numbers between its ends, and rounding such an end as if it were a number loses 
 `lex::is_canonical_number` of both ends: a point that is not a number is unknown, a range with such an end is the
 universal range. `tests/interval.h` `rounded_tests` (mixed ends) fails without that guard (13M number points checked,
 about 50,000 ranges with a non-number end); store §45b alone did NOT catch its removal, so it is not the evidence.
-`is_canonical_number` looks at the bytes first (no NUL, a known prefix, enough bytes) and only then decodes, because
-decoding arbitrary bytes asserts on a NUL and reads past the end of a short string; it compares the magnitude's
-encoding and does the complement itself. Fuzzed with 400,000 random byte strings; every number the library writes
+The decoder `sem(string)` is total (2026-12-25): any bytes decode to something. It used to throw `std::out_of_range`
+(the mantissa `std::string(s,pos)` of a value shorter than its prefix claims; the p255 prefix digits were already read as 0),
+assert on a NUL byte (`string::operator-`), step before the start of the schema for an unknown prefix, and, once the
+NUL assert was avoided, recurse forever on a leading NUL. (An earlier note here said it read past the end of a short
+string; that was wrong: it threw.) `is_canonical_number` asks whether the bytes are what a number is written as: it
+decodes, encodes the magnitude, and compares (the complement for negatives is done there, not by the library). Fuzzed with 400,000 random byte strings; every number the library writes
 (about 250,000, including the extremes) is accepted.
 
 **ABS (added later the same day).** `interval::absolute` replaces the old `abs` for the function: |x| falls then rises

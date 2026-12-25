@@ -292,7 +292,12 @@ public:
     NOTRACE( std::cerr << __PRETTY_FUNCTION__ << '(' << _this << ')' << '\n'; )
     if( (unsigned char)_this.view_()[0] < (unsigned char)'\x80' ){
       /**/NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "-(-" << _this << "=" << -_this << ")" << std::endl; )
-      *this= -sem(-_this);
+      // the complement of the bytes, done here: string::operator- asserts on a NUL byte, and a decoder must accept any
+      // bytes (a malformed value decodes to something; it does not abort). A NUL stays a NUL, a missing digit is 0.
+      std::string comp(_this.view_());
+      for( char &c : comp ){ c=(char)(0x100-(unsigned char)c); }
+      if( (unsigned char)comp[0] < (unsigned char)'\x80' ){ s=0; return; }   // a leading NUL complements to itself: not a number, read as 0
+      *this= -sem(string(std::string_view(comp)));
       return;
     }else if(  (unsigned char)_this._this[0] == (unsigned char)'\x80' ){
       s=0; return; // 0
@@ -301,6 +306,7 @@ public:
     NOTRACE( std::cerr << "_this.std_():" << _this.std_()/*.c_str()*/ << '\n'; )
     NOTRACE( std::cerr << "p=" << p(_this._this) << '\n'; )
       auto i=std::upper_bound(schema.begin(),schema.end(),p(_this._this));
+    if( i==schema.begin() ){ s=0; return; }   // below every known prefix: not a number; read as 0
     if( i==schema.end() ){
       std::cerr << "overflow" << '\n';
       *this=sem(1,std::numeric_limits<int>::max(),"1");
@@ -332,7 +338,9 @@ public:
     NOTRACE( std::cerr << "i->b.b:" <<  i->b.b << std::endl; )
     NOTRACE( std::cerr << std::string(_this.std_(),i->b.b) << std::endl; )
     /**/NOTRACE( std::cerr << "<<=" <<  qtl::visible(std::string(_this.std_(),i->b.b),std::ios_base::hex) << std::endl; )
-      for( auto c:std::string(_this.std_(),i->b.b) ){
+      // (the digits after the prefix; a value shorter than its prefix claims has none, as p255 above reads its missing
+      // prefix digits as 0, where std::string(s,pos) would throw)
+      for( auto c : (_this.std_().size()>(std::size_t)i->b.b ? std::string(_this.std_(),i->b.b) : std::string()) ){
 	  int dd=((unsigned char)c/2)-0x40+50;
 	  m += '0'+dd/10;
 	  if( (c&1)||dd%10 ){ 
@@ -1035,12 +1043,13 @@ TABLE_CMP
  // lets a range be answered by rounding its two ends. round breaks ties to the even integer
  // (IEEE 754 roundTiesToEven, Knuth's recommendation), so round(0.5)=0, round(1.5)=2, round(2.5)=2.
  // An overflow value (the IEEE infinities here) is returned as it is.
- // Is this value the encoding of a number? Numbers and strings share the byte space (a string is not tagged),
- // and byte order is numeric order only among well-formed numbers, so a function that reasons about a range
- // of numbers must treat anything else as not-a-number. Decoding arbitrary bytes is not safe (a NUL byte
- // trips an assert, a short string is read past its end), so the shape is checked first: no NUL byte, a
- // known prefix, at least as many bytes as that prefix's entry needs; only then is it decoded and encoded
- // again, and accepted when the bytes come back the same. The overflow codes (the IEEE infinities) are numbers.
+ // Is this value the encoding of a number? Numbers and strings share the byte space (a string is not tagged), and
+ // byte order is numeric order only among well-formed numbers, so a function that reasons about a RANGE of numbers
+ // must treat anything else as not-a-number. The decoder accepts any bytes (it is total: a value shorter than its
+ // prefix claims reads its missing digits as 0, a leading NUL or an unknown prefix reads as 0), so this is not a
+ // safety check; it asks whether the bytes ARE what a number would be written as: decode, encode the magnitude, and
+ // accept when the bytes come back the same. The cheap shape tests first only avoid the work. The overflow codes
+ // (the IEEE infinities) are numbers.
  inline bool is_canonical_number(const number &x){
    const std::string raw(std::string_view(x.raw()._this));
    if( raw.empty() || raw.find('\0')!=std::string::npos ){ return false; }
@@ -1259,6 +1268,17 @@ static void rounding_tests(){
   expect("canonical: numbers",lex::is_canonical_number(lex::number("12.5"))&&lex::is_canonical_number(lex::number("-3e40"))&&lex::is_canonical_number(lex::number(0))
                             &&lex::is_canonical_number(lex::number("inf"))&&lex::is_canonical_number(lex::number("-inf")));
   expect("strings are not canonical numbers",!lex::is_canonical_number(lex::number(lex::raw(std::string("abc"))))&&!lex::is_canonical_number(lex::number(lex::raw(std::string("x\0y",3))))&&!lex::is_canonical_number(lex::number(lex::raw(std::string()))));
+  { // the decoder is total: any bytes decode to something (a value shorter than its prefix claims reads its missing
+    // digits as 0); none throws, asserts or reads outside the value
+    std::mt19937_64 g(77); long n=0;
+    for( int i=0; i<2000000; ++i ){
+      std::string raw(1+g()%9,'\0');
+      for( char &c : raw ){ const int m=g()%7; c=(char)(m==0?0:m==1?0x80+g()%5:m==2?(254 - (int)(g()%3)):m==3?(1+g()%3):(1+g()%255)); }
+      const lex::number::sem d=(lex::number::sem)lex::number(lex::raw(raw));
+      n+=d.m.size()&1;
+    }
+    std::cerr << "decoder totality: 2000000 random byte strings decoded (" << n << ")\n";
+  }
   { // random bytes never crash the check, and what it accepts is the encoding of a number
     std::mt19937_64 g(11); long accepted=0;
     for( int n=0; n<400000; ++n ){
