@@ -5,10 +5,13 @@ CXX := $(shell which clang++ 2>/dev/null || which g++ 2>/dev/null || echo clang+
 CXXSTD ?= -std=c++20
 CXXFLAGS := $(CXXSTD) -fno-omit-frame-pointer
 
-# Boost include (if needed)
+# Boost include (if needed). Not detected by operating system: the Homebrew location is used if it is there.
+# BOOST_INC is for the rules below that do not use CXXFLAGS; override it (make BOOST_INC=-I/path) if Boost is elsewhere.
 ifneq ($(wildcard /opt/homebrew/include/boost/version.hpp),)
   CXXFLAGS += -I/opt/homebrew/include
+  BOOST_INC ?= -I/opt/homebrew/include
 endif
+BOOST_INC ?=
 
 # LLVM include (if needed)
 ifneq ($(wildcard /opt/homebrew/opt/llvm/include/c++/v1),)
@@ -152,17 +155,23 @@ SOAK_SEEDS ?= 20
 SOAK_ROUNDS ?= 100
 build/soak: tools/soak/soak.cpp $(wildcard qtl/*.h)
 	mkdir -p build
-	$(CXX) -std=c++20 -O1 -g -w -I/opt/homebrew/include -iquote . -o $@ $<
+	$(CXX) -std=c++20 -O1 -g -w $(BOOST_INC) -iquote . -o $@ $<
 soak: build/soak
 	set -o pipefail; build/soak 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
 	set -o pipefail; build/soak --mixed 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
 
 # harden: the store test and a short soak under AddressSanitizer + UBSan with the standard library's
 # checking on (bad iterators, out-of-range access, and a comparator that is not a strict weak ordering).
-# libc++ (macOS, clang):  make harden
-# libstdc++ (Linux):      make harden HARDEN_DEFS='-D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS'
-HARDEN_DEFS ?= -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG
-HARDEN_FLAGS = -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(HARDEN_DEFS) -I/opt/homebrew/include -iquote .
+# The checking is chosen by the standard library the compiler uses (probed with a preprocessor run), not by the
+# operating system: libc++ gets its hardened mode, libstdc++ gets _GLIBCXX_DEBUG. Override with HARDEN_DEFS=.
+STDLIB_MACROS := $(shell echo '\#include <cstddef>' | $(CXX) -x c++ -std=c++20 -dM -E - 2>/dev/null)
+ifneq ($(findstring _LIBCPP_VERSION,$(STDLIB_MACROS)),)
+  HARDEN_DEFS ?= -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG
+else ifneq ($(findstring __GLIBCXX__,$(STDLIB_MACROS)),)
+  HARDEN_DEFS ?= -D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS
+endif
+HARDEN_DEFS ?=
+HARDEN_FLAGS = -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(HARDEN_DEFS) $(BOOST_INC) -iquote .
 build/store_hard: qtl/store.h test.cpp $(wildcard qtl/*.h)
 	mkdir -p build
 	$(CXX) $(HARDEN_FLAGS) -DTEST_H='"qtl/store.h"' -o $@ test.cpp

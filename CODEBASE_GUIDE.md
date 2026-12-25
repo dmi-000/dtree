@@ -28,8 +28,10 @@ the test code as dead or move it out.
 
 Compiler: `clang++`, `-std=c++20`; Boost headers from `/opt/homebrew/include` (macOS). On macOS set
 `ASAN_OPTIONS=detect_leaks=0` (leak detection is unsupported there). The `soak` and `harden` recipes use
-`set -o pipefail` and the makefile sets `SHELL := /bin/bash`; for libstdc++ use
-`make harden HARDEN_DEFS='-D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS'`.
+`set -o pipefail` and the makefile sets `SHELL := /bin/bash`. The makefile does not look at the operating
+system: it finds `clang++` or `g++` with `which`, adds the Homebrew Boost include only if it exists (`BOOST_INC`; set it
+yourself if Boost is elsewhere), and `make harden` picks the library's checking by probing which standard library the
+compiler uses (libc++: its hardened mode; libstdc++: `-D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS`; override with `HARDEN_DEFS=`).
 
 ---
 
