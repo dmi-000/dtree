@@ -1635,7 +1635,13 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     if( at == (*(l.m)).end() || !at->second || !at->second->is_leaf() ){ return false; }
     auto v = at->second;
     // the same rule as below(), asked of one column's bytes: no row is expanded, and a row without the column goes low
-    auto [r0, r1] = v->leaf().split_column((std::size_t)i, [&bnd](const lex::scalar &x){ return x < bnd; });
+    // On column 0 of a leaf with a sorted part the split is a binary search and two copies of runs of bytes (halves inherit
+    // the leaf's summary ranges, which are then too wide, never wrong); a boundary with no value keeps the general rule.
+    const block &leaf = v->leaf();
+    const std::string_view key(bnd.value()._this._this);
+    auto [r0, r1] = (i == 0 && leaf.sorted_rows() > 0 && !key.empty() && bnd.ma() != sign(0))
+      ? leaf.split_sorted_column0(key, sign(0) < bnd.ma())
+      : leaf.split_column((std::size_t)i, [&bnd](const lex::scalar &x){ return x < bnd; });
     if( r0.empty() || r1.empty() ){ return false; }
     root[p + segment(i, interval({}, bnd))] = std::make_shared<vertex>(std::move(r0));
     root[p + segment(i, interval(bnd, {}))] = std::make_shared<vertex>(std::move(r1));
@@ -4476,6 +4482,51 @@ using namespace lex::literals;
       }
       assert(f59 == 0);
       std::cerr << "§59 leaf column ranges PASSED\n";
+    }
+
+    // §60 splitting a leaf that has a sorted part: on column 0 the split is a binary search and two runs of bytes
+    // (block::split_sorted_column0), and the halves inherit the leaf's summary ranges, which are then too wide,
+    // never wrong. Every query must still agree with a plain scan, over several passes (each pass splits more), after
+    // deletes and after inserts that make a tail again; and the leaves must really have been split that way.
+    {
+      using namespace qtl;
+      int f60 = 0;
+      auto expect = [&](const char *what, bool ok){ if( !ok ){ ++f60; std::cerr << "§60 FAIL " << what << "\n"; } };
+      auto col = [](int i){ return expr(op::column, std::to_string(i)); };
+      auto lit = [](int v){ return expr(op::lit, interval(lex::scalar(v))); };
+      store s; store::root.clear();
+      std::mt19937_64 rng(60);
+      std::vector<std::vector<int>> model;
+      auto add = [&](int n){ for( int i=0;i<n;++i ){ std::vector<int> v{(int)(rng()%500), (int)(rng()%20), (int)model.size()}; model.push_back(v);
+        s[std::vector<lex::scalar>{}] = row{lex::scalar(v[0]), lex::scalar(v[1]), lex::scalar(v[2])}; } };
+      auto answers = [&](const expr &e){ std::set<std::vector<int>> got; for( auto r : s[e] ){ std::vector<int> v; for( auto &c : r ){ v.push_back((int)(double)c); } got.insert(v); } return got; };
+      auto merge_all = [&](){ for( auto &kv : *store::root.m ){ if( kv.second && kv.second->is_leaf() ){ kv.second->leaf().merge(); } } };
+      add(3000); merge_all();
+      const std::vector<std::pair<int,int>> ranges{{0,100},{150,160},{400,500},{250,251},{0,500},{30,470}};
+      bool right = true; int pass = 0;
+      for( ; pass<4; ++pass ){
+        for( auto [a,b] : ranges ){
+          std::set<std::vector<int>> want; for( auto &v : model ){ if( v[0] >= a && v[0] < b ){ want.insert(v); } }
+          right = right && (answers(col(0) >= lit(a) && col(0) < lit(b)) == want);
+          std::set<std::vector<int>> want2; for( auto &v : model ){ if( v[0] >= a && v[0] < b && v[1] == 7 ){ want2.insert(v); } }
+          right = right && (answers(col(0) >= lit(a) && col(0) < lit(b) && col(1) == lit(7)) == want2);
+        }
+        if( pass == 1 ){                                                      // deletes, then inserts that make a tail
+          std::vector<row> victims; for( size_t i=0;i<model.size();i+=7 ){ victims.push_back(row{lex::scalar(model[i][0]), lex::scalar(model[i][1]), lex::scalar(model[i][2])}); }
+          store::erase_rows(victims);
+          std::vector<std::vector<int>> keep; for( size_t i=0;i<model.size();++i ){ if( i%7 ){ keep.push_back(model[i]); } } model = keep;
+          add(200);
+        }
+        if( pass == 2 ){ merge_all(); }
+      }
+      expect("answers equal a plain scan over four passes with deletes and inserts", right);
+      std::size_t leaves = 0, sorted_leaves = 0;
+      for( auto &kv : *store::root.m ){ if( kv.second && kv.second->is_leaf() && kv.second->leaf().size() ){ ++leaves; if( kv.second->leaf().sorted_rows() > 0 ){ ++sorted_leaves; } } }
+      expect("the index was split", leaves > 4);
+      expect("leaves with a sorted part exist after the splits", sorted_leaves > 0);
+      std::cerr << "§60 " << leaves << " leaves, " << sorted_leaves << " with a sorted part\n";
+      assert(f60 == 0);
+      std::cerr << "§60 splitting sorted leaves PASSED\n";
     }
 
     exit(0);

@@ -256,6 +256,45 @@ public:
     }
     return ret;
   }
+  // Split on column 0 using the sorted part: the rows of the sorted part below the boundary are a run of bytes, found by
+  // binary search, and are copied as one piece (the rest of the sorted part likewise), so the work is the copying and one
+  // pass over the offsets, not a walk through every row's columns. Only the tail is decided row by row. `at` is the
+  // boundary's value as encoded bytes; rows whose column 0 equals it go low if `equal_goes_low` (a boundary just above the
+  // value), else high (just below it); a row without column 0 goes low. This block is not changed.
+  // The halves inherit this block's summary ranges and fewest-columns count with their own row counts: a range that is
+  // too wide only prunes less (it is tightened by the next recompute), never wrongly, and a fewest-columns count that is
+  // too small only withholds the whole-leaf shortcut. The other split functions give exact summaries.
+  std::pair<block, block> split_sorted_column0(std::string_view at, bool equal_goes_low) const {
+    std::pair<block, block> ret;
+    const std::size_t k = equal_goes_low ? upper(at) : lower(at);          // rows [0, k) of the sorted part go low
+    auto copy_run = [&](block &dst, std::size_t a, std::size_t b){          // rows [a, b) of the sorted part, as one piece
+      if( a >= b ){ return; }
+      const std::size_t from = offsets_[a], to = b < n_ ? offsets_[b] : bytes_.size();
+      const std::size_t base = dst.bytes_.size();
+      dst.bytes_.append(bytes_.data() + from, to - from);
+      dst.offsets_.reserve(dst.offsets_.size() + (b - a));
+      for( std::size_t i = a; i < b; ++i ){ dst.offsets_.push_back(base + (offsets_[i] - from)); }
+      dst.n_ += b - a;
+    };
+    copy_run(ret.first, 0, k);
+    copy_run(ret.second, k, sorted_);
+    ret.first.sorted_ = ret.first.n_;
+    ret.second.sorted_ = ret.second.n_;
+    for( std::size_t i = sorted_; i < n_; ++i ){                            // the tail, row by row
+      const auto c0 = row_at(i).column_view(0);
+      const bool low = !c0 || (equal_goes_low ? *c0 <= at : *c0 < at);
+      block &dst = low ? ret.first : ret.second;
+      dst.offsets_.push_back(dst.bytes_.size());
+      const std::string_view f = framed_bytes(i);
+      dst.bytes_.append(f.data(), f.size());
+      ++dst.n_;
+    }
+    for( block *b : {&ret.first, &ret.second} ){
+      b->summary_ = summary_;
+      b->summary_.count = b->n_;
+    }
+    return ret;
+  }
   // The same, deciding by one column and expanding no row: lower(v) is asked about the column's value as a
   // scalar that views the buffer; a row without the column goes to the first block (the router's rule).
   template<class F>
@@ -661,6 +700,42 @@ int main(){
     block::auto_merge = false;
     std::cerr << "block: sorted part and tail checked " << checks << " times\n";
     expect("the sorted part, lower/upper, column, row_at, cursor_at, merge and split agree with the model", bad == 0); }
+  // split_sorted_column0 puts every row where split_column puts it, keeps each half's sorted part sorted, and gives
+  // summaries that are exact in the counts and never narrower than the truth
+  { std::mt19937_64 rng(88); int bad = 0;
+    auto cols = [](const row &r){ std::vector<std::string> v; for( auto &x : r ){ v.push_back(lex::string::_string(lex::string(x))); } return v; };
+    for( int trial=0; trial<200; ++trial ){
+      block b; block::auto_merge = false;
+      const int n = 1 + rng()%80;
+      for( int i=0;i<n;++i ){ row r; int w = rng()%4; for( int c=0;c<w;++c ){ r.push_back(c==0 && rng()%7==0 ? S("") : lex::scalar((int)(rng()%12) - 4)); } b.insert(r); }
+      if( trial%3 ){ b.merge(); }
+      if( trial%3 == 2 ){ for( int i=0;i<10;++i ){ row r; r.push_back(lex::scalar((int)(rng()%12) - 4)); b.insert(r); } }   // some tail
+      const lex::scalar pivot((int)(rng()%12) - 4);
+      const std::string key = lex::string::_string(lex::string(pivot));
+      for( bool eq_low : {false, true} ){
+        auto [lo, hi] = b.split_sorted_column0(key, eq_low);
+        auto [lo2, hi2] = b.split_column(0, [&](const lex::scalar &x){ return eq_low ? !(pivot < x) : x < pivot; });
+        std::vector<std::vector<std::string>> a1, a2, b1, b2;
+        for( auto c : lo ){ a1.push_back(cols(c.expand())); } for( auto c : lo2 ){ a2.push_back(cols(c.expand())); }
+        for( auto c : hi ){ b1.push_back(cols(c.expand())); } for( auto c : hi2 ){ b2.push_back(cols(c.expand())); }
+        std::sort(a1.begin(), a1.end()); std::sort(a2.begin(), a2.end()); std::sort(b1.begin(), b1.end()); std::sort(b2.begin(), b2.end());
+        if( a1 != a2 || b1 != b2 ){ ++bad; continue; }
+        for( block *h : {&lo, &hi} ){
+          const block exact(h->bytes());                                       // recomputed from the bytes
+          if( h->size() != exact.size() || h->summary().count != exact.size() || h->summary().min_cols > exact.summary().min_cols ){ ++bad; }
+          for( std::size_t c=0;c<exact.columns_seen();++c ){                   // never narrower than the truth
+            auto t = exact.column_range(c), g = h->column_range(c);
+            if( t && (!g || g->first > t->first || g->second < t->second) ){ ++bad; }
+          }
+          for( std::size_t i=0;i<h->size();++i ){ if( cols(h->row_at(i).expand()) != cols(exact.row_at(i).expand()) ){ ++bad; } }   // offsets are right
+          for( std::size_t i=1;i<h->sorted_rows();++i ){                       // the sorted part is still sorted
+            if( cols(h->row_at(i).expand()) < cols(h->row_at(i-1).expand()) ){ ++bad; }
+          }
+        }
+      }
+    }
+    block::auto_merge = false;
+    expect("split_sorted_column0 agrees with split_column", bad == 0); }
   // empty block
   { block e; expect("empty", e.empty() && e.expand().empty() && e.begin().operator!=(e.end()) == false); }
   if( bad ){ std::cerr << "block tests FAILED: " << bad << "\n"; return 1; }

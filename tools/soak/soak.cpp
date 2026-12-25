@@ -101,6 +101,9 @@ int main(int argc, char **argv){
           Row key = *it; row r; for( auto &b : key ){ r.push_back(lex::scalar(lex::raw(b))); }
           s[r] = nullptr; model.erase(it);
           log.push_back("delete w=" + std::to_string(key.size()));
+        }else if( what == 11 ){                                          // merge every leaf's tail into its sorted part
+          for( auto &kv : *store::root.m ){ if( kv.second && kv.second->is_leaf() ){ kv.second->leaf().merge(); } }
+          log.push_back("merge leaves");
         }else{                                                           // save and reload
           s.save(file); store::root.clear(); s.get(file); std::remove(file.c_str());
           log.push_back("save+reload");
