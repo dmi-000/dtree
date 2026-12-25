@@ -1535,8 +1535,12 @@ decoding arbitrary bytes asserts on a NUL and reads past the end of a short stri
 encoding and does the complement itself. Fuzzed with 400,000 random byte strings; every number the library writes
 (about 250,000, including the extremes) is accepted.
 
-**Not done (and why).** ABS is not flagged (its interval code has `assert(false)` paths on unbounded ranges; it needs
-its own argument and test). `hints()` (split boundaries) and `covered_columns()` (whole-leaf accept) ignore functions:
+**ABS (added later the same day).** `interval::absolute` replaces the old `abs` for the function: |x| falls then rises
+across 0, so a range with lo < 0 < hi answers [0, max(-lo, hi)]; same guards as `rounded` (unbounded, wrapped or non-number
+ends say nothing). Tested on every eighth for every pair and kind of ends, and in the mixed-ends test; the control (a
+zero-crossing answer without the negative side) fails. Split hints isolate +c and -c. `ABS(col) > c` now prunes.
+
+**Not done (and why).** `hints()` (split boundaries) and `covered_columns()` (whole-leaf accept) ignore functions:
 `FLOOR(x)==0` giving the split hint `0 <= x < 1` is a separate soundness argument.
 
 **Measured (`tools/bench/rounded.cpp`, 200,000 rows of numbers, 300 queries `FLOOR(col0) == k`, CPU time).**

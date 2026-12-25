@@ -555,8 +555,8 @@ inline static const std::map<std::string,functab_entry>functab={
           if( v.size()==0 ){
 	    return operand_t();
           }
-	  return operand_t::abs(v[0]);
-	 }, /*pure=*/true}},
+	  return operand_t::absolute(v[0]);
+	 }, /*pure=*/true, /*range_exact=*/true}},
        {"FLOOR",{[](const std::vector<operand_t> &v){
           if( v.size()!=1 ){ return operand_t(); }
           return operand_t::rounded(v[0],lex::to_integer::floor);
@@ -1294,10 +1294,14 @@ class optree:public BASE_T{
        const auto i=std::stoul(*call->branches[0].identifier);
        const double d=(double)(lex::number)cst->cachevalue->l().value();
        if( !std::isfinite(d) || std::fabs(d)>1e15 ){ return false; }
+       const bool symmetric = *call->identifier=="ABS";   // |x| = c holds at x = c and x = -c
        for( double p : {std::floor(d)-1,std::floor(d),std::floor(d)+1,std::floor(d)+2} ){
-         const lex::scalar v{lex::number(p)};
-         ret[i].insert({v,sign(-1)});
-         ret[i].insert({v,sign(1)});
+         for( double q : {p,-p} ){
+           if( q!=p && !symmetric ){ continue; }
+           const lex::scalar v{lex::number(q)};
+           ret[i].insert({v,sign(-1)});
+           ret[i].insert({v,sign(1)});
+         }
        }
      }catch( ... ){ return false; }
      return true;

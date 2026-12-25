@@ -3707,7 +3707,7 @@ using namespace lex::literals;
       auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
       auto fn  = [](const char *n, const qtl::expr &a){ return qtl::expr(qtl::operation(op::function, std::string(n)), {a}); };
       std::vector<qtl::expr> preds;
-      for( const char *f : {"FLOOR","CEIL","TRUNC","ROUND"} ){
+      for( const char *f : {"FLOOR","CEIL","TRUNC","ROUND","ABS"} ){
         for( double d : {0.0,1.0,2.0,-1.0,5.0,1e6} ){
           preds.push_back(bin(op::equal_to, fn(f,c0), lit(d)));
           preds.push_back(bin(op::less, fn(f,c0), lit(d)));

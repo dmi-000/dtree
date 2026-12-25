@@ -1331,6 +1331,22 @@ arcsinh((sqrt(x^2+1)/e)^x /Gamma[x])/(1/2+log sqrt(x^2+e^2)
       }
       assert( false );
     }
+    // |x| of a range: the closed range of |x| over the values in it, for a bounded range of numbers (the same guards as
+    // rounded(): the infinity point and null stay, a point that is not a number is unknown, a range with an unbounded,
+    // wrapped or non-number end says nothing). |x| falls then rises across 0: [lo,hi] with lo<0<hi is [0, max(-lo,hi)].
+    static basic_interval absolute(const basic_interval &a){
+      if( a.is_inf_point() || a.is_null() ){ return a; }
+      if( a.is_universal() || a.unbounded() || a.bipole() ){ return basic_interval(); }
+      const lex::number lo=(lex::number)a.l().value(), hi=(lex::number)a.u().value();
+      if( !lex::is_canonical_number(lo) || !lex::is_canonical_number(hi) ){ return a.is_point() ? basic_interval(nullptr) : basic_interval(); }
+      const lex::number zero(0);
+      auto neg=[](const lex::number &x){ lex::number::sem t=(lex::number::sem)x; t.s=-t.s; return lex::number(t); };
+      auto mk=[&](const lex::number &l,const lex::number &h){ return basic_interval(S(l),infi,S(h),supre); };
+      if( !(lo<zero) ){ return mk(lo,hi); }                    // 0 <= lo
+      if( !(zero<hi) ){ return mk(neg(hi),neg(lo)); }           // hi <= 0
+      const lex::number nl=neg(lo);
+      return mk(zero, nl<hi ? hi : nl);                         // lo < 0 < hi
+    }
     // floor/ceil/trunc/round of a range. They never decrease, so the answer is the closed range between the
     // function of the lower end and of the upper end (a closed end where the input's was open is a wider,
     // safe answer). A range with an unbounded end, one that wraps through infinity, or the universal
@@ -1670,6 +1686,26 @@ static void rounded_tests(){
       assert( !qtl::interval::rounded(qtl::interval(n1,qtl::infi,n2,qtl::supre),hw).is_universal() );
     }
   }
+  // |x|: the answer holds |x| for every eighth in the range, for every pair of ends and kinds of ends
+  {
+    long checked=0; int bad=0;
+    for( int a=-48; a<=48; ++a ){ for( int b=a; b<=48; ++b ){
+      for( qtl::lim L : {qtl::infi,qtl::supre} ){ for( qtl::lim U : {qtl::infi,qtl::supre} ){
+        if( a==b && !(L==qtl::infi && U==qtl::supre) ){ continue; }
+        const qtl::interval r(sc(a),L,sc(b),U), out=qtl::interval::absolute(r);
+        for( int k=a; k<=b; ++k ){
+          if( !r.contains(sc(k)) ){ continue; }
+          ++checked;
+          if( !out.contains(sc(std::abs(k))) ){ if( ++bad<4 ){ std::cerr << "absolute FAIL " << r << " -> " << out << " at " << k/8.0 << "\n"; } }
+        }
+      } }
+    } }
+    assert( bad==0 );
+    assert( qtl::interval::absolute(qtl::interval(lex::scalar(lex::string(std::string_view("abc"))))).is_null() );
+    assert( qtl::interval::absolute(qtl::interval(lex::scalar(lex::string(std::string_view("abc"))),qtl::infi,sc(8),qtl::supre)).is_universal() );
+    assert( qtl::interval::absolute(qtl::interval::infinity()).is_inf_point() );
+    std::cerr << "absolute tests PASSED (" << checked << " points)\n";
+  }
   // mixed ends: ends and points drawn from real numbers and from arbitrary bytes. For every NUMBER inside the range
   // (by bytes, as the store orders them) the answer must hold that number's own answer.
   {
@@ -1693,6 +1729,15 @@ static void rounded_tests(){
           if( !lex::is_canonical_number((lex::number)q) || !r.contains(q) ){ continue; }
           ++checks;
           if( !out.contains(lex::scalar(lex::integer_of((lex::number)q,hw))) ){ if( ++bad<4 ){ std::cerr << "rounded FAIL (mixed ends) " << r << " lost a number\n"; } }
+        }
+      }
+      { // and |x|
+        const auto out=qtl::interval::absolute(r);
+        for( auto const &q : pool ){
+          if( !lex::is_canonical_number((lex::number)q) || !r.contains(q) ){ continue; }
+          ++checks;
+          lex::number::sem t=(lex::number::sem)(lex::number)q; t.s=t.s<0?-t.s:t.s;
+          if( !out.contains(lex::scalar(lex::number(t))) ){ if( ++bad<4 ){ std::cerr << "absolute FAIL (mixed ends) " << r << " lost a number\n"; } }
         }
       }
     }
