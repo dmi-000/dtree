@@ -72,6 +72,13 @@ available later for joins with no usable key (hash or sort-merge on large inputs
   match prints only its own table's columns); `STRING_TO_NUMBER(s)` (a plain decimal number, else unknown).
   FULL JOIN is not done: its b-only rows need a's columns to be unknown in the middle of the concatenated row, and
   the select-list evaluation pads with the empty value, not unknown.
+- Table aliases (`FROM j1 x JOIN j1 y ON x.k == y.k`: a self join) and chains of any number of tables
+  (`a JOIN b ON .. LEFT JOIN c ON ..`, left to right). The executor now works on "wide rows": the columns of the
+  tables so far as intervals (a point, or the null interval where a column is missing), table by table at offsets;
+  so an unmatched LEFT JOIN row carries unknown columns through later joins. RIGHT JOIN stays two tables only.
+  Models for three tables in all three modes; controls: names of the third table shifted wrongly, LEFT only on the
+  first join, WHERE dropped. Cost of the wide rows: the plain hash join 200 x 100,000 went from 0.14 s to 0.30 s
+  (the other measurements are unchanged, identical answers).
 - Order of the rows in the answer is not promised (the hash path returns b's rows in store order; the others in query order).
 
 ### Later, if needed
