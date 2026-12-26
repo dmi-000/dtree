@@ -1707,8 +1707,8 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   }
 
 
-   static  path trace_path;
-   static  row trace_row;
+   inline static path trace_path;   // inline: a static data member that is odr-used (co_search_*, operator<<) needs a definition; g++ at -O0 links it, clang drops the unused callers
+   inline static row trace_row;
   #define BASE_T recursive_generator<qtl::row>
    class lval:public BASE_T {
      using base_t = BASE_T;
