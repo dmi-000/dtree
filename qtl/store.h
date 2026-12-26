@@ -3739,6 +3739,71 @@ using namespace lex::literals;
       std::cerr << "§45b rounding functions over mixed numbers and strings PASSED (" << preds.size() << " predicates, " << wanted << " rows wanted, " << pruned << " vertices pruned)\n";
     }
 
+    // §45c PACK and UNPACK are not range_exact: a comparison of a call over columns is U over a leaf's ranges, so no leaf is skipped
+    // because of it, and the answer must be the rows that satisfy it row by row. A STORED pack (a string scalar in column 0)
+    // compared with a constant pack is an ordinary scalar comparison, and does prune. Mixed numbers and strings, packs of one to
+    // three components, rows of different widths. (Control, done by hand: mark PACK range_exact and answer a range with the pack of
+    // the range's lower ends; this test then fails. See DESIGN_NOTES §52.)
+    {
+      using qtl::op;
+      qtl::test epl;
+      auto pack = [](std::vector<lex::scalar> parts){ lex::vector<lex::scalar> v(parts); return lex::scalar(std::string(v.view_())); };
+      std::mt19937_64 g(33);
+      std::vector<lex::scalar> pool;
+      for( int k=-3; k<=6; ++k ){ pool.push_back(lex::scalar(k)); }
+      for( double d : {0.5,-2.5,1e6,-1e6} ){ pool.push_back(lex::scalar(lex::number(d))); }
+      for( const char *t : {"","a","ab","b","zz","\x01","\x7e","\xff"} ){ pool.push_back(lex::scalar(std::string(t))); }
+      auto pick = [&]{ return pool[g()%pool.size()]; };
+      for( int k=0; k<500; ++k ){
+        const int shape = g()%6;
+        if( shape<3 ){ qtl::row r; for( int j=0;j<=shape;++j ){ r.push_back(pick()); } epl[qtl::row()] = r; }                            // 1..3 plain columns
+        else{ std::vector<lex::scalar> parts; for( int j=0, n=1+g()%3; j<n; ++j ){ parts.push_back(pick()); } epl[qtl::row()] = qtl::row{pack(parts), pick()}; }   // a stored pack, then a column
+      }
+      for( int a=-3; a<=6; ++a ){ for( int b=-3; b<=6; ++b ){ epl[qtl::row()] = qtl::row{lex::scalar(a), lex::scalar(b)}; epl[qtl::row()] = qtl::row{pack({lex::scalar(a),lex::scalar(b)}), lex::scalar(0)}; } }
+      auto col = [](const char *i){ return qtl::expr(op::column, std::string(i)); };
+      auto lit = [](const auto &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+      auto litp = [&](std::vector<lex::scalar> parts){ return qtl::expr(qtl::operation(op::lit, qtl::interval(pack(parts)))); };
+      auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+      auto call = [](const char *n, std::vector<qtl::expr> a){ return qtl::expr(qtl::operation(op::function, std::string(n)), a); };
+      std::vector<qtl::expr> preds, stored_preds;
+      for( int a : {-3,0,2,6} ){ for( int b : {-3,1,5} ){
+        auto k = call("PACK",{lit(a),lit(b)});
+        for( op o : {op::less, op::equal_to, op::greater, op::less_equal, op::greater_equal, op::not_equal_to} ){
+          preds.push_back(bin(o, call("PACK",{col("0"),col("1")}), k));
+          preds.push_back(bin(o, call("PACK",{col("1"),col("0")}), k));
+          stored_preds.push_back(bin(o, col("0"), litp({lex::scalar(a),lex::scalar(b)})));
+        }
+      } }
+      for( int k=-3; k<=6; k+=3 ){
+        preds.push_back(bin(op::equal_to, call("UNPACK",{call("PACK",{col("0"),col("1")}), lit(2)}), lit(k)));
+        preds.push_back(bin(op::equal_to, call("UNPACK",{col("0"), lit(1)}), lit(k)));                                  // a stored pack, first component
+        preds.push_back(bin(op::greater, call("UNPACK",{col("0"), lit(2)}), lit(k)));
+      }
+      preds.push_back(bin(op::logical_and, bin(op::greater, call("PACK",{col("0"),col("1")}), call("PACK",{lit(0),lit(0)})), bin(op::less, col("0"), lit(4))));
+      auto adm = [](const qtl::expr &e, const qtl::row &r){
+        std::vector<qtl::interval> ivv;
+        for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+        return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e).admits(qtl::intvec<lex::scalar>(ivv));
+      };
+      int f45c = 0; unsigned long pruned_stored = 0, wanted = 0, wanted_stored = 0;
+      for( int pass=0; pass<3; ++pass ){
+        for( int which=0; which<2; ++which ){
+          for( auto const &e : (which ? stored_preds : preds) ){
+            std::set<qtl::row> want, got;
+            for( auto r : epl.s[std::vector<lex::scalar>{}] ){ if( adm(e, r) == qtl::kleen::T ){ want.insert(r); } }
+            qtl::traversal_stats::reset();
+            for( auto r : epl.s[e] ){ got.insert(r); }
+            if( which ){ pruned_stored += qtl::traversal_stats::vertices_pruned; wanted_stored += want.size(); }else{ wanted += want.size(); }
+            if( got != want ){ ++f45c; std::cerr << "§45c FAIL pass " << pass << " " << e.stringify() << ": want " << want.size() << " rows, got " << got.size() << "\n"; }
+          }
+        }
+      }
+      assert(f45c == 0);
+      assert(wanted > 0 && wanted_stored > 0);   // the predicates select something
+      assert(pruned_stored > 0);                 // a stored pack against a constant pack prunes like any scalar
+      std::cerr << "§45c PACK/UNPACK over columns and stored packs PASSED (" << preds.size() << "+" << stored_preds.size() << " predicates, " << wanted << "+" << wanted_stored << " rows wanted, " << pruned_stored << " vertices pruned by the stored-pack comparisons)\n";
+    }
+
     // §46 a handle's prefix restricts it: queries (and so SQL FROM, and SQL
     // DELETE, which deletes what a query returns) must not see other prefixes.
     // Also checks insert and delete after adaptive splits.

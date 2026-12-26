@@ -641,6 +641,48 @@ inline static const std::map<std::string,functab_entry>functab={
           if( std::isnan(r) ){ return operand_t(nullptr); }
           return operand_t(lex::scalar(lex::number(r)));
        }, /*pure=*/true}},
+       // PACK(a, b, ...): one value holding the components in order. It is a string scalar whose content is lex::vector<lex::scalar>'s
+       // own framing (each component's encoding and its terminator), so it sorts like the components compared one after another (a
+       // shorter pack first when it is a prefix), equality is equality of the components, and it needs no new value kind. Costs one
+       // byte per component more than the same components as columns (DESIGN_NOTES §50, §51). At least one component; a component
+       // that is unknown, or the computed infinity (which would be packed as the empty value), makes the pack unknown. A range
+       // argument answers the universal range, which holds every pack (comparisons over columns never reach it: to_range_form
+       // replaces a call that is not range_exact by U). UNPACK(p, i): the i-th component (1 is the first), unknown when p is not
+       // the exact encoding of a pack (decoded and re-encoded bytes differ, which also rejects trailing bytes) or i is not a whole
+       // number in 1..the number of components. A range argument is the universal range. Neither is range_exact.
+       {"PACK",{[](const std::vector<operand_t> &v)->operand_t{
+          if( v.empty() ){ return operand_t(nullptr); }
+          std::vector<lex::scalar> parts; parts.reserve(v.size());
+          bool range=false;
+          for( auto const &x : v ){
+            if( x.is_null() || x.is_inf_point() ){ return operand_t(nullptr); }
+            if( !x.is_point() ){ range=true; continue; }
+            parts.push_back(x.l().value());
+          }
+          if( range ){ return operand_t(); }
+          lex::vector<lex::scalar> framed(parts);
+          return operand_t(lex::scalar(std::string(framed.view_())));
+       }, /*pure=*/true}},
+       {"UNPACK",{[](const std::vector<operand_t> &v)->operand_t{
+          if( v.size()!=2 ){ return operand_t(nullptr); }
+          if( v[0].is_null() || v[1].is_null() ){ return operand_t(nullptr); }
+          if( !v[0].is_point() || !v[1].is_point() ){ return operand_t(); }
+          const lex::number ni=(lex::number)v[1].l().value();
+          if( !lex::is_canonical_number(ni) ){ return operand_t(nullptr); }
+          const double di=(double)ni;
+          if( !(di>=1 && di<=1e9) || di!=std::floor(di) ){ return operand_t(nullptr); }
+          try{
+            const std::string content=(std::string)(lex::string)v[0].l().value();
+            auto read=lex::vector<lex::scalar>(lex::raw(content));
+            std::vector<lex::scalar> parts;
+            for( auto it=read.begin(); it!=read.end(); ++it ){ parts.push_back(lex::scalar(lex::string(*it))); }   // copies the bytes
+            lex::vector<lex::scalar> again(parts);
+            if( std::string(again.view_())!=content ){ return operand_t(nullptr); }
+            const std::size_t i=(std::size_t)di;
+            if( i>parts.size() ){ return operand_t(nullptr); }
+            return operand_t(parts[i-1]);
+          }catch( ... ){ return operand_t(nullptr); }
+       }, /*pure=*/true}},
        {"NUMERIC_TO_STRING",{[](const std::vector<operand_t> &v){
           std::stringstream s;
 	  int i=0;

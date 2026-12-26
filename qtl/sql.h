@@ -897,6 +897,86 @@ static void statement_tests(){
     };
     for( auto const &c : checks ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: POWER: " << c.first << "\n"; } }
   }
+  // PACK(a, b, ...) and UNPACK(p, i): a pack sorts like its components compared one after another, a shorter one first; a value that is
+  // not the exact encoding of a pack is unknown; so is a bad index; a range argument is the universal range (never reached through
+  // comparisons over columns: to_range_form makes the comparison U)
+  {
+    run({"INSERT INTO pk VALUES 1;"});
+    auto yes=[&](const std::string &w){ return count(run({"SELECT col1 FROM pk WHERE "+w+";"}),"\"\\x82\"_s,\n")==1; };
+    std::vector<std::pair<std::string,bool>> checks={
+      {"equal",yes("PACK(1,2) == PACK(1,2)")}, {"not equal",yes("PACK(1,2) != PACK(1,3)")},
+      {"second component decides",yes("PACK(1,2) < PACK(1,3)") && yes("PACK(1,3) > PACK(1,2)")},
+      {"first component decides",yes("PACK(1,9) < PACK(2,0)") && yes("PACK(2,0) > PACK(1,9)")},
+      {"numbers compare as numbers",yes("PACK(2,'a') < PACK(10,'a')") && yes("PACK(-3,'z') < PACK(2,'a')")},
+      {"a shorter pack first",yes("PACK(1) < PACK(1,0)") && yes("PACK(1,0) > PACK(1)") && yes("PACK(1) < PACK(1,'')")},
+      {"empty component",yes("PACK('a','') < PACK('a','b')") && yes("PACK('','z') < PACK('a')")},
+      {"strings",yes("PACK('ab','c') > PACK('a','zz')") && yes("PACK('a','b') < PACK('a','c')")},
+      {"unpack each",yes("UNPACK(PACK(7,'x'),1) == 7") && yes("UNPACK(PACK(7,'x'),2) == 'x'") && yes("UNPACK(PACK('a',2,3.5),3) == 3.5")},
+      {"unpack the empty component",yes("UNPACK(PACK('',5),1) == ''") && yes("UNPACK(PACK(5,''),2) == ''")},
+      {"a pack inside a pack keeps its grouping",yes("UNPACK(UNPACK(PACK(PACK(1,2),3),1),2) == 2") && yes("UNPACK(PACK(PACK(1,2),3),2) == 3")
+                                                    && yes("ISNULL(UNPACK(PACK(PACK(1,2),3),3))") && yes("PACK(PACK(1,2),3) != PACK(1,2,3)")},
+      {"index 0, past the end, fractional, negative, text: unknown",yes("ISNULL(UNPACK(PACK(7,8),0))") && yes("ISNULL(UNPACK(PACK(7,8),3))")
+                                                    && yes("ISNULL(UNPACK(PACK(7,8),1.5))") && yes("ISNULL(UNPACK(PACK(7,8),-1))") && yes("ISNULL(UNPACK(PACK(7,8),'a'))")},
+      {"a value that is not a pack is unknown",yes("ISNULL(UNPACK('abc',1))") && yes("ISNULL(UNPACK(5,1))") && yes("ISNULL(UNPACK('a',1))")},
+      {"the empty string is a pack of nothing: no component",yes("ISNULL(UNPACK('',1))")},
+      {"no components is unknown",yes("ISNULL(PACK())")},
+      {"an unknown component is unknown",yes("ISNULL(PACK(1,UNPACK('abc',1)))")},
+      {"a computed infinity is not packed",yes("ISNULL(PACK(1,1/0))")},
+      {"the stored empty value is a component",!yes("ISNULL(PACK(1,''))") && yes("PACK(1,'') < PACK(1,'a')")},
+    };
+    for( auto const &c : checks ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: PACK: " << c.first << "\n"; } }
+    // flat columns: the comparison of two packs is the lexicographic comparison of the columns, over a grid of rows
+    for( int a=0; a<=6; ++a ){ for( int b=0; b<=9; ++b ){ run({"INSERT INTO pf VALUES "+std::to_string(a)+","+std::to_string(b)+";"}); } }
+    auto rows=[&](const std::string &w){   // the result lines
+      int n=0; std::istringstream in(run({"SELECT col1, col2 FROM pf WHERE "+w+";"}));
+      for( std::string l; std::getline(in,l); ){ if( !l.empty() && l[0]=='"' && l.find("_s,")!=std::string::npos ){ ++n; } }   // a result line starts with a value; the echo of WHERE does not
+      return n;
+    };
+    int bad=0;
+    for( int a=0; a<=6; ++a ){ for( int b : {0,5,9} ){
+      const std::string k="PACK("+std::to_string(a)+","+std::to_string(b)+")";
+      int lt=0, eq=0, gt=0; for( int x=0; x<=6; ++x ){ for( int y=0; y<=9; ++y ){ if( x<a || (x==a && y<b) ){ ++lt; } else if( x==a && y==b ){ ++eq; } else { ++gt; } } }
+      if( rows("PACK(col1,col2) < "+k)!=lt || rows("PACK(col1,col2) == "+k)!=eq || rows("PACK(col1,col2) > "+k)!=gt ){ ++bad; }
+    } }
+    if( bad ){ ++failures; std::cerr << "statement test FAIL: PACK over columns differs from the lexicographic model in " << bad << " cases\n"; }
+  }
+  // UNPACK on arbitrary bytes: never a throw or an abort; whatever it accepts is the exact encoding of a pack (every component, packed
+  // again, gives back the same bytes). Random bytes heavy in NUL, \x01, \x7d and \x7e, valid packs cut short, and valid packs with
+  // bytes added after the last terminator.
+  {
+    using F = qtl::operation<>;
+    auto fn=[&](const char *n,const std::vector<qtl::interval> &a){ return F::functab.at(n).fn(a); };
+    std::mt19937_64 g(5150);
+    auto text=[&](const std::string &b){ return qtl::interval(lex::scalar(b)); };
+    long accepted=0, tried=0, bad=0;
+    auto check=[&](const std::string &content){
+      ++tried;
+      std::vector<qtl::interval> parts;
+      for( int i=1; i<=64; ++i ){
+        qtl::interval r=fn("UNPACK",{text(content),qtl::interval(lex::scalar(i))});
+        if( r.is_null() ){ break; }
+        parts.push_back(r);
+      }
+      if( parts.empty() ){ return; }
+      ++accepted;
+      qtl::interval again=fn("PACK",parts);
+      if( again.is_null() || !again.is_point() || (std::string)(lex::string)again.l().value()!=content ){ ++bad; }
+    };
+    try{
+      auto rnd=[&](std::size_t n){ std::string t(n,'\0'); for( char &c : t ){ const int m=g()%6; c = m==0?'\0':m==1?'\x01':m==2?'\x7e':m==3?'\x7d':(char)(g()%256); } return t; };
+      for( int t=0; t<60000; ++t ){ check(rnd(g()%14)); }
+      for( int t=0; t<20000; ++t ){
+        std::vector<qtl::interval> parts; for( int j=0, n=1+g()%3; j<n; ++j ){ parts.push_back(g()%2 ? qtl::interval(lex::scalar((int)(g()%50)-5)) : qtl::interval(lex::scalar(rnd(g()%4)))); }
+        qtl::interval p=fn("PACK",parts);
+        const std::string content=(std::string)(lex::string)p.l().value();
+        check(content);                                                                   // a valid pack: must be accepted
+        if( content.size()>1 ){ check(content.substr(0,1+g()%(content.size()-1))); }    // cut short
+        check(content+rnd(1+g()%3));                                                      // bytes after the last terminator
+      }
+    }catch( ... ){ ++bad; std::cerr << "statement test FAIL: UNPACK threw on arbitrary bytes\n"; }
+    if( bad || accepted<20000 ){ ++failures; std::cerr << "statement test FAIL: UNPACK on arbitrary bytes: " << bad << " accepted values that are not a pack's exact encoding; accepted " << accepted << " of " << tried << "\n"; }
+    else{ std::cerr << "UNPACK on arbitrary bytes: " << tried << " strings, " << accepted << " accepted, every one the exact encoding of its components\n"; }
+  }
   // DATE, DATE_TO_DAYS, DAYS_TO_DATE: dates are ISO 8601 strings; a value that is not one is unknown
   {
     run({"INSERT INTO dt VALUES '2026-12-24';","INSERT INTO dt VALUES '2026-12-25';","INSERT INTO dt VALUES '2027-01-01T04:00:00';",

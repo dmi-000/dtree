@@ -1632,6 +1632,14 @@ carries "this query wants these statistics of this column, read as numbers", and
 projective infinity unless `x` contains 0, and `0/0` the universal range, so `AVG = SUM / COUNT` needs no special case, and neither do
 variance or standard deviation. `COUNT` of nothing is 0 and `SUM` of nothing is 0 (what `0/0` presumes). Suggested, not decided:
 `MIN`/`MAX` of nothing is the universal range too, and `ISNULL` is true for it (today it is true for a missing value only).
+**Superseded 2026-12-26 (owner's proposal, which I think is better):** `MIN` of nothing is `(∞,-)` and `MAX` of nothing is `(∞,+)`, the
+two ends of the order (the boundary just below and just above the projective infinity). They are the identities of min and max, so
+the aggregates merge: an empty leaf contributes the identity and `MIN(A∪B) = MIN(MIN A, MIN B)` holds with no special case for empty
+leaves (a universal answer would poison every merge). Unlike the overflow codes of §49 they are above/below EVERY value including
+strings (`\xff\xff\xff\xff` sorts above the positive overflow code). Consequences: `MIN(empty) > 5` is true and `MAX(empty) > 5`
+false (vacuous truth, where SQL has NULL); `ISNULL` is false, and `COUNT` tells whether there was anything; `AVG` of nothing stays 0/0.
+Open: how an end-of-order boundary is carried as a value (a boundary is not a point), and what storing or printing it gives (the
+`MAX` one would be the stored empty value, the lowest; the `MIN` one has no stored form). To be tested before it is built.
 Still open: the SQL syntax (`SELECT AVG(col) ...`, `GROUP BY`).
 
 ## 49. Storing infinity: which one to use (owner, 2026-12-26; checked by running it)
@@ -1703,3 +1711,35 @@ and the 9,174 wider-hull packs show H's membership tests are exercised both ways
 
 Not covered: nested packs, hash-join/GROUP BY use, the select-list rewrite, `UNPACK` on flattened columns (needs the start column known
 from the query), pack of ranges whose component encodings are prefixes of each other beyond the specials the pool holds.
+
+## 53. Ideas noted, not built (2026-12-26)
+
+**A range enclosure for NUMERIC_TO_STRING (the owner's idea).** Where the text order follows the number order (same sign, same number of
+integer digits, plain notation: `decimal_text` switches to d.ddde±n at about 1e34 and 1e-7), the texts of all numbers in a range lie
+between the endpoint texts, so the answer can be the string range [text(lo), text(hi)] (any string between two strings shares their
+common prefix); for negatives the common `-` leaves the rest of the strings in their own order, so the range is "-"+text(smaller
+magnitude) to "-"+text(larger magnitude). A range across digit counts or zero splits into such pieces and answers the hull; a piece in
+exponent form or an end that is not a canonical number answers universal. It would let `NUMERIC_TO_STRING(col) == '1234'` skip leaves.
+Conflict: today a range argument returns ONE string describing the range (`1 <= x::x < 3`, the print path, sql.h wraps result columns in
+it), which is why the function is not range_exact; the enclosure would replace that, or the print path needs its own name. Test, when
+built: ranges with ends in eighths from -6 to 6 and across 9/10 and 99/100, against the text of every point inside, with a too-narrow
+control that must fail.
+
+**Hints to `stringify()` for the preferred form of output.** `tree::stringify()` takes no arguments and the leaf printer sees only the
+bytes of a literal, which it prints as encoded bytes (`"\x8c"_s`). A canonical-number literal could be printed as its decimal text
+(parsing it back gives the same bytes), but a string that happens to be a canonical number (`'a'`) would print as a number. Either a
+stream flag in `ios_base::fmtflags` (global) or a hint argument per column or subtree (number, string, date, pack), inferred from the
+expression (a literal under `+`, `ROUND`, `POWER` is a number; under `DATE`, a string). Defaults unchanged, so existing tests that compare
+`stringify` output need no new expected strings unless a caller asks. NUMERIC_TO_STRING would then be, in effect, a hint to the printer.
+Not tested.
+
+**Ranges outside the evaluator (potential, nothing requested).** Ranges already live in the engine beyond the evaluator: each leaf's
+`block_summary` ranges, a query's path ranges as the cache's keys, the band join's pre-split ranges. First-class range VALUES would
+serve: interval-valued attributes (bookings, validity periods, address ranges, version ranges, genomic spans) with overlap and
+containment queries; uncertain values (the universal range as "unknown", consistent with AVG of nothing); aggregate results (MIN/MAX,
+the column's range, the hull of a pack's components); and a bounds calculator (`1/(x::x)`, `FLOOR(x::x)`; the `interval` operator and
+the range printing of NUMERIC_TO_STRING suggest this works in expression tests, not checked through SQL). There is no way today to take
+a range apart (`LOWER`/`UPPER` and an open/closed reader would be two functions, never range_exact). Design point: scalars are totally
+ordered and ranges are not, so a stored range would be a tuple (pack of lo, hi, flags) whose sort order is only an index key; overlap
+and containment would prune through per-leaf aggregates (the largest upper end per leaf, §48), not through the sort. Not built; no
+requirement yet.
