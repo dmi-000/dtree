@@ -1652,3 +1652,21 @@ So tell users:
   of EVALUATION. Stored values are bytes with a total order.
 Possible convenience, not built: an `inf` / `-inf` literal in SQL (the number recogniser refuses a literal beyond the range today).
 
+## 50. PACK: the spike (2026-12-26; tools/spikes/pack_spike.cpp)
+
+Question: can a pack of scalars be one scalar whose byte order is the lexicographic order of its components? Design tried: the
+pack's content is `lex::vector<lex::scalar>`'s own framing (each component's encoding followed by its terminator); that content is
+the CONTENT of a string scalar (`lex::scalar(std::string(content))`), so the library's string escaping makes it safe inside a column.
+Results (all hold): (A) the wrapped value's byte order equals the lexicographic order of the components on 300,000 pairs (45,524
+equal; 160,623 where one is a prefix of the other; components include numbers, strings with NUL, \x01, \x7e, \x7d, \xff, the empty
+string and the column terminator itself as content); (B) the engine's own `<`, `>`, `==` on two such scalars agree; (C) all
+100,000 packs unpack, through the library's reader, to the same components; (E) 3,000 packs stored as one column of rows in a block
+sort in component order after merge; (D) the library's reader took 300,000 arbitrary byte strings (NUL, \x01, \x7e, \x7d heavy)
+without a throw or abort. D is a random sample, not a proof. So the principle "a packed value is an ordinary scalar" holds: order,
+equality, hashing and storage fall out with no special case.
+Two traps found on the way (both mine): `lex::vector<lex::scalar> v{lex::raw(x)}` picks the initializer_list constructor and builds a
+vector of ONE element; `T v(U(x))` is a function declaration (most vexing parse). Use `auto v = lex::vector<lex::scalar>(lex::raw(x));`.
+Next: `PACK(a, b, ...)` / `UNPACK(p, i)` in functab (a non-pack is unknown), the range version (the enclosure
+[pack(lows), pack(highs)], exact when all but the last component are points) with the usual random-range soundness test, then
+multi-column hash-join keys, `GROUP BY` and `DISTINCT`.
+
