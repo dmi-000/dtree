@@ -1670,3 +1670,36 @@ Next: `PACK(a, b, ...)` / `UNPACK(p, i)` in functab (a non-pack is unknown), the
 [pack(lows), pack(highs)], exact when all but the last component are points) with the usual random-range soundness test, then
 multi-column hash-join keys, `GROUP BY` and `DISTINCT`.
 
+
+## 51. PACK: framing cost, flattening, the hull (2026-12-26; tools/spikes/pack_overhead.cpp, pack_flatten_spike.cpp)
+
+**Cost of the wrapper (§50).** The wrapped scalar is the vector framing plus ONE byte per NUL byte in the content: each inner terminator
+`\0\x7e` has one NUL, which the outer string escapes. Measured over 20,000 random packs per kind: +2 B for 2 components, +3 B for 3
+(+10% to +29%, 12-16% for realistic words/numbers/dates); random bytes add only +0.06 B. The vector framing itself equals the same
+components as separate columns (each carries the same 2-byte terminator), so the wrapper is the only extra.
+**Why no untagged framing avoids it for a dynamic pack:** the bytes `e1 T1 e2 T1 T2` (one pack) and `e1 T1 e2 T1` (two columns) differ
+only at the end, so a reader that finds a column's end without a type cannot tell them apart; the terminator must start with NUL (to sort
+a shorter value first), so a nested NUL is escaped. Free nesting exists only with a static type (`lex::tuple`, the scalar/row/leaf depths
+in block.h). Writer knowledge is not enough; the reader of a stored column would need it.
+
+**Flattening and non-flattening (spike F).** One pack value, two ways to store it: as adjacent columns (flat) or as one wrapped scalar.
+Rows stored both ways in real blocks, with an id column after the pack, sort the same in 20 of 20 runs of 600 rows for fixed arity 1, 2
+and 3, and in 0 of 20 runs when the arity varies from 0 to 3 (the following column leaks into the comparison when the arity varies; a
+nested pack also loses its grouping when flattened). Each stored form also sorted as its own model said. So: flatten is correct for a
+fixed arity; wrap is needed for nesting and for a variable arity.
+
+**The evaluator takes the wrapped form (source reading, not a measured spike).** The expression value type is `qtl::interval` (a
+`basic_interval<lex::number>`), and every function is `std::function<operand_t(const std::vector<operand_t>&)>` in `functab`. A row-valued
+pack would be a new value kind through `operation<V>`, `interval`, the range code and `store.h` §45. A wrapped pack is an interval of
+string scalars: no new kind. So the wrapped scalar is the VALUE inside the evaluator, and flattening belongs at the boundary that stores
+or returns it (a `PACK(...)` item of a select list expanding to its arguments syntactically, `UNPACK` over a stored wrapped column).
+This sharpens the earlier idea of a row-valued pack: that is the right concept for storage, the wrapper is the right one for evaluation.
+
+**The hull (spike H).** Over 2,000 random component-range boxes (1,061 with every component but the last a point), 120,000 random packs:
+packs inside the box but outside `[pack(lows), pack(highs)]`: 0 (sound). Packs inside the hull but outside the box: 9,174, none of them in
+boxes whose prefix components are points (exact there). A pool with duplicate values broke my first exactness count (a test bug: the
+box test must compare encoded values, not indices); fixed before the numbers above. Controls: the variable-arity runs show F can fail,
+and the 9,174 wider-hull packs show H's membership tests are exercised both ways.
+
+Not covered: nested packs, hash-join/GROUP BY use, the select-list rewrite, `UNPACK` on flattened columns (needs the start column known
+from the query), pack of ranges whose component encodings are prefixes of each other beyond the specials the pool holds.
