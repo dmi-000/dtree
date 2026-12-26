@@ -1336,11 +1336,21 @@ arcsinh((sqrt(x^2+1)/e)^x /Gamma[x])/(1/2+log sqrt(x^2+e^2)
     // wrapped or non-number end says nothing). |x| falls then rises across 0: [lo,hi] with lo<0<hi is [0, max(-lo,hi)].
     static basic_interval absolute(const basic_interval &a){
       if( a.is_inf_point() || a.is_null() ){ return a; }
-      if( a.is_universal() || a.unbounded() || a.bipole() ){ return basic_interval(); }
-      const lex::number lo=(lex::number)a.l().value(), hi=(lex::number)a.u().value();
-      if( !lex::is_canonical_number(lo) || !lex::is_canonical_number(hi) ){ return a.is_point() ? basic_interval(nullptr) : basic_interval(); }
+      if( a.is_universal() ){ return basic_interval(); }
       const lex::number zero(0);
       auto neg=[](const lex::number &x){ lex::number::sem t=(lex::number::sem)x; t.s=-t.s; return lex::number(t); };
+      if( a.unbounded() ){                                       // one end unbounded: |x| is then unbounded above, from a least value
+        const bool lower_open = a.l().value().empty(), upper_open = a.u().value().empty();
+        if( lower_open && upper_open ){ return basic_interval(); }
+        const lex::number v=(lex::number)(lower_open ? a.u().value() : a.l().value());   // the bounded end
+        if( !lex::is_canonical_number(v) ){ return basic_interval(); }
+        const lex::number least = lower_open ? (zero<v ? zero : neg(v))   // (-inf, v]: 0 if v > 0, else |v|
+                                             : (v<zero ? zero : v);       // [v, +inf): 0 if v < 0, else v
+        return basic_interval(b_t(S(least),infi), b_t());
+      }
+      if( a.bipole() ){ return basic_interval(); }
+      const lex::number lo=(lex::number)a.l().value(), hi=(lex::number)a.u().value();
+      if( !lex::is_canonical_number(lo) || !lex::is_canonical_number(hi) ){ return a.is_point() ? basic_interval(nullptr) : basic_interval(); }
       auto mk=[&](const lex::number &l,const lex::number &h){ return basic_interval(S(l),infi,S(h),supre); };
       if( !(lo<zero) ){ return mk(lo,hi); }                    // 0 <= lo
       if( !(zero<hi) ){ return mk(neg(hi),neg(lo)); }           // hi <= 0
@@ -1349,11 +1359,20 @@ arcsinh((sqrt(x^2+1)/e)^x /Gamma[x])/(1/2+log sqrt(x^2+e^2)
     }
     // floor/ceil/trunc/round of a range. They never decrease, so the answer is the closed range between the
     // function of the lower end and of the upper end (a closed end where the input's was open is a wider,
-    // safe answer). A range with an unbounded end, one that wraps through infinity, or the universal
-    // range is answered with the universal range; the infinity point and a null stay as they are.
+    // safe answer). A range with ONE unbounded end keeps it (x > 5 gives f(5) <= y); the universal range, one with both ends
+    // unbounded and one that wraps through infinity are answered with the universal range; the infinity point and a null stay.
     static basic_interval rounded(const basic_interval &a, lex::to_integer how){
       if( a.is_inf_point() || a.is_null() ){ return a; }
-      if( a.is_universal() || a.unbounded() || a.bipole() ){ return basic_interval(); }
+      if( a.is_universal() ){ return basic_interval(); }
+      if( a.unbounded() ){                                       // one end unbounded: it stays unbounded, the other goes through f
+        const bool lower_open = a.l().value().empty(), upper_open = a.u().value().empty();
+        if( lower_open && upper_open ){ return basic_interval(); }
+        const lex::number v=(lex::number)(lower_open ? a.u().value() : a.l().value());   // the bounded end
+        if( !lex::is_canonical_number(v) ){ return basic_interval(); }
+        const S fv=S(lex::integer_of(v,how));
+        return lower_open ? basic_interval(b_t(), b_t(fv,supre)) : basic_interval(b_t(fv,infi), b_t());
+      }
+      if( a.bipole() ){ return basic_interval(); }
       // a value that is not a number (a string) has no integer part: unknown for a point, and a range with such
       // an end says nothing (byte order is numeric order only among numbers). A string inside a range of numbers
       // is unknown when evaluated alone, which a verdict of F never has to account for.
@@ -1705,6 +1724,55 @@ static void rounded_tests(){
     assert( qtl::interval::absolute(qtl::interval(lex::scalar(lex::string(std::string_view("abc"))),qtl::infi,sc(8),qtl::supre)).is_universal() );
     assert( qtl::interval::absolute(qtl::interval::infinity()).is_inf_point() );
     std::cerr << "absolute tests PASSED (" << checked << " points)\n";
+  }
+  // one end unbounded: the answer keeps the unbounded end and holds f(x) for every x in the range (checked on eighths and on huge numbers)
+  {
+    long checked=0; int bad=0;
+    using bnd=qtl::boundary<lex::scalar>;
+    std::vector<lex::number> pts;
+    for( int k=-480; k<=480; ++k ){ pts.push_back(lex::number(k/8.0)); }
+    for( const char *e : {"1e10","1e100","1e300","1e1000","1e6000","-1e10","-1e100","-1e300","-1e1000","-1e6000","1e-300","-1e-300"} ){ pts.push_back(lex::number(e)); }
+    const lex::number zero(0);
+    auto sgn_neg=[&](const lex::number &x){ lex::number::sem t=(lex::number::sem)x; t.s=-t.s; return lex::number(t); };
+    auto apply=[&](const lex::number &x,int fn){ // fn: 0..3 rounding modes, 4 abs
+      if( fn==4 ){ return x<zero ? sgn_neg(x) : x; }
+      return lex::integer_of(x,how[fn]); };
+    for( int a=-48; a<=48; ++a ){
+      for( qtl::lim L : {qtl::infi,qtl::supre} ){
+        const lex::number lo(a/8.0);
+        for( bool upper_open : {true,false} ){                              // [a, +unbounded)  or  (-unbounded, a]
+          const qtl::interval r = upper_open ? qtl::interval(bnd(sc(a),L), bnd()) : qtl::interval(bnd(), bnd(sc(a),L==qtl::infi?qtl::supre:qtl::infi));
+          for( int fn=0; fn<5; ++fn ){
+            const qtl::interval out = fn==4 ? qtl::interval::absolute(r) : qtl::interval::rounded(r,how[fn]);
+            if( upper_open ){ assert( out.u().value().empty() && !out.l().value().empty() ); }      // still unbounded above, bounded below
+            else if( fn<4 ){ assert( out.l().value().empty() && !out.u().value().empty() ); }       // (monotone) still unbounded below
+            else{ assert( out.u().value().empty() ); }                                               // |x| of a left ray is unbounded above
+            const lex::number least = upper_open ? lo : lo;                                           // the bounded end's value
+            for( auto const &p : pts ){
+              const bool in = upper_open ? (L==qtl::infi ? !(p<lo) : lo<p) : (L==qtl::infi ? !(lo<p) : p<lo);  // (the left ray's closed end is the larger boundary)
+              (void)least;
+              if( !in ){ continue; }
+              ++checked;
+              const lex::number y=apply(p,fn);
+              // membership of y in out, by hand
+              const lex::number ol=(lex::number)out.l().value(), ou=(lex::number)out.u().value();
+              bool ok;
+              if( !out.l().value().empty() && out.u().value().empty() ){ ok = !(y<ol); }                  // [ol, +unbounded)
+              else if( out.l().value().empty() && !out.u().value().empty() ){ ok = !(ou<y); }            // (-unbounded, ou]
+              else{ ok = true; }
+              if( !ok ){ if( ++bad<5 ){ std::cerr << "one-sided FAIL fn " << fn << " range " << r << " -> " << out << " at " << p << "\n"; } }
+            }
+          }
+        }
+      }
+    }
+    // a bounded end that is not a number says nothing; the universal range and the two-ended unbounded range stay universal
+    { const lex::scalar str(lex::string(std::string_view("abc")));
+      assert( qtl::interval::rounded(qtl::interval(bnd(str,qtl::infi),bnd()),to_integer::floor).is_universal() );
+      assert( qtl::interval::absolute(qtl::interval(bnd(),bnd(str,qtl::supre))).is_universal() );
+      assert( qtl::interval::rounded(qtl::interval(),to_integer::ceil).is_universal() ); }
+    assert( bad==0 && checked>100000 );
+    std::cerr << "one-sided range tests PASSED (" << checked << " points)\n";
   }
   // mixed ends: ends and points drawn from real numbers and from arbitrary bytes. For every NUMBER inside the range
   // (by bytes, as the store orders them) the answer must hold that number's own answer.

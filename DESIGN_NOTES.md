@@ -1584,3 +1584,16 @@ before, 0.24-0.28 ms after). Tests: the block model test now requires column 0 t
 inherited range and with the tail left out; the second also loses rows in store 46, which is what too-narrow ranges do);
 store 55 asserts a one-column prefix evaluates 0 rows once learned.
 
+## 46. One-sided ranges through the monotone functions (2026-12-25)
+
+`FLOOR(x::x > 5)` answered "anything" (the universal range), which is safe but gives pruning nothing when a leaf's path range
+is a ray. Now a range with ONE unbounded end keeps it: the functions never decrease, so `x >= v` gives `f(x) >= f(v)` (a ray
+`[f(v), +unbounded)`), and `x <= v` gives `(-unbounded, f(v)]`. ABS of a ray is unbounded above, from `0` if the ray reaches
+across zero and from `|v|` otherwise (`[v,+inf)`: 0 if v<0, else v; `(-inf,v]`: 0 if v>0, else -v). A bounded end that is not a
+number, both ends unbounded, a range that wraps through infinity, and the universal range still answer universal. Tests: every
+ray with a bounded end of -6..6 by eighths, open and closed, on both sides, for the five functions, against 943,810 points
+(eighths and huge numbers up to 1e6000); the answer must stay one-sided and hold f(p); controls (the bounded end rounded the
+wrong way, ABS starting at |v| when v < 0) fail. (A control that makes the answer too WIDE does not fail, correctly.)
+Benchmark (rounded.cpp): rows evaluated 2,172,996 -> 2,108,918, same answers; vertices pruned halves (parents pruned instead of
+children, so the count of pruned vertices is not a measure of work).
+
