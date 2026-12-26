@@ -1607,3 +1607,30 @@ exponent (std::pow gives NaN; the explicit test is documentation), and for a ran
 the projective infinity (as 1/0 is). Not range_exact: not monotone in either argument over its whole domain. An exact integer power
 (digit-string arithmetic) and interval versions for the monotone cases (x^n for n even, x >= 0) are possible later.
 
+## 48. Aggregates: summaries as a cache that queries ask for (design, 2026-12-26; nothing built yet)
+
+**Two kinds of per-node summary.** Smallest and largest do not depend on what the bytes mean (byte order is value order by design);
+they are kept for every leaf and are always valid. Count, sum, average and variance depend on the interpretation, and a query that
+asks for one asserts that the column's values are numbers (or whatever the statistic needs). If they are not, the answer is the
+program's undefined behaviour, as multiplying bytes that are not numbers is.
+
+**The query is the hint.** Split hints already work this way (a query says which boundaries are worth keeping). The same mechanism
+carries "this query wants these statistics of this column, read as numbers", and the engine keeps them per node as a cache.
+- Cache key: (column, interpretation, statistic). A sum computed under "numbers" must never answer a query that reads the column
+  another way.
+- Statistics are mergeable: count, mean and the sum of squared deviations (Chan's combination), not a raw sum of squares, which
+  loses precision by cancellation. An interior node keeps the combination of its children, so a query whose region a subtree covers
+  entirely is answered without visiting its leaves (the whole-leaf shortcut, one level up; `leaves_accepted` today).
+- Rows without the column are skipped (as for smallest and largest). A stored empty value is counted if it matches the query (owner).
+- Writes drop a leaf's cached statistics; the next query that wants them recomputes them. Incremental maintenance is a later step.
+  The summaries are in memory only (block_summary is not saved).
+- Reading writes nothing: a read-only mapped store cannot fill the cache, so it records what it would have kept (as `learned_split`
+  does for splits).
+- Open (owner): is a sum exact decimal arithmetic or double?
+
+**Empty sets (owner, 2026-12-26).** `AVG` over no rows is `0/0`, which is unknown: the engine's arithmetic already makes `x/0` the
+projective infinity unless `x` contains 0, and `0/0` the universal range, so `AVG = SUM / COUNT` needs no special case, and neither do
+variance or standard deviation. `COUNT` of nothing is 0 and `SUM` of nothing is 0 (what `0/0` presumes). Suggested, not decided:
+`MIN`/`MAX` of nothing is the universal range too, and `ISNULL` is true for it (today it is true for a missing value only).
+Still open: the SQL syntax (`SELECT AVG(col) ...`, `GROUP BY`).
+

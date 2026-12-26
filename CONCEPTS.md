@@ -565,3 +565,19 @@ AFL_NO_ARITH=1 AFL_EXIT_WHEN_DONE=1 /usr/local/bin/afl/afl-fuzz  -i- -x fuzz/???
 # may run for several weeks
 ```
 
+## The engine as a machine for bytes (owner's framing, 2026-12-26)
+
+The storage and retrieval engine is meant to be read like a CPU that provides fundamental operations on bytes: an ordered store of
+framed rows, byte order, byte ranges, pruning by ranges, splitting, merging, hashing by bytes. What the bytes mean is up to whoever
+writes a program for it. They can build tags (`PACK(tag, value)` is the primitive), determine use by context, or choose another
+convention from the operations given. Numbers and strings have order-preserving encodings, like a CPU's integer and float formats,
+but carry no tags. SQL, the functions (`FLOOR`, `DATE`, `POWER`), joins and the conventions on top (ISO 8601 dates, a NULL sentinel)
+are programs on this machine. A program that applies an operation to bytes that do not mean what the operation assumes gets an
+undefined result, as `ADD` on the wrong operand would.
+
+One place where the machine does more than a CPU does: it keeps derived summaries over many values (a leaf's smallest and
+largest bytes) and uses them to skip work, like a cache. A summary must never change a program's result. Smallest and largest are
+interpretation-free (byte order is value order by design), so they are always valid. A function that reads a byte range as a numeric
+range (`range_exact` functions) assumes the bytes are numbers. That assumption is either checked by the engine (a non-number is
+unknown: `is_canonical_number`, the default) or promised by the program (a column declared numeric: a possible optimisation).
+
