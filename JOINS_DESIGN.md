@@ -80,6 +80,12 @@ available later for joins with no usable key (hash or sort-merge on large inputs
   Models for three tables in all three modes; controls: names of the third table shifted wrongly, LEFT only on the
   first join, WHERE dropped. Cost of the wide rows: the plain hash join 200 x 100,000 went from 0.14 s to 0.30 s
   (the other measurements are unchanged, identical answers).
+- RIGHT JOIN in a chain (2026-12-25): with wide rows a RIGHT JOIN needs no exchange of tables. It keeps the rows of its table that
+  no wide row matched, with every earlier column unknown, and drops the earlier rows that matched nothing; FULL is both, LEFT keeps
+  the earlier unmatched rows only. All four types run left to right as written, so `SELECT *` prints the tables as written without
+  special handling. Tested: every pair of types on the two joins of a chain of three (16), two shapes of ON (one reads the first
+  table from the third join, so a missing first row makes it unknown), three execution modes, against a nested-loop model;
+  controls (RIGHT also keeps unmatched left rows; RIGHT forgets the unmatched right rows) fail.
 - Order of the rows in the answer is not promised (the hash path returns b's rows in store order; the others in query order).
 
 ### Later, if needed

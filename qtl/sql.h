@@ -420,11 +420,9 @@ static auto const select_join_clause=
          struct tab_t { std::string table, alias; int side=0; std::optional<qtl::expr> on; };   // side: 0 inner, 1 left
          std::vector<tab_t> tabs;                                                                // as written; side: 0 inner, 1 left, 2 right, 3 full
          tabs.push_back({at_c<1>(at), at_c<2>(at) ? *at_c<2>(at) : at_c<1>(at), 0, std::nullopt});
-         bool right=false;
          for( auto const &g : at_c<3>(at) ){
            tab_t t; t.table=at_c<3>(g); t.alias=at_c<4>(g) ? *at_c<4>(g) : t.table; t.on=at_c<5>(g);
            t.side = at_c<0>(g) ? 1 : at_c<1>(g) ? 2 : at_c<2>(g) ? 3 : 0;
-           if( t.side==2 ){ right=true; }
            tabs.push_back(t);
          }
          auto &wh=at_c<4>(at);
@@ -437,12 +435,10 @@ static auto const select_join_clause=
                      << "\nON " << tabs[k].on->stringify() << "\n";
          }
          if( wh ){ std::cout << "WHERE " << wh->stringify() << '\n'; }
-         if( right && tabs.size()!=2 ){ std::cout << "error: RIGHT JOIN is supported between two tables only\n"; return; }
 
-         // executor order: as written, except a RIGHT JOIN, which exchanges its two tables and runs as LEFT JOIN
-         const bool swapped=right;
+         // executed as written, left to right (a RIGHT JOIN keeps the rows of its table that nothing matched, with the
+         // earlier columns unknown, and drops the earlier rows that matched nothing)
          std::vector<tab_t> ex=tabs;
-         if( swapped ){ std::swap(ex[0].table,ex[1].table); std::swap(ex[0].alias,ex[1].alias); ex[1].side=1; }
 
          auto column_of=[](const qtl::row &r,int k)->const lex::scalar *{
            int i=0; for( auto const &c : r ){ if( i++==k ){ return &c; } } return nullptr;
@@ -561,7 +557,7 @@ static auto const select_join_clause=
                wide_t c=w; while( (int)c.size()<W ){ c.push_back(qtl::interval(nullptr)); }
                for( auto const &x : r2 ){ c.push_back(qtl::interval(x)); }
                if( !holds(on,c) ){ return; }
-               matched=true; if( ex[k].side==3 ){ used.insert(r2); }
+               matched=true; if( ex[k].side>=2 ){ used.insert(r2); }
                next.push_back(std::move(c));
              };
              if( pa>=0 ){
@@ -586,7 +582,7 @@ static auto const select_join_clause=
              }
              if( !matched && (ex[k].side==1 || ex[k].side==3) ){ next.push_back(w); }
            }
-           if( ex[k].side==3 ){                // rows of this table no wide row matched: the earlier columns are unknown
+           if( ex[k].side>=2 ){                // RIGHT or FULL: rows of this table no wide row matched, the earlier columns unknown
              for( auto const &r2 : R ){
                if( used.count(r2) ){ continue; }
                wide_t c(W,qtl::interval(nullptr));
@@ -603,7 +599,6 @@ static auto const select_join_clause=
            if( star ){
              const char *sepc="";
              std::vector<std::size_t> order; for( std::size_t k=0; k<ex.size(); ++k ){ order.push_back(k); }
-             if( swapped ){ std::reverse(order.begin(),order.end()); }          // tables as written
              for( auto k : order ){
                for( std::size_t c=1; c<width[k]; ++c ){                          // column 0 is the table's name
                  const qtl::interval v=at_k(w,offset[k]+c);
@@ -1077,7 +1072,54 @@ static void statement_tests(){
         }
       }
       qtl::join_probe=true; qtl::join_substitute=true; qtl::join_substitute_min_rows=2000;
-      expect("RIGHT JOIN in a chain is refused", run({"SELECT * FROM j1 RIGHT JOIN j2 ON j1.k == j2.k JOIN j8 ON j2.k == j8.k;"}), "error: RIGHT JOIN", 1);
+      // every join type on both joins of a chain of three (inner, LEFT, RIGHT, FULL: 16 combinations), two shapes of ON, against a model
+      // written as plain nested loops over tuples that may lack a row (a missing row makes a condition that reads it unknown: no match)
+      {
+        const char *kw[4]={"JOIN","LEFT JOIN","RIGHT JOIN","FULL JOIN"};
+        auto model3=[&](int ty2,int ty3,bool shape_b){
+          std::vector<std::array<const E*,3>> s1, s2;
+          std::set<const E*> usedY, usedZ;
+          for( auto const &x : t1 ){
+            bool any=false;
+            for( auto const &y : t2 ){ const bool ok = shape_b ? x.first<y.first : x.first==y.first; if( ok ){ any=true; s1.push_back({&x,&y,nullptr}); usedY.insert(&y); } }
+            if( !any && (ty2==1||ty2==3) ){ s1.push_back({&x,nullptr,nullptr}); }
+          }
+          if( ty2>=2 ){ for( auto const &y : t2 ){ if( !usedY.count(&y) ){ s1.push_back({nullptr,&y,nullptr}); } } }
+          for( auto const &tp : s1 ){
+            bool any=false;
+            for( auto const &z : t3 ){
+              bool ok;
+              if( shape_b ){ ok = tp[0] && z.first==tp[0]->first+1; }       // reads the FIRST table: unknown when it is missing
+              else{ ok = tp[1] && tp[1]->first==z.first; }                  // reads the second
+              if( ok ){ any=true; s2.push_back({tp[0],tp[1],&z}); usedZ.insert(&z); }
+            }
+            if( !any && (ty3==1||ty3==3) ){ s2.push_back({tp[0],tp[1],nullptr}); }
+          }
+          if( ty3>=2 ){ for( auto const &z : t3 ){ if( !usedZ.count(&z) ){ s2.push_back({nullptr,nullptr,&z}); } } }
+          std::multiset<std::string> out;
+          for( auto const &t : s2 ){
+            auto q=[](const E *e,bool first=false){ (void)first; return e ? std::string("\"")+e->second+"\"_s," : std::string("NULL,"); };
+            out.insert(q(t[0])+q(t[1])+q(t[2]));
+          }
+          return out;
+        };
+        int bad3=0, cases3=0;
+        for( int mode=0; mode<3; ++mode ){
+          qtl::join_probe=(mode==0); qtl::join_substitute=(mode<2); qtl::join_substitute_min_rows=0;
+          for( int shape=0; shape<2; ++shape ){
+            for( int ty2=0; ty2<4; ++ty2 ){
+              for( int ty3=0; ty3<4; ++ty3 ){
+                const std::string q = std::string("SELECT j1.a, j2.b, j8.c FROM j1 ")+kw[ty2]+" j2 ON "+(shape?"j1.k < j2.k":"j1.k == j2.k")+" "+kw[ty3]+" j8 ON "+(shape?"j8.k == j1.k + 1":"j2.k == j8.k")+";";
+                auto got=lines(q), want=model3(ty2,ty3,shape);
+                ++cases3;
+                if( got!=want ){ ++bad3; ++failures; if( bad3<4 ){ std::cerr << "statement test FAIL (three tables, types " << ty2 << "," << ty3 << ", shape " << shape << ", mode " << mode << "): " << q << " got " << got.size() << " want " << want.size() << '\n'; } }
+              }
+            }
+          }
+        }
+        qtl::join_probe=true; qtl::join_substitute=true; qtl::join_substitute_min_rows=2000;
+        if( cases3!=96 ){ ++failures; std::cerr << "statement test FAIL: expected 96 join-type cases\n"; }
+      }
     }
     // FULL JOIN: the LEFT JOIN rows plus each row of b that matched nothing, with a's columns unknown
     {
