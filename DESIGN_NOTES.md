@@ -1597,3 +1597,13 @@ wrong way, ABS starting at |v| when v < 0) fail. (A control that makes the answe
 Benchmark (rounded.cpp): rows evaluated 2,172,996 -> 2,108,918, same answers; vertices pruned halves (parents pruned instead of
 children, so the count of pruned vertices is not a measure of work).
 
+## 47. POWER (2026-12-25)
+
+The `^` operator is in OP_TABLE but the grammar has no rule for it, so it cannot be parsed. `POWER(x, y)` is a function (functab), by
+double arithmetic like every other arithmetic here (about 16 digits; a result beyond about 1e308 is the overflow code, so
+`POWER(10,400) > 1e308` is true). Unknown when an argument is not a single number or is not the encoding of one (note that a
+short string such as 'a' IS the encoding of some number: strings carry no type tag), for a negative base with a fractional
+exponent (std::pow gives NaN; the explicit test is documentation), and for a range argument. `0^0` is 1; `0` to a negative power is
+the projective infinity (as 1/0 is). Not range_exact: not monotone in either argument over its whole domain. An exact integer power
+(digit-string arithmetic) and interval versions for the monotone cases (x^n for n even, x >= 0) are possible later.
+

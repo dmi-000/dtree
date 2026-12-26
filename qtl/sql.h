@@ -879,6 +879,24 @@ static void statement_tests(){
     if( !ok ){ ++failures; std::cerr << "statement test FAIL: STRING_TO_NUMBER (>5: " << n_of("STRING_TO_NUMBER(col1) > 5") << ", <0: " << n_of("STRING_TO_NUMBER(col1) < 0")
                                       << ", ==0.5: " << n_of("STRING_TO_NUMBER(col1) == 0.5") << ", ==2: " << n_of("STRING_TO_NUMBER(col1) == 2") << ", unknown: " << n_of("ISNULL(STRING_TO_NUMBER(col1))") << ")\n"; }
   }
+  // POWER(x, y): double arithmetic; unknown for a non-number or a negative base with a fractional exponent; 0^0 = 1; 0^negative = infinity
+  {
+    run({"INSERT INTO pw VALUES 1;"});
+    // the result line is the stored 1, printed "\x82"_s, : count that line (the echo of the WHERE has _s, in its arguments)
+    auto yes=[&](const std::string &w){ return count(run({"SELECT col1 FROM pw WHERE "+w+";"}),"\"\\x82\"_s,\n")==1; };
+    std::vector<std::pair<const char*,bool>> checks={
+      {"POWER(2,10) == 1024",yes("POWER(2,10) == 1024")}, {"POWER(-2,3) == -8",yes("POWER(-2,3) == -8")}, {"POWER(-2,2) == 4",yes("POWER(-2,2) == 4")},
+      {"POWER(2,-1) == 0.5",yes("POWER(2,-1) == 0.5")}, {"POWER(0,0) == 1",yes("POWER(0,0) == 1")}, {"POWER(1.5,2) == 2.25",yes("POWER(1.5,2) == 2.25")},
+      {"POWER(10,6) == 1000000",yes("POWER(10,6) == 1000000")}, {"POWER(0,3) == 0",yes("POWER(0,3) == 0")}, {"POWER(7,0) == 1",yes("POWER(7,0) == 1")},
+      {"sqrt 2 between 1.41421356 and 1.41421357",yes("POWER(2,0.5) > 1.41421356 && POWER(2,0.5) < 1.41421357")},
+      {"negative base, fractional exponent is unknown",yes("ISNULL(POWER(-8,0.5))")},
+      {"a string is unknown",yes("ISNULL(POWER('abc',2))") && yes("ISNULL(POWER(2,'abc'))")},
+      {"0^-1 is the projective infinity",yes("POWER(0,-1) == 1/0")},
+      {"beyond double is the overflow code",yes("POWER(10,400) > 1e308")},
+      {"2^2^... composes",yes("POWER(POWER(2,3),2) == 64")},
+    };
+    for( auto const &c : checks ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: POWER: " << c.first << "\n"; } }
+  }
   // DATE, DATE_TO_DAYS, DAYS_TO_DATE: dates are ISO 8601 strings; a value that is not one is unknown
   {
     run({"INSERT INTO dt VALUES '2026-12-24';","INSERT INTO dt VALUES '2026-12-25';","INSERT INTO dt VALUES '2027-01-01T04:00:00';",

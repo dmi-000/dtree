@@ -625,6 +625,22 @@ inline static const std::map<std::string,functab_entry>functab={
           const auto t=qtl::date::date_text((std::int64_t)x);
           return t ? operand_t(std::string(*t)) : operand_t(nullptr);
        }, /*pure=*/true}},
+       // POWER(x, y): x to the power y, by double arithmetic like every other arithmetic here (about 16 digits; a result beyond
+       // about 1e308 is the overflow code). Unknown when an argument is not a single number, and for a negative base with an
+       // exponent that is not a whole number (the result is not real). 0^0 is 1; 0 to a negative power is the projective
+       // infinity (as 1/0 is). Not range_exact: the function is not monotone in either argument over all of its domain.
+       {"POWER",{[](const std::vector<operand_t> &v)->operand_t{
+          if( v.size()!=2 || !v[0].is_point() || !v[1].is_point() ){ return operand_t(nullptr); }
+          const lex::number na=(lex::number)v[0].l().value(), nb=(lex::number)v[1].l().value();
+          if( !lex::is_canonical_number(na) || !lex::is_canonical_number(nb) ){ return operand_t(nullptr); }
+          const double a=(double)na, b=(double)nb;
+          if( std::isnan(a) || std::isnan(b) ){ return operand_t(nullptr); }
+          if( a==0 && b<0 ){ return operand_t::infinity(); }
+          if( a<0 && b!=std::floor(b) ){ return operand_t(nullptr); }
+          const double r = (a==0 && b==0) ? 1.0 : std::pow(a,b);
+          if( std::isnan(r) ){ return operand_t(nullptr); }
+          return operand_t(lex::scalar(lex::number(r)));
+       }, /*pure=*/true}},
        {"NUMERIC_TO_STRING",{[](const std::vector<operand_t> &v){
           std::stringstream s;
 	  int i=0;
