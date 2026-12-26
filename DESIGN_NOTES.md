@@ -1634,3 +1634,21 @@ variance or standard deviation. `COUNT` of nothing is 0 and `SUM` of nothing is 
 `MIN`/`MAX` of nothing is the universal range too, and `ISNULL` is true for it (today it is true for a missing value only).
 Still open: the SQL syntax (`SELECT AVG(col) ...`, `GROUP BY`).
 
+## 49. Storing infinity: which one to use (owner, 2026-12-26; checked by running it)
+
+A stored projective infinity is the empty value, so it orders as the LOWEST value: below every number, and below the negative
+overflow code too. Treat it as a negative affine infinity. Tested: with 5, 100, a stored `1/0`, and the positive and negative
+overflow codes, `col1 > 50` returns 100 and the positive code; `col1 < 50` returns 5, the stored `1/0` and the negative code;
+`col1 < -1e300` returns the stored `1/0` and the negative code; `col1 == 1/0` returns nothing (the computed infinity carries a
+flag the stored empty value does not; find stored ones with `col1 == ''`).
+So tell users:
+- For a BOUND or an IDENTITY (valid-until, a price cap, a quota, a running minimum or maximum, an upper fence of a scan), store a
+  SIGNED infinity: the overflow codes (`\xff\xff` above every number, `\x01\x01` below every number; `lex::number("inf")` in C++,
+  `POWER(10,400)` in SQL until there is a literal). They already order correctly, so `x >= lo AND x <= hi` needs no case for a missing
+  bound.
+- For a value whose sign is meaningless (a ratio with a zero denominator, the slope of a vertical line), store the unsigned
+  projective infinity as the empty value, and read it as infinity by context (as everything here is read by context).
+- Position-dependent behaviour (the computed infinity is lowest on the left of a comparison and highest on the right) is a property
+  of EVALUATION. Stored values are bytes with a total order.
+Possible convenience, not built: an `inf` / `-inf` literal in SQL (the number recogniser refuses a literal beyond the range today).
+
