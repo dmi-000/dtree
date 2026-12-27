@@ -3900,6 +3900,19 @@ using namespace lex::literals;
       std::cerr << "§45d COUNT by leaf PASSED, " << (dup ? "rows stored up to three times" : "rows stored once") << " (" << checks << " counts; " << counted_whole << " leaves counted whole holding " << rows_counted << " rows, " << rows_read << " rows read)\n";
     }
 
+    // §45e parts (the boundaries of a split) converts to its serialised form. The conversion called itself until 2026-12-27
+    // (-Winfinite-recursion pointed at it): `ret = *this` converted back through the same operator and the stack ran out.
+    {
+      qtl::parts p;
+      for( int v : {3,1,2,2} ){ p.insert(qtl::boundary_t(lex::scalar(v), qtl::infi)); p.insert(qtl::boundary_t(lex::scalar(v), qtl::supre)); }
+      qtl::parts::lex_t l = p;
+      std::size_t n = 0; for( auto it = l.begin(); it != l.end(); ++it ){ ++n; }
+      assert(n == p.size() && n == 6);
+      lex::string whole = p;                               // the other conversion goes through the first
+      assert(!std::string(lex::string::_string(whole)).empty());
+      std::cerr << "§45e parts converts to its serialised form PASSED (" << n << " boundaries)\n";
+    }
+
     // §46 a handle's prefix restricts it: queries (and so SQL FROM, and SQL
     // DELETE, which deletes what a query returns) must not see other prefixes.
     // Also checks insert and delete after adaptive splits.

@@ -1847,3 +1847,23 @@ range (3 checks), comparison by the decoded double (the long-strings check; it p
 not tell the two apart, which is why the check was added).
 Not built: MIN and MAX from a leaf's `column_range` without reading its rows (the summary holds exactly the smallest and largest encoded value of
 a column, but a covered leaf must also have every row carry the column; the same condition as COUNT(col)), aggregates in the join SELECT, GROUP BY.
+
+## 57. Warnings that pointed at defects (2026-12-27)
+
+`-Wall -Wextra` on our headers (Boost excluded with `-isystem`) gives about 230 warnings; almost all are unused parameters, signed/unsigned index
+comparisons and dead fields. Three kinds were read: `-Winfinite-recursion` (6) and `-Wreorder-ctor` (7) in full, `-Wsign-compare` (33) by sampling.
+`-Winfinite-recursion` found three real defects, each a function that called itself and ran the stack out, each confirmed by calling it (exit 139) and
+none reached by a test or, as far as a search showed, by the code:
+- `number.h`, `lex::scalar`'s comparison macro: the form `operator o(const base_t &s, const scalar &n)` returned `static_cast<base_t>(s) o n`, the same
+  overload again (a copy of the scalar-first form without swapping the cast). `number == scalar`, `!=`, `<` and `<=` crashed; `>` and `>=` are commented out.
+  Now `s o static_cast<base_t>(n)`.
+- `number.h`, the namespace-level `_string(const lex::number&)` called `_string(n._this)`, which found itself again through the implicit conversion. Now
+  `lex::string::_string(n._this)`.
+- `lattice.h`, `parts::operator lex_t()` did `ret = *this`, which converted back through the same operator. Now `lex_t(static_cast<const base_t &>(*this))`, as `splits` does.
+Regression tests that crashed before the fixes: number.h `number_scalar_comparison_tests` (729 pairs in both orders, and `lex::_string`), store.h section 45e (`parts`).
+Read and found harmless: the seven constructor-order warnings (no initializer reads a member that is not yet constructed; the one at store.h:1917 was judged from the
+warning, not read); the two `-Wdeprecated-copy` ones (`tree`'s copy constructor does what the implicit assignment does; `basic_boundary`'s normalises a zero sign and
+assignment would not, a problem only if a boundary with a zero sign is ever assigned, none seen); the signed/unsigned ones sampled (indexes that cannot be negative),
+except `path.h:61` `while(size() <= s.d)`, which would grow without end for a negative column. Not done: the 160 unused-parameter/variable/function warnings; the
+`-isystem` change to the makefile (it takes the default build from four warnings to one, the `operator"" _r` spelling in out.h); `-Wall` in the normal build.
+Lesson: a warning that says "all paths call itself" was worth reading before anything else; two of the three sat in copy-pasted operator macros.

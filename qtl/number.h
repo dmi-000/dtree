@@ -971,7 +971,7 @@ TABLE_CMP
  OP(/)
 #undef OP
    std::string static _string( const lex::number& n ){
-     return _string(n._this);
+     return lex::string::_string(n._this);      // qualified: the unqualified call found this function again (stack overflow)
    }
 #define BASE_T lex::number
  class scalar: public BASE_T{ using base_t=BASE_T;
@@ -995,7 +995,7 @@ TABLE_CMP
      return static_cast<base_t>(s) o n;				\
  } \
  friend bool operator o(const base_t &s, const scalar &n){		\
-     return static_cast<base_t>(s) o n;				\
+     return s o static_cast<base_t>(n);				\
  } \
  template<typename T,typename = std::enable_if_t<std::is_scalar<T>::value>> \
  friend bool operator o(const lex::scalar &l, T s){ \
@@ -1294,10 +1294,35 @@ static void rounding_tests(){
   assert(failures==0);
   std::cerr << "rounding tests PASSED\n";
 }
+// A number compared with a scalar, in either order, answers as two scalars do. The operators that took the number first called
+// themselves (the stack ran out) until 2026-12-27: -Winfinite-recursion pointed at them. Also lex::_string(number), which called itself.
+// One process per case, so that a recursion that returns to the old behaviour shows as a crash of exactly that case.
+static void number_scalar_comparison_tests(){
+  int failures=0;
+  const std::vector<std::string> texts{"0","1","5","5.5","-3","-3.5","100000","1e30","-1e30","0.001","a","abc","","\x01\x02"};
+  std::vector<lex::scalar> v;
+  for( int k : {-7,-1,0,1,2,5,6,100} ){ v.push_back(lex::scalar(k)); }
+  for( double d : {0.5,-0.5,5.5,1e30,-1e30} ){ v.push_back(lex::scalar(lex::number(d))); }
+  for( auto const &t : texts ){ v.push_back(lex::scalar(t)); }
+  long compared=0;
+  for( auto const &a : v ){
+    for( auto const &b : v ){
+      const lex::number na(a), nb(b);                    // the same bytes, as a number
+      const bool eq=(a==b), ne=(a!=b), lt=(a<b), le=(a<=b);
+      if( (na==b)!=eq || (na!=b)!=ne || (na<b)!=lt || (na<=b)!=le ){ ++failures; if( failures<6 ){ std::cerr << "number-scalar comparison FAIL (number on the left)\n"; } }
+      if( (a==nb)!=eq || (a!=nb)!=ne || (a<nb)!=lt || (a<=nb)!=le ){ ++failures; if( failures<6 ){ std::cerr << "number-scalar comparison FAIL (scalar on the left)\n"; } }
+      ++compared;
+    }
+  }
+  for( auto const &a : v ){ const lex::number na(a); if( lex::_string(na)!=lex::string::_string(na._this) ){ ++failures; std::cerr << "lex::_string(number) FAIL\n"; } }
+  if( failures ){ std::cerr << "number-scalar comparison tests FAILED: " << failures << "\n"; std::exit(1); }
+  std::cerr << "number-scalar comparison tests PASSED (" << compared << " pairs, both orders, ==, !=, <, <=; lex::_string)\n";
+}
 int main(int argc, char *argv[]){
   byte_string_tests();
   overflow_tests();
   rounding_tests();
+  number_scalar_comparison_tests();
 if( argc==1 || argv[1][0] == '<' ){
   std::ifstream in;
   std::streambuf *cinbuf;

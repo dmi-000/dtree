@@ -16,9 +16,7 @@ public:
   using base_t::base_t;
   using lex_t = lex::set<boundary_t::lex_t>;
   operator lex_t(){
-    lex_t ret;
-    ret = *this;
-    return ret;
+    return lex_t(static_cast<const base_t &>(*this));     // from the set of boundaries: `ret = *this` converted back through this operator (stack overflow)
   }
   parts(const base_t &b) : base_t(b){}
   operator lex::string(){
