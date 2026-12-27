@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <csignal>
 #include <unistd.h>
+#include <sys/time.h>
 #include <iostream>
 #include <random>
 #include <set>
@@ -18,7 +19,10 @@ using namespace qtl;
 using Bytes = std::string;
 using Row = std::vector<Bytes>;                       // the encoded bytes of each column
 static volatile long g_seed = 0, g_round = 0;
-static void on_alarm(int){ char b[96]; int n = snprintf(b, sizeof b, "SOAK HANG seed %ld round %ld (no progress for 30 s)\n", g_seed, g_round); (void)!write(2, b, n); _exit(2); }
+static void on_alarm(int){ char b[96]; int n = snprintf(b, sizeof b, "SOAK HANG seed %ld round %ld (no progress for 30 s of CPU time)\n", g_seed, g_round); (void)!write(2, b, n); _exit(2); }
+static void on_stall(int){ char b[96]; int n = snprintf(b, sizeof b, "SOAK STALL seed %ld round %ld (no progress for 10 min of wall time)\n", g_seed, g_round); (void)!write(2, b, n); _exit(2); }
+// Two detectors: CPU time (30 s) catches a loop; wall time (10 min) catches blocking, which uses no CPU.
+static void arm(int seconds){ itimerval t{}; t.it_value.tv_sec = seconds; setitimer(ITIMER_PROF, &t, nullptr); alarm(seconds ? 600 : 0); }
 static Bytes enc(const lex::scalar &s){ return lex::string::_string(lex::string(s)); }
 
 struct Atom { int c; int op; Bytes k; lex::scalar kv; };   // column c <op> constant
@@ -66,7 +70,8 @@ int main(int argc, char **argv){
     return lex::scalar(std::string(strv[g()%6]));
   };
   long failures=0, queries=0, shortcut_leaves=0;
-  std::signal(SIGALRM, on_alarm);
+  std::signal(SIGALRM, on_stall);
+  std::signal(SIGPROF, on_alarm);   // CPU time, not wall clock: a paused or starved process is not a hang
   for( long seed=first; seed<first+seeds; ++seed ){
     std::mt19937_64 g(seed);
     store s; store::root.clear();
@@ -77,7 +82,7 @@ int main(int argc, char **argv){
     };
     const std::string file = "build/soak_" + std::to_string(seed) + ".tmp";
     for( long round=0; round<rounds && failures==0; ++round ){
-      g_seed = seed; g_round = round; alarm(30);
+      g_seed = seed; g_round = round; arm(30);
       int ops = 1 + g()%12;
       for( int o=0;o<ops;++o ){
         int what = g()%10;
@@ -142,7 +147,7 @@ int main(int argc, char **argv){
     }
     if( failures==0 && (seed-first)%10==9 ){ std::cerr << "seeds up to " << seed << " ok\n"; }
   }
-  alarm(0);
+  arm(0);
   std::cerr << "soak: " << seeds << " seeds, " << queries << " queries, " << shortcut_leaves << " leaves accepted whole, " << failures << " failures\n";
   return failures ? 1 : 0;
 }
