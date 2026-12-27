@@ -1759,3 +1759,41 @@ reads like `&&`; `.` clashes with `table.column`. `++` (Haskell, Erlang, Elm app
 pack of all the components, so one operator would append strings AND lists. Candidates for notation beyond that, by ubiquity in
 predicates: concatenation, MATCH/SEARCH (exist), prefix test (a range, so it can prune); the rest as functions (SUBSTR/slice, REPLACE,
 FORMAT with a pack of arguments, UPPER/LOWER, LENGTH, TRIM).
+
+## 54. COUNT: aggregates, distinct rows, counting a leaf without reading it (2026-12-26)
+
+**Aggregates in a select list.** `COUNT(*)`, `COUNT()` and `COUNT(x)` in a single-table SELECT (no GROUP BY, no join yet). An aggregate is a
+per-row function in `functab` (COUNT: 1, or 0 when its argument is unknown) and the select layer folds the per-row values by summing; `COUNT(*)`
+parses as an empty argument list (`args_rule` in expr.h). Every item of the list must be an aggregate (mixing needs GROUP BY: refused with an
+error). My first version pulled the argument out of the call node and evaluated it separately; that gave wrong answers for functions of strings
+(`COUNT(STRING_TO_NUMBER(col2))` was 0) and a crash for `COUNT(col1 > 0)`. I did not find the cause (converting a branch of the tree into an
+expression); the per-row function avoids it, and sql.h's COUNT tests cover both cases. Treat the cause as unexplained.
+
+**Finding: the store may hold a row twice.** `INSERT` does not refuse a row that is already there (`lval::operator=` calls `block::insert`
+unconditionally), `DELETE` removes every copy, and a query shows each row once (`dedup_search` keeps a set of the encoded rows it has returned).
+Owner's decision: COUNT is the number of DIFFERENT rows, as SELECT shows them. A leaf's size is then not its count.
+
+**Counting a leaf without reading it (the hook that was commented in `search_vertex`).** `block` keeps `sorted_distinct_`: merge() checks the merged
+order for equal neighbours, splits copy the flag (a subset of different rows is different), insert and erase leave it alone. `block::distinct_rows()`
+answers without reading a column or writing: the sorted part counts as its size when the flag holds, the tail rows are sorted as views, counted
+once and only if the sorted part lacks them; nothing when the sorted part may hold a row twice. In `search_vertex`, while a `count_sink` is set
+(`lval::count_rows()`), a leaf the predicate covers (store §54), or any leaf when there is no predicate, adds `distinct_rows()` to the sink and is not
+read; a leaf that cannot say is read as before. A leaf reached by a second path is skipped in sink mode (the lattice is a DAG on paper). SQL:
+`COUNT(*)` alone uses it; `COUNT(x)` and expressions read rows (extending it needs the column's presence per leaf: `min_columns`).
+Tests: block.h (distinct_rows against a model over 2,762 blocks, 1,523 answered, 900 held a row twice, 0 wrong), store.h §45d (count_rows equals
+a row-by-row count and a model, rows stored once and up to three times, no predicate, 35 predicates, prefix handles, 4 passes while the store splits;
+thousands of leaves counted whole), sql.h (COUNT against a model over a 400-row table that has split, rows inserted twice).
+Controls: `distinct_rows` returning the stored count (copies included) fails the block test (27 wrong) and §45d (2,666 against 2,521 for the
+no-predicate count). The control that drops the "reached by a second path" skip does NOT fail: no test reaches a leaf by two paths (the
+`confluence` comment says the DAG sharing is not complete), so that guard is untested; it is kept because it is cheap and `dedup_search` was
+written for it.
+Caveat for tests: `store::root` is ONE static lattice shared by every store in the process, so a section's rows are in view of every later
+section (the §45d "all rows" set includes strings, packs and rows stored twice from earlier sections); compare with a model made from the same
+view, as §45b does.
+
+**Idea (owner, mid-turn): store everything with a distinct operator (the store as an ordered SET).** Insert of a row already present does nothing.
+Then COUNT of a leaf is its size always, `sorted_distinct_` is only for old files, `dedup_search` no longer needs a set of every row it returns
+(its own comment says that defeats streaming; a set of visited leaves, as many as leaves, would do), DELETE is unchanged, and a bag is a program-level
+choice (a row id or count column). Cost: the insert needs a membership test; the sorted part is a binary search, the unsorted tail is not (a linear
+scan is up to a quarter of the leaf), so a hash index over the tail's offsets, dropped at merge, would be needed; old files may hold copies (merge
+would drop them); and the transaction journal in blockport2 must not journal an insert that does nothing. To measure before deciding.

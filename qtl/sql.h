@@ -371,6 +371,13 @@ static auto const select_clause=
 	   std::size_t aggregates=0; for( auto const &e : items ){ if( is_aggregate(e) ){ ++aggregates; } }
 	   if( aggregates ){
 	     if( aggregates!=items.size() ){ std::cout << "error: an aggregate cannot be mixed with other items without GROUP BY\n"; return; }
+	     bool only_rows=true; for( auto const &e : items ){ if( !e.branches.empty() ){ only_rows=false; } }
+	     if( only_rows ){      // COUNT(*) alone: the store counts, and a leaf whose rows all qualify is not read
+	       const double n=(double)v.count_rows();
+	       for( std::size_t i=0; i<items.size(); ++i ){ std::cout << qtl::interval(n) << ','; }
+	       std::cout << '\n';
+	       return;
+	     }
 	     std::vector<double> count(items.size(),0);      // each item is evaluated as a call (COUNT is a per-row indicator in functab) and the values are summed
 	     for( auto r:v ){
 	       auto p=path()+r;
@@ -1030,6 +1037,12 @@ static void statement_tests(){
       if( !got("SELECT COUNT(*) FROM cb WHERE col1 >= "+std::to_string(k)+";",{want_ge}) || !got("SELECT COUNT(col2) FROM cb WHERE col1 == "+std::to_string(k)+";",{want_eq}) ){ ++bad; }
     }
     if( !got("SELECT COUNT(*) FROM cb;",{N}) ){ ++bad; }
+    // rows stored twice are one row: COUNT(*) is the number of different rows, as SELECT shows them
+    run({"INSERT INTO cd VALUES 1,'a';","INSERT INTO cd VALUES 1,'a';","INSERT INTO cd VALUES 2,'b';","INSERT INTO cd VALUES 2,'b';","INSERT INTO cd VALUES 2,'b';","INSERT INTO cd VALUES 3;"});
+    if( !got("SELECT COUNT(*) FROM cd;",{3}) || !got("SELECT COUNT(*) FROM cd WHERE col1 >= 2;",{2}) || !got("SELECT COUNT(col2) FROM cd;",{2}) ){ ++bad; }
+    for( int i=0; i<N; ++i ){ run({"INSERT INTO cb VALUES "+std::to_string((i*37)%101)+","+std::to_string(i)+";"}); }    // the same rows again
+    { int ge50=0; for( int i=0;i<N;++i ){ if( (i*37)%101>=50 ){ ++ge50; } }
+      if( !got("SELECT COUNT(*) FROM cb;",{N}) || !got("SELECT COUNT(*) FROM cb WHERE col1 >= 50;",{ge50}) ){ ++bad; } }
     if( bad ){ ++failures; std::cerr << "statement test FAIL: COUNT over a larger table differs from the model in " << bad << " cases\n"; }
   }
   // DATE, DATE_TO_DAYS, DAYS_TO_DATE: dates are ISO 8601 strings; a value that is not one is unknown

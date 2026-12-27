@@ -60,7 +60,12 @@ struct traversal_stats {
   // leaves not read at all because the predicate cannot be T over the values the leaf holds
   inline static unsigned long leaves_skipped = 0;
   inline static unsigned long rows_accepted = 0;
+  // COUNT: leaves counted without reading their rows (store::count_sink), and the rows counted so
+  inline static unsigned long leaves_counted = 0;
+  inline static unsigned long rows_counted = 0;
   static void reset(){
+    leaves_counted = 0;
+    rows_counted = 0;
     leaves_accepted = 0;
     leaves_skipped = 0;
     rows_accepted = 0;
@@ -1970,6 +1975,15 @@ freed by thread T0 here:
 	 TRACE( std::cerr << __PRETTY_FUNCTION__ << ":" << __LINE__ << "\n"; )
 	   return iterator();
      }
+     // The number of different rows in view. The same rows a loop over this handle would visit, and so the same number as counting
+     // them one by one; a leaf that is wholly in view and can say how many different rows it holds is not read (count_sink).
+     std::size_t count_rows(){
+       count_sink sink; auto *old = active_count_sink; active_count_sink = &sink;
+       std::size_t n = 0;
+       try{ for( auto r : *this ){ (void)r; ++n; } }catch( ... ){ active_count_sink = old; throw; }
+       active_count_sink = old;
+       return n + sink.n;
+     }
    }; /* end class store::lval */
 public:
    /* index by expression or vector */
@@ -2112,6 +2126,13 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // reads: such a row gives U however the path's ranges look, and the router puts short rows in the
   // lowest child. store.h section 54.
   inline static bool whole_leaf_shortcut = true;   // off: every row is evaluated (for tests and timing)
+  // COUNT without reading rows. While a count_sink is set (lval::count_rows), a leaf whose rows all satisfy the predicate (or any leaf,
+  // when there is no predicate) adds its number of DIFFERENT rows (block::distinct_rows, which does not read a column) to the sink
+  // instead of yielding them one by one; a leaf that cannot say (a row stored twice in its sorted part) is read as before. A leaf
+  // reached by a second path is skipped: the lattice is a DAG, and the rows that satisfy the predicate do not depend on the path.
+  struct count_sink { std::size_t n = 0; std::unordered_set<const void*> visited; };
+  inline static count_sink *active_count_sink = nullptr;
+  inline static bool count_shortcut = true;        // off: every row is yielded and counted (for tests and timing)
   inline static bool use_leaf_ranges = true;       // off: a leaf is judged by its path alone, not by the values it holds
   // A leaf is a box in the path's coordinates, and the rows may fill less of it. This is the path with each
   // column also limited to the range of the values the leaf's block holds (store.h section 59): a leaf with
@@ -2152,6 +2173,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       TRACE(std::cerr << "!=" << !v << '\n';)
       //    if( !v ){ co_return; };
     if( v->is_leaf() ){
+      if( active_count_sink && !active_count_sink->visited.insert(&v->leaf()).second ){ co_return; }   // read or counted by an earlier path
       const auto verdict = leaf_verdict(*v,p,e,re);
       if( verdict && *verdict == kleen::F && use_leaf_ranges ){
         // over the values this leaf holds the predicate cannot be T: no row of it can be returned
@@ -2164,6 +2186,9 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
         // leaf that is not covered, fold the rows that pass the predicate in one at a time. An
         // interior vertex whose whole subtree is covered could carry the combined summary of its
         // children, so that no descent is needed (DESIGN_NOTES.md section 14d).
+        if( active_count_sink && count_shortcut ){
+          if( auto d=v->leaf().distinct_rows() ){ active_count_sink->n += *d; ++traversal_stats::leaves_counted; traversal_stats::rows_counted += *d; co_return; }
+        }
         // The block is borrowed, not copied: reading writes nothing. Modifying the store while a query is
         // reading it moves the bytes, so the generation is checked after every row handed out.
         const block &blk=v->leaf();
@@ -2176,6 +2201,9 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
           ++it;
         }
       }else{
+        if( active_count_sink && count_shortcut && !e.has_value() ){       // no predicate: every row of the leaf counts
+          if( auto d=v->leaf().distinct_rows() ){ active_count_sink->n += *d; ++traversal_stats::leaves_counted; traversal_stats::rows_counted += *d; co_return; }
+        }
         co_yield search_leaf(l,p,e);
       }
     }else{
@@ -3802,6 +3830,74 @@ using namespace lex::literals;
       assert(wanted > 0 && wanted_stored > 0);   // the predicates select something
       assert(pruned_stored > 0);                 // a stored pack against a constant pack prunes like any scalar
       std::cerr << "§45c PACK/UNPACK over columns and stored packs PASSED (" << preds.size() << "+" << stored_preds.size() << " predicates, " << wanted << "+" << wanted_stored << " rows wanted, " << pruned_stored << " vertices pruned by the stored-pack comparisons)\n";
+    }
+
+    // §45d COUNT without reading rows: lval::count_rows() is the number of DIFFERENT rows a loop over the handle would visit, whether or
+    // not a leaf is counted whole (count_sink, block::distinct_rows). Rows are stored twice and three times (insert does not refuse a row
+    // that is there), rows have one to three columns, the store is split by the queries between passes, a handle with a prefix is counted
+    // too. Compared with counting the loop's rows (shortcut off) and with a model. Non-vacuous: leaves are counted whole, and not read.
+    for( int dup=0; dup<2; ++dup ){      // dup 0: every row stored once; 1: rows stored two and three times
+      using qtl::op;
+      qtl::test epl;
+      std::mt19937_64 g(45);
+      std::vector<qtl::row> distinct;
+      for( int k=0; k<700; ++k ){
+        qtl::row r; const int w=1+g()%3; for( int j=0;j<w;++j ){ r.push_back(lex::scalar((int)(g()%31))); }
+        for( int c=dup ? 1+g()%3 : 1; c>0; --c ){ epl[qtl::row()] = r; }                      // 1 to 3 copies when dup
+        distinct.push_back(r);
+      }
+      auto col = [](const char *i){ return qtl::expr(op::column, std::string(i)); };
+      auto lit = [](int v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+      auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+      std::vector<qtl::expr> preds;
+      for( int k : {-1,0,5,15,25,30,31} ){
+        preds.push_back(bin(op::greater_equal, col("0"), lit(k)));
+        preds.push_back(bin(op::equal_to, col("0"), lit(k)));
+        preds.push_back(bin(op::less, col("1"), lit(k)));
+        preds.push_back(bin(op::logical_and, bin(op::less, col("0"), lit(k+10)), bin(op::not_equal_to, col("1"), lit(5))));
+        preds.push_back(bin(op::logical_or, bin(op::equal_to, col("0"), lit(k)), bin(op::greater, col("2"), lit(20))));
+      }
+      auto adm = [](const qtl::expr &e, const qtl::row &r){
+        std::vector<qtl::interval> ivv;
+        for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+        return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e).admits(qtl::intvec<lex::scalar>(ivv));
+      };
+      std::set<qtl::row> all; for( auto r : epl.s[std::vector<lex::scalar>{}] ){ all.insert(r); }
+      int f45d = 0; unsigned long checks = 0;
+      unsigned long counted_whole = 0, rows_counted = 0, rows_read = 0;
+      unsigned long last_counted = 0, last_read = 0;      // of the latest check: rows counted whole, rows read one by one
+      auto check = [&](const char *what, qtl::store::lval h, std::size_t want){
+        ++checks;
+        qtl::store::count_shortcut = false;  std::size_t by_rows = 0; for( auto r : h ){ (void)r; ++by_rows; }
+        qtl::store::count_shortcut = true;
+        qtl::traversal_stats::reset();
+        const std::size_t got = h.count_rows();
+        counted_whole += qtl::traversal_stats::leaves_counted; rows_counted += qtl::traversal_stats::rows_counted; rows_read += qtl::traversal_stats::rows_yielded;
+        last_counted = qtl::traversal_stats::rows_counted; last_read = qtl::traversal_stats::rows_yielded;
+        if( got != by_rows || got != want ){ ++f45d; std::cerr << "§45d FAIL " << what << ": count_rows " << got << ", by rows " << by_rows << ", model " << want << "\n"; }
+      };
+      for( int pass=0; pass<4; ++pass ){
+        check("no predicate", epl.s[std::vector<lex::scalar>{}], all.size());
+        for( auto const &e : preds ){
+          std::size_t want = 0; for( auto const &r : all ){ if( adm(e, r) == qtl::kleen::T ){ ++want; } }
+          check(e.stringify().c_str(), epl.s[e], want);
+        }
+        for( int v : {0,3,17,30} ){
+          std::size_t want = 0; for( auto const &r : all ){ if( r.size() && r[0] == lex::scalar(v) ){ ++want; } }
+          check("prefix handle", epl.s[std::vector<lex::scalar>{lex::scalar(v)}], want);
+        }
+        if( !dup && pass>0 ){     // two counts that may leave leaves unread: no predicate, and one that most rows satisfy
+          // (the store is shared with the sections before this one, whose rows are in view too: strings, packs, rows stored twice)
+          check("no predicate", epl.s[std::vector<lex::scalar>{}], all.size());
+          if( last_counted == 0 ){ ++f45d; std::cerr << "§45d FAIL no predicate: no leaf was counted whole\n"; }
+          { auto e = bin(op::greater_equal, col("0"), lit(-1)); std::size_t want = 0; for( auto const &r : all ){ if( adm(e, r) == qtl::kleen::T ){ ++want; } }
+            check("col0 >= -1", epl.s[e], want);
+            if( last_counted == 0 ){ ++f45d; std::cerr << "§45d FAIL col0 >= -1: no leaf was counted whole\n"; } }
+        }
+      }
+      assert(f45d == 0);
+      if( !dup ){ assert(counted_whole > 0); }        // leaves were counted without being read; with copies a merged leaf says "unknown" and is read: only the counts must be right
+      std::cerr << "§45d COUNT by leaf PASSED, " << (dup ? "rows stored up to three times" : "rows stored once") << " (" << checks << " counts; " << counted_whole << " leaves counted whole holding " << rows_counted << " rows, " << rows_read << " rows read)\n";
     }
 
     // §46 a handle's prefix restricts it: queries (and so SQL FROM, and SQL

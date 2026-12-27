@@ -254,6 +254,7 @@ public:
       row_cursor c(*it);
       (lower(c.expand()) ? ret.first : ret.second).append_framed(std::string_view(it.p, it.e1 - it.p), c, idx < sorted_);
     }
+    ret.first.sorted_distinct_ = ret.second.sorted_distinct_ = sorted_distinct_;
     return ret;
   }
   // Split on column 0 using the sorted part: the rows of the sorted part below the boundary are a run of bytes, found by
@@ -281,6 +282,7 @@ public:
     copy_run(ret.second, k, sorted_);
     ret.first.sorted_ = ret.first.n_;
     ret.second.sorted_ = ret.second.n_;
+    ret.first.sorted_distinct_ = ret.second.sorted_distinct_ = sorted_distinct_;
     // Column 0 of each half is known exactly, for nothing: the sorted part is ordered by it, so a run's smallest and largest
     // values are those of its first and last rows that have the column, and each tail row's column 0 is read to place it.
     // (Without this a leaf of one value would no longer look like a point range, and the whole-leaf shortcut,
@@ -324,6 +326,7 @@ public:
       const bool low = !bytes || lower(lex::scalar(*bytes));
       (low ? ret.first : ret.second).append_framed(std::string_view(it.p, it.e1 - it.p), c, idx < sorted_);
     }
+    ret.first.sorted_distinct_ = ret.second.sorted_distinct_ = sorted_distinct_;
     return ret;
   }
 
@@ -452,6 +455,8 @@ public:
     std::sort(tail.begin(), tail.end(), less);
     order.reserve(n_);
     std::merge(prefix.begin(), prefix.end(), tail.begin(), tail.end(), std::back_inserter(order), less);
+    bool distinct = true;                                  // equal rows are adjacent in the merged order
+    for( std::size_t k = 1; k < order.size() && distinct; ++k ){ if( framed_bytes(order[k]) == framed_bytes(order[k - 1]) ){ distinct = false; } }
     std::string nb; nb.reserve(bytes_.size());
     std::vector<std::size_t> no; no.reserve(n_);
     for( std::size_t i : order ){
@@ -462,12 +467,32 @@ public:
     bytes_ = std::move(nb);
     offsets_ = std::move(no);
     sorted_ = n_;
+    sorted_distinct_ = distinct;
     ++generation_;
+  }
+  // The number of DIFFERENT rows in the block (insert does not refuse a row that is already there, and a query sees each row once),
+  // without reading a row's columns or writing anything: the sorted part counts as its size when merge found no equal rows there, and
+  // the tail rows are sorted as views, so each is counted once and only if the sorted part lacks it. Nothing when the sorted part may
+  // hold a row twice (then only reading the rows tells).
+  std::optional<std::size_t> distinct_rows() const {
+    if( !sorted_distinct_ ){ return std::nullopt; }
+    std::vector<std::string_view> t; t.reserve(n_ - sorted_);
+    for( std::size_t i = sorted_; i < n_; ++i ){ t.push_back(framed_bytes(i)); }
+    std::sort(t.begin(), t.end());
+    t.erase(std::unique(t.begin(), t.end()), t.end());
+    std::size_t extra = 0;
+    for( auto f : t ){
+      std::size_t lo = 0, hi = sorted_;
+      while( lo < hi ){ const std::size_t mid = lo + (hi - lo) / 2; if( framed_bytes(mid) < f ){ lo = mid + 1; } else { hi = mid; } }
+      if( !(lo < sorted_ && framed_bytes(lo) == f) ){ ++extra; }
+    }
+    return sorted_ + extra;
   }
 private:
   std::string bytes_;
   std::vector<std::size_t> offsets_;   // where each row starts in bytes_, in buffer order
   std::size_t sorted_ = 0;            // the first sorted_ rows are sorted
+  bool sorted_distinct_ = true;       // the first sorted_ rows are pairwise different (no row is stored twice); kept by merge and split
   std::size_t n_ = 0;
   block_summary summary_;
   std::uint64_t generation_ = 0;
@@ -754,6 +779,30 @@ int main(){
     }
     block::auto_merge = false;
     expect("split_sorted_column0 agrees with split_column", bad == 0); }
+  // distinct_rows(): the number of different rows, without reading a column. A model counts the set of encoded rows. Blocks are built
+  // with duplicates (a row stored twice, in the sorted part and in the tail), merged, erased from, split three ways; whenever the block
+  // answers, the answer is the model's, and over the run it answers often enough to mean something (a block that always said "unknown"
+  // would pass).
+  { std::mt19937_64 g(8675309);
+    long answered=0, asked=0, wrong=0, dup_blocks=0;
+    auto row_of=[&](int k){ return row{S(std::to_string(k%97)), S(std::to_string(k/97))}; };
+    auto model=[&](const block &bl){ auto v=bl.expand(); std::set<row> t(v.begin(),v.end()); return t.size(); };
+    for( int run=0; run<400; ++run ){
+      block::auto_merge = (run%3)!=0;
+      block bl; const int n=g()%120; const int P = (run%2) ? 30 : 100000;   // half the runs draw from a small pool (rows repeat), half from a large one
+      for( int i=0;i<n;++i ){ bl.insert(row_of(g()%P)); if( g()%11==0 ){ bl.merge(); } }
+      if( g()%2 ){ bl.merge(); }
+      if( g()%4==0 ){ bl.erase(row_of(g()%P)); }
+      auto check=[&](const block &x){ ++asked; auto d=x.distinct_rows(); if( d ){ ++answered; if( *d != model(x) ){ ++wrong; } } if( model(x)!=x.size() ){ ++dup_blocks; } };
+      check(bl);
+      auto [a,b] = bl.split([&](const row &r){ return r.size() && r[0] < S("d"); }); check(a); check(b);
+      auto [c,d] = bl.split_column(1, [&](const lex::scalar &v){ return v < S("c"); }); check(c); check(d);
+      if( bl.sorted_rows() ){ if( auto c0=bl.row_at(bl.sorted_rows()/2).column_view(0) ){ const std::string at(*c0); auto [e,f]=bl.split_sorted_column0(at,(g()%2)==0); check(e); check(f); } }
+    }
+    block::auto_merge = false;
+    expect("distinct_rows agrees with the model", wrong==0);
+    expect("distinct_rows answers on most blocks, and some blocks do hold a row twice", answered*2 > asked && dup_blocks > 20);
+    std::cerr << "distinct_rows: " << answered << " of " << asked << " answered, " << dup_blocks << " blocks held a row twice, wrong " << wrong << "\n"; }
   // empty block
   { block e; expect("empty", e.empty() && e.expand().empty() && e.begin().operator!=(e.end()) == false); }
   if( bad ){ std::cerr << "block tests FAILED: " << bad << "\n"; return 1; }

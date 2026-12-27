@@ -165,3 +165,12 @@ evaluated (answers and checksum identical). See DESIGN_NOTES.md section 43.
 - `ON a.k == b.k`, 200 x 100,000: hash 0.14 s, scan 12.0 s (identical output). 5,000 x 200,000: hash 0.36 s.
 - band `b.k >= a.k && b.k < a.k + 2`, 300 x 50,000: substituted query on a pre-split b 0.84 s, scan 58.4 s.
 - `FLOOR(b.k) == a.k`, 300 x 50,000: 0.82 s against 40.6 s. Band 5,000 x 200,000: 5.7 s.
+
+## COUNT without reading rows (2026-12-26, `tools/bench/count.cpp`, -O2)
+200,000 rows (two columns), each query run three times first so the store has split on it, then 5 timed counts, CPU time, one run on a busy
+machine (so the ratios mean more than the seconds). `count_rows()` against counting the rows a loop visits; the counts are equal.
+- no predicate: loop 0.0785 s, count_rows 0.0066 s (11.8x); one leaf counted whole (200,000 rows), 0 rows read.
+- `col0 >= 500` (100,018 rows): 0.0345 s against 0.0029 s (11.9x); `col0 >= 500 && col1 < N/2` (49,852 rows): 0.0171 s against under 0.1 ms;
+  `col0 == 7` (202 rows): 0.0001 s. In each the warm-up had split the store so that one leaf held exactly the rows of the query.
+- The 12x is the tail: a freshly loaded leaf has an unsorted tail, which `distinct_rows` sorts as views (n log n) to count the different rows;
+  a merged leaf with no equal rows would cost nothing. The shortcut applies to COUNT(*) alone; `COUNT(x)` and expressions still read rows.
