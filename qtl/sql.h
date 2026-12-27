@@ -325,12 +325,24 @@ static auto const insert_clause=
    (no_case[lit("WHERE")] > expr_rule)
 ;
 
-// Aggregates in a select list. COUNT(*) and COUNT() count the rows; COUNT(x) the rows where x is not unknown. When every item of the
-// list is an aggregate the query returns one row, folded over the rows that satisfy WHERE (an aggregate is an operator on the list of
-// rows; DESIGN_NOTES section 48). Mixed with plain items it needs GROUP BY, which does not exist yet.
+// Aggregates in a select list. An aggregate is a per-row function in functab (COUNT: 1, or 0 for an unknown argument; SUM and AVG: the
+// argument when it is a number, else unknown) and a finish; the select layer evaluates the call for every row that satisfies WHERE,
+// adds the values that are not unknown and counts them (the state is a pair: the sum and how many were added), then finishes. The state
+// is where a higher precision would plug in (a compensated pair, or exact decimal): the registry says only how a state becomes a value.
+// COUNT(*) and COUNT() count the rows; COUNT(x) the rows where x is not unknown; SUM(x) is 0 and AVG(x) is 0/0 (the universal range, by the
+// engine's own division) when nothing was added. When every item of the list is an aggregate the query returns one row (an aggregate is
+// an operator on the list of rows; DESIGN_NOTES sections 48 and 54). Mixed with plain items it needs GROUP BY, which does not exist yet.
+struct aggregate_def { std::function<qtl::interval(double sum,double added)> finish; bool needs_argument; };
+static inline const std::map<std::string,aggregate_def> &aggregate_table(){
+  static const std::map<std::string,aggregate_def> t{
+    {"COUNT",{[](double s,double){ return qtl::interval(s); }, false}},
+    {"SUM",  {[](double s,double){ return qtl::interval(s); }, true}},
+    {"AVG",  {[](double s,double n){ return qtl::interval(s)/qtl::interval(n); }, true}},
+  };
+  return t;
+}
 static inline bool is_aggregate(const qtl::expr &e){
-  static const std::set<std::string> names{"COUNT"};
-  return e.o==qtl::op::function && e.identifier && names.count(*e.identifier);
+  return e.o==qtl::op::function && e.identifier && aggregate_table().count(*e.identifier);
 }
 static auto const select_clause=
   //  (  (lit("SELECT") >> (list_rule | (lit("*")>>attr('*')) ) ) >>  lit("FROM") >> id_rule >> -where_clause  )
@@ -371,23 +383,24 @@ static auto const select_clause=
 	   std::size_t aggregates=0; for( auto const &e : items ){ if( is_aggregate(e) ){ ++aggregates; } }
 	   if( aggregates ){
 	     if( aggregates!=items.size() ){ std::cout << "error: an aggregate cannot be mixed with other items without GROUP BY\n"; return; }
-	     bool only_rows=true; for( auto const &e : items ){ if( !e.branches.empty() ){ only_rows=false; } }
+	     for( auto const &e : items ){ if( aggregate_table().at(*e.identifier).needs_argument && e.branches.empty() ){ std::cout << "error: " << *e.identifier << " needs an argument\n"; return; } }
+	     bool only_rows=true; for( auto const &e : items ){ if( *e.identifier!="COUNT" || !e.branches.empty() ){ only_rows=false; } }
 	     if( only_rows ){      // COUNT(*) alone: the store counts, and a leaf whose rows all qualify is not read
 	       const double n=(double)v.count_rows();
 	       for( std::size_t i=0; i<items.size(); ++i ){ std::cout << qtl::interval(n) << ','; }
 	       std::cout << '\n';
 	       return;
 	     }
-	     std::vector<double> count(items.size(),0);      // each item is evaluated as a call (COUNT is a per-row indicator in functab) and the values are summed
+	     std::vector<double> sum(items.size(),0), added(items.size(),0);      // each item is evaluated as a call, per row, and the values that are not unknown are added
 	     for( auto r:v ){
 	       auto p=path()+r;
 	       for( std::size_t i=0; i<items.size(); ++i ){
 	         qtl::expr e=items[i];
 	         const auto one=e.bind(names_for(from)).eval({},p);
-	         if( one.is_point() ){ count[i] += (double)(lex::number)one.l().value(); }
+	         if( one.is_point() ){ sum[i] += (double)(lex::number)one.l().value(); added[i] += 1; }
 	       }
 	     }
-	     for( std::size_t i=0; i<items.size(); ++i ){ std::cout << qtl::interval(count[i]) << ','; }
+	     for( std::size_t i=0; i<items.size(); ++i ){ std::cout << aggregate_table().at(*items[i].identifier).finish(sum[i],added[i]) << ','; }
 	     std::cout << '\n';
 	     return;
 	   }
@@ -1044,6 +1057,42 @@ static void statement_tests(){
     { int ge50=0; for( int i=0;i<N;++i ){ if( (i*37)%101>=50 ){ ++ge50; } }
       if( !got("SELECT COUNT(*) FROM cb;",{N}) || !got("SELECT COUNT(*) FROM cb WHERE col1 >= 50;",{ge50}) ){ ++bad; } }
     if( bad ){ ++failures; std::cerr << "statement test FAIL: COUNT over a larger table differs from the model in " << bad << " cases\n"; }
+  }
+  // (A one-character string such as 'x' IS the encoding of some number: strings carry no tag. The test uses a string that is not one.)
+  // SUM(x) and AVG(x): the values that are numbers are added; a string, a missing column and an unknown value are skipped, not counted
+  // in the divisor; rows stored twice are one row; SUM of nothing is 0 and AVG of nothing is 0/0, the engine's own division.
+  {
+    run({"INSERT INTO sm VALUES 1,10;","INSERT INTO sm VALUES 1,10;","INSERT INTO sm VALUES 2,20;","INSERT INTO sm VALUES 3,'not a number';","INSERT INTO sm VALUES 4;",
+         "INSERT INTO sm VALUES 5,2.5;","INSERT INTO sm VALUES 6,10;"});
+    auto line=[&](const std::string &q,const std::vector<qtl::interval> &want){ std::ostringstream o; for( auto const &w : want ){ o << w << ','; } return count(run({q}),"\n"+o.str()+"\n")==1; };
+    using I=qtl::interval;
+    const I zero_over_zero=I(0.0)/I(0.0);
+    std::vector<std::pair<std::string,bool>> checks={
+      {"SUM skips strings and missing columns, a stored duplicate is one row",line("SELECT SUM(col2) FROM sm;",{I(42.5)})},
+      {"AVG divides by the values added (4), not by the rows (6) or COUNT(col2) (5)",line("SELECT AVG(col2) FROM sm;",{I(10.625)})},
+      {"COUNT(col2) counts the string too",line("SELECT COUNT(col2) FROM sm;",{I(5.0)})},
+      {"SUM and AVG of a column every row has",line("SELECT SUM(col1) FROM sm;",{I(21.0)}) && line("SELECT AVG(col1) FROM sm;",{I(3.5)})},
+      {"WHERE",line("SELECT SUM(col2) FROM sm WHERE col1 >= 5;",{I(12.5)}) && line("SELECT AVG(col2) FROM sm WHERE col1 >= 5;",{I(6.25)})},
+      {"an expression argument",line("SELECT SUM(col1 * 2) FROM sm;",{I(42.0)})},
+      {"several aggregates in one pass",line("SELECT COUNT(*), SUM(col2), AVG(col2) FROM sm;",{I(6.0),I(42.5),I(10.625)})},
+      {"nothing satisfies WHERE: SUM is 0, AVG is 0/0",line("SELECT SUM(col2) FROM sm WHERE col1 > 100;",{I(0.0)}) && line("SELECT AVG(col2) FROM sm WHERE col1 > 100;",{zero_over_zero})},
+      {"only a string: SUM is 0, AVG is 0/0",line("SELECT SUM(col2) FROM sm WHERE col1 == 3;",{I(0.0)}) && line("SELECT AVG(col2) FROM sm WHERE col1 == 3;",{zero_over_zero})},
+    };
+    for( auto const &c : checks ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: SUM/AVG: " << c.first << "\n"; } }
+    expect("SUM() needs an argument",run({"SELECT SUM() FROM sm;"}),"error: SUM needs an argument",1);
+    expect("AVG() needs an argument",run({"SELECT AVG() FROM sm;"}),"error: AVG needs an argument",1);
+    expect("COUNT(*) is not what SUM() falls back to",run({"SELECT SUM() FROM sm;"}),"\n"+[&]{ std::ostringstream o; o << I(6.0) << ','; return o.str(); }()+"\n",0);
+    expect("a plain item next to SUM needs GROUP BY",run({"SELECT col1, SUM(col2) FROM sm;"}),"error: an aggregate cannot be mixed",1);
+    // a table that has split, values in eighths so that every sum is exact in whatever order the rows are read
+    int bad=0; const int N=300;
+    auto eighths=[](int i){ char b[32]; std::snprintf(b,sizeof b,"%.3f",i/8.0); return std::string(b); };
+    for( int i=0; i<N; ++i ){ run({"INSERT INTO sb VALUES "+std::to_string(i)+","+eighths(i)+";"}); }
+    for( int k : {-1,0,1,37,150,299,300,500} ){
+      double sum=0; int n=0; for( int i=0;i<N;++i ){ if( i>=k ){ sum += i/8.0; ++n; } }
+      const std::string w=" FROM sb WHERE col1 >= "+std::to_string(k)+";";
+      if( !line("SELECT SUM(col2)"+w,{I(sum)}) || !line("SELECT AVG(col2)"+w,{n ? I(sum)/I((double)n) : zero_over_zero}) || !line("SELECT COUNT(col2)"+w,{I((double)n)}) ){ ++bad; }
+    }
+    if( bad ){ ++failures; std::cerr << "statement test FAIL: SUM/AVG over a larger table differ from the model in " << bad << " cases\n"; }
   }
   // DATE, DATE_TO_DAYS, DAYS_TO_DATE: dates are ISO 8601 strings; a value that is not one is unknown
   {

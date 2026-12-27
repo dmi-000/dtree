@@ -688,6 +688,23 @@ inline static const std::map<std::string,functab_entry>functab={
        {"COUNT",{[](const std::vector<operand_t> &v)->operand_t{
           return operand_t(lex::scalar(lex::number((double)((v.empty() || !v[0].is_null()) ? 1 : 0))));
        }, /*pure=*/true}},
+       // SUM(x), AVG(x): the aggregates' per-row value: x when it is a single number, else unknown (a missing column, a string, a value
+       // that is not the canonical encoding of a number: strings carry no tag, so a one-character string such as 'a' IS a number by its
+       // bytes, and is added as one). The SQL layer adds the values that are not unknown and counts them; SUM is the sum (0 of nothing),
+       // AVG the sum divided by the number of values added, by the engine's own division, so AVG of nothing is 0/0, the universal range.
+       // A range argument is the universal range. Not range_exact.
+       {"SUM",{[](const std::vector<operand_t> &v)->operand_t{
+          if( v.size()!=1 || v[0].is_null() ){ return operand_t(nullptr); }
+          if( !v[0].is_point() ){ return operand_t(); }
+          if( !lex::is_canonical_number((lex::number)v[0].l().value()) ){ return operand_t(nullptr); }
+          return v[0];
+       }, /*pure=*/true}},
+       {"AVG",{[](const std::vector<operand_t> &v)->operand_t{
+          if( v.size()!=1 || v[0].is_null() ){ return operand_t(nullptr); }
+          if( !v[0].is_point() ){ return operand_t(); }
+          if( !lex::is_canonical_number((lex::number)v[0].l().value()) ){ return operand_t(nullptr); }
+          return v[0];
+       }, /*pure=*/true}},
        {"NUMERIC_TO_STRING",{[](const std::vector<operand_t> &v){
           std::stringstream s;
 	  int i=0;

@@ -1797,3 +1797,25 @@ Then COUNT of a leaf is its size always, `sorted_distinct_` is only for old file
 choice (a row id or count column). Cost: the insert needs a membership test; the sorted part is a binary search, the unsorted tail is not (a linear
 scan is up to a quarter of the leaf), so a hash index over the tail's offsets, dropped at merge, would be needed; old files may hold copies (merge
 would drop them); and the transaction journal in blockport2 must not journal an insert that does nothing. To measure before deciding.
+
+## 55. SUM and AVG (2026-12-26)
+
+`SELECT SUM(x), AVG(x), COUNT(*) ... [WHERE ...]` (single table, all items aggregates, as in section 54). An aggregate is a per-row function in
+`functab` plus a finish in `sql.h` (`aggregate_table()`); the select layer evaluates the whole call node for every row (never an extracted
+argument: section 54), adds the values that are not unknown and counts them, so the state is the pair (sum, number added), and the finish
+turns it into a value: COUNT the sum of its 1s and 0s, SUM the sum (0 of nothing), AVG `interval(sum) / interval(added)` by the engine's own
+division, so AVG of nothing is 0/0, the universal range, with no special case (section 48), and no NaN is ever built (a C++ double 0.0/0.0 would be
+one, and a NaN in `lex::number` breaks the ordering, AGENTS gotcha 1). The per-row SUM and AVG return the argument only when it is a canonical
+number point; a string, a missing column and an unknown value are skipped and are not in the divisor, so AVG is the sum over the values added,
+not over the rows or over COUNT(x). Strings carry no tag: a one-character string such as 'x' IS the encoding of some number and is added as one
+(the test uses a string that is not). A row stored twice is one row, as for COUNT. SUM() and AVG() with no argument are refused. The state is
+double: that is where higher precision plugs in later (a compensated pair, or exact decimal, as part of the interpretation; section 48).
+Not built: sums in `block_summary` (a leaf's sum without reading it), a registry `merge` (trivial for this state, left until something merges),
+aggregates in the join SELECT, MIN and MAX (identities `(inf,-)` and `(inf,+)`, section 48: how an end-of-order boundary is carried as a value is
+to be tested first), GROUP BY.
+Tests (sql.h): a table with a string, a missing column and a stored duplicate; WHERE; an expression argument; several aggregates in one pass;
+nothing selected; only a string; SUM() refused; a 300-row table that has split, with values in eighths so every sum is exact in any order,
+against a model for 8 thresholds. Controls, each failing the checks it should: SUM not skipping non-numbers (3 checks), AVG divided in C++ doubles
+(the empty and all-string cases and 2 cases of the larger table), AVG counting strings in its divisor (3 checks).
+Not a cause but worth knowing: three of my statement-test failures during this step were my own data (a one-character string that is a number;
+a helper that counted an echoed WHERE line); the tests that fail should be read before the code.
