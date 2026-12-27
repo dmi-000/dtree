@@ -498,7 +498,7 @@ static auto const select_clause=
 
 // SELECT DISTINCT list FROM table [WHERE cond]: the different rows of the list, in key order: GROUP BY every item
 static auto const select_distinct_clause=
-  (no_case[lit("SELECT")] >> KW("DISTINCT") > list_rule >> no_case[lit("FROM")] >> name_rule >> -where_clause)
+  ((no_case[lit("SELECT")] >> KW("DISTINCT")) > (list_rule >> no_case[lit("FROM")] >> name_rule >> -where_clause))
   [ ([](auto& ctx){
          using boost::fusion::at_c;
          const std::vector<qtl::expr> &items=at_c<0>(_attr(ctx));

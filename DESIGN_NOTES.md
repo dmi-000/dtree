@@ -1919,3 +1919,17 @@ operation whatever the column means: `order` (< > <= >=, MIN, MAX) is always all
 are ordinal (equality and order only; nominal merges into it, every stored column is at least ordinal), interval (adds difference and mean) and ratio (adds sum and scale). An id
 is ordinal, a zip code is interval-like with `NOT sum, scale, mean`, a date is interval, a count or a price is ratio. A comparison ACROSS kinds (a number against a string
 literal) is defined by bytes (strings sort below positive numbers) and usually a mistake: a separate kind-mismatch check, not a per-column class.
+
+**What C++ concepts suggest for the lint, and dimensional analysis (owner's questions, 2026-12-27; nothing built).** Too fine for a general lint: an offset that is right for one
+table and wrong for another (`zip - 90000` indexes table A, `zip - 80000` table B): that is a semantic requirement; the most the tool could take is a user-named tag at the
+point of intent (`AS(index_A, zip - 90000)`). From concepts: (1) a requirement is a set of VALID EXPRESSIONS, so a kind is a set of the atomic classes (sum, difference, scale,
+mean, text), and ordinal/interval/ratio are named aliases for sets, not a fixed chain; (2) concepts compose by conjunction (`ratio = interval and sum and scale`); (3) return-type
+requirements are result-kind propagation (`{ a - b } -> convertible_to<difference_of<T>>`); (4) the ASSOCIATED DIFFERENCE TYPE is the affine pair (`time_point - time_point` is a
+`duration`, `time_point + duration` a `time_point`): each kind names its difference kind (date to duration, zip to zip offset); (5) concepts check syntax and document semantics,
+as the lint would; (6) the most specific signature wins, and a warning names the one requirement that is missing. SI DIMENSIONAL ANALYSIS is the same machinery with a vector of
+integer exponents per kind: multiply adds, divide subtracts, a power with a constant exponent scales, + - comparison SUM AVG need equal dimensions, COUNT is dimensionless; SI is a
+preset of base dimensions (length, mass, time, current, temperature, amount, luminous intensity) and the base dimensions can be user-defined, which makes CURRENCY a dimension
+(USD plus EUR is a warning; times a rate converts). A kind would carry (dimension vector, allowed classes, affine flag); position and length are both dimension L and differ in the
+affine axis. An undeclared column is UNSPECIFIED, which is not dimensionless: no warnings for it. Each functab function needs a rule (ROUND, ABS keep the dimension, POWER with a
+constant scales it, SQRT halves it). Units (km to m, offset units such as degrees C) are the layer after dimensions and are left out. Order of work: atomic classes with
+point/quantity propagation first; keep the kind representation open to a dimension vector.

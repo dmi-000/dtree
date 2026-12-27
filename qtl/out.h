@@ -101,7 +101,7 @@ namespace qtl{
  //  rstr(char *) -> rstr<char *>;
   rstr(std::string) -> rstr<std::string>;
   namespace literals{
-    constexpr rstr<char const*>operator"" _r(char const*s,std::size_t){ return rstr<char const*>(s); }
+    constexpr rstr<char const*>operator""_r(char const*s,std::size_t){ return rstr<char const*>(s); }
   }
   using namespace literals;
   namespace ios_base{

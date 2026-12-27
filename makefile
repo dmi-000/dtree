@@ -8,8 +8,9 @@ CXXFLAGS := $(CXXSTD) -fno-omit-frame-pointer
 # Boost include (if needed). Not detected by operating system: the Homebrew location is used if it is there.
 # BOOST_INC is for the rules below that do not use CXXFLAGS; override it (make BOOST_INC=-I/path) if Boost is elsewhere.
 ifneq ($(wildcard /opt/homebrew/include/boost/version.hpp),)
-  CXXFLAGS += -I/opt/homebrew/include
-  BOOST_INC ?= -I/opt/homebrew/include
+  # -isystem, not -I: Boost's own deprecation warnings (Spirit X3 instantiating std::basic_string<unsigned char> under libc++) are not ours to fix
+  CXXFLAGS += -isystem /opt/homebrew/include
+  BOOST_INC ?= -isystem /opt/homebrew/include
 endif
 BOOST_INC ?=
 
