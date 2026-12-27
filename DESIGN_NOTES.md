@@ -1952,3 +1952,17 @@ EXACT after every split (the fast split gives the halves the parent's ranges, wh
 pruning and wrong for an answer). Two ways to get there: make every column's range exact in the fast split (the sorted part is ordered by column 0 then column 1 and so on, so
 column 1's range inside a run of one column-0 value is its first and last row: exact only when column 0 is constant in the leaf), or flag a summary as exact and keep the flag
 through insert, erase and the splits. Neither is built; MIN and MAX read the rows.
+
+## 60. Aggregates and GROUP BY in the join SELECT (2026-12-27)
+
+The fold of sections 54, 55, 56 and 58 is now ONE function, `aggregate_rows(items, group, for_each_row, eval_on)` in sql.h, and the SELECT on a table and the SELECT on a join both call it: the
+caller says how to visit the rows (a table: the rows the query returns; a join: the joined rows that satisfy WHERE) and how to evaluate an expression on a row (a table: bind the names and
+evaluate on the row's path; a join: bind the names, shifted to the tables' offsets, and evaluate on the wide row). `COUNT(*)` and `COUNT(column)` counted by leaf (section 59) stay a table-only
+shortcut in `run_select`. In the join rule `GROUP BY keys` follows WHERE; `*` with GROUP BY is refused; DISTINCT is not in the join SELECT (the DISTINCT rule is for one table).
+A row with no partner in a LEFT JOIN is one row (COUNT(*) counts it) whose columns of the other table are unknown (COUNT(column), SUM, AVG, MIN, MAX skip them; a group of such rows has COUNT(column) 0,
+SUM 0, AVG 0/0, MIN and MAX the projective infinity).
+Tests (sql.h, after the join tests, on j1 and j2 of those tests): COUNT(*) of the 6 pairs; a count per key; only aggregates with GROUP BY (one row per key); a left join (COUNT(*) 7, COUNT(j2.b) 6, and per
+key 0, 4, 1, 1); MIN and MAX of a string column; MIN of a column with no partner (the infinity); SUM and AVG (16 and 16/6); WHERE; GROUP BY on a column of the second table; nothing selected, with and without
+GROUP BY; the three errors. Controls, each caught: the join fold ignoring WHERE (4 checks), the join never taking the aggregate path (all of them). Moving the fold out of `run_select` changed no result:
+every earlier test still passes.
+Not built: DISTINCT over a join; aggregates over a join through a store shortcut (every joined row is read, as it must be: the pairs are made by the join).

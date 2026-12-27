@@ -174,3 +174,13 @@ machine (so the ratios mean more than the seconds). `count_rows()` against count
   `col0 == 7` (202 rows): 0.0001 s. In each the warm-up had split the store so that one leaf held exactly the rows of the query.
 - The 12x is the tail: a freshly loaded leaf has an unsorted tail, which `distinct_rows` sorts as views (n log n) to count the different rows;
   a merged leaf with no equal rows would cost nothing. The shortcut applies to COUNT(*) alone; `COUNT(x)` and expressions still read rows.
+
+## Prefix search across branches, by instructions retired (2026-12-27, `tools/bench/prefix.cpp`, -O2)
+200,000 rows, 500 one-column and 500 two-column prefix queries. Other projects share this machine, so the measure is INSTRUCTIONS RETIRED (`/usr/bin/time -l`;
+it barely moves with load: spread 0.1% to 0.7% over 6 to 8 alternating runs) with the fastest and median wall times beside it. Answers (checksums) are identical in every build.
+- generalize alone: merge base c2f7ea9 31.57 G, 37064b0 31.65 G, 1855d65 31.59 G (rows evaluated 2,411,449 / 2,411,449 / 2,405,325): no extra work from generalize.
+- blockport2 (9cb6d81) alone: 5.16 G instructions, 0.115 s for the 1-column queries, 0 rows evaluated: about 6x fewer instructions and 12x faster than generalize on this benchmark
+  (its prefix lookups search the sorted leaf, so no row is evaluated once the store has learned the split).
+- blockport2 merged with generalize 1855d65 (merge done in a scratch worktree by MERGING_blockport2.md; the same two conflicts): 5.19 G, instructions +0.62% over blockport2,
+  cycles +0.2%, fastest 1-column time 0.109 s against 0.101 s (+7.5%) but the medians differ by 2.3% (0.1158 against 0.1132); rows evaluated and answers identical.
+  So there is a real but small cost in instructions (under 1%); a 6% wall-time difference measured on a shared machine is mostly noise, and the instruction count is the number to compare.
