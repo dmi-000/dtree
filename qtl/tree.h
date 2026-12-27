@@ -705,6 +705,20 @@ inline static const std::map<std::string,functab_entry>functab={
           if( !lex::is_canonical_number((lex::number)v[0].l().value()) ){ return operand_t(nullptr); }
           return v[0];
        }, /*pure=*/true}},
+       // MIN(x), MAX(x): the aggregates' per-row value: x itself when it is a single value (any value: the smallest and the largest are
+       // found by the order of the encoded bytes, which is the engine's order and needs no reading of numbers or strings), else unknown
+       // (a missing column, the computed infinity, which is not a value to compare). A range argument is the universal range. The SQL layer
+       // keeps the smallest or largest and answers the projective infinity when there was none (DESIGN_NOTES section 56). Not range_exact.
+       {"MIN",{[](const std::vector<operand_t> &v)->operand_t{
+          if( v.size()!=1 || v[0].is_null() || v[0].is_inf_point() ){ return operand_t(nullptr); }
+          if( !v[0].is_point() ){ return operand_t(); }
+          return v[0];
+       }, /*pure=*/true}},
+       {"MAX",{[](const std::vector<operand_t> &v)->operand_t{
+          if( v.size()!=1 || v[0].is_null() || v[0].is_inf_point() ){ return operand_t(nullptr); }
+          if( !v[0].is_point() ){ return operand_t(); }
+          return v[0];
+       }, /*pure=*/true}},
        {"NUMERIC_TO_STRING",{[](const std::vector<operand_t> &v){
           std::stringstream s;
 	  int i=0;

@@ -332,12 +332,15 @@ static auto const insert_clause=
 // COUNT(*) and COUNT() count the rows; COUNT(x) the rows where x is not unknown; SUM(x) is 0 and AVG(x) is 0/0 (the universal range, by the
 // engine's own division) when nothing was added. When every item of the list is an aggregate the query returns one row (an aggregate is
 // an operator on the list of rows; DESIGN_NOTES sections 48 and 54). Mixed with plain items it needs GROUP BY, which does not exist yet.
-struct aggregate_def { std::function<qtl::interval(double sum,double added)> finish; bool needs_argument; };
+enum class aggregate_kind { sum, smallest, largest };
+struct aggregate_def { aggregate_kind kind; std::function<qtl::interval(double sum,double added)> finish; bool needs_argument; };
 static inline const std::map<std::string,aggregate_def> &aggregate_table(){
   static const std::map<std::string,aggregate_def> t{
-    {"COUNT",{[](double s,double){ return qtl::interval(s); }, false}},
-    {"SUM",  {[](double s,double){ return qtl::interval(s); }, true}},
-    {"AVG",  {[](double s,double n){ return qtl::interval(s)/qtl::interval(n); }, true}},
+    {"COUNT",{aggregate_kind::sum,      [](double s,double){ return qtl::interval(s); }, false}},
+    {"SUM",  {aggregate_kind::sum,      [](double s,double){ return qtl::interval(s); }, true}},
+    {"AVG",  {aggregate_kind::sum,      [](double s,double n){ return qtl::interval(s)/qtl::interval(n); }, true}},
+    {"MIN",  {aggregate_kind::smallest, nullptr, true}},      // the smallest encoded value, or the projective infinity (above and below every value) when there was none
+    {"MAX",  {aggregate_kind::largest,  nullptr, true}},
   };
   return t;
 }
@@ -392,15 +395,26 @@ static auto const select_clause=
 	       return;
 	     }
 	     std::vector<double> sum(items.size(),0), added(items.size(),0);      // each item is evaluated as a call, per row, and the values that are not unknown are added
+	     std::vector<std::optional<std::string>> best(items.size());           // MIN and MAX: the smallest or largest encoded value so far (byte order is the engine's order)
 	     for( auto r:v ){
 	       auto p=path()+r;
 	       for( std::size_t i=0; i<items.size(); ++i ){
 	         qtl::expr e=items[i];
 	         const auto one=e.bind(names_for(from)).eval({},p);
-	         if( one.is_point() ){ sum[i] += (double)(lex::number)one.l().value(); added[i] += 1; }
+	         if( !one.is_point() ){ continue; }
+	         switch( aggregate_table().at(*items[i].identifier).kind ){
+	         case aggregate_kind::sum:      sum[i] += (double)(lex::number)one.l().value(); added[i] += 1; break;
+	         case aggregate_kind::smallest: { const std::string b(one.l().value()._this._this); if( !best[i] || b < *best[i] ){ best[i]=b; } } break;
+	         case aggregate_kind::largest:  { const std::string b(one.l().value()._this._this); if( !best[i] || *best[i] < b ){ best[i]=b; } } break;
+	         }
 	       }
 	     }
-	     for( std::size_t i=0; i<items.size(); ++i ){ std::cout << aggregate_table().at(*items[i].identifier).finish(sum[i],added[i]) << ','; }
+	     for( std::size_t i=0; i<items.size(); ++i ){
+	       const auto &def=aggregate_table().at(*items[i].identifier);
+	       if( def.kind==aggregate_kind::sum ){ std::cout << def.finish(sum[i],added[i]) << ','; }
+	       else if( best[i] ){ std::cout << qtl::interval(lex::scalar(lex::raw(*best[i]))) << ','; }
+	       else{ std::cout << qtl::interval::infinity() << ','; }      // MIN or MAX of nothing: the projective infinity, the identity of both
+	     }
 	     std::cout << '\n';
 	     return;
 	   }
@@ -1083,6 +1097,30 @@ static void statement_tests(){
     expect("AVG() needs an argument",run({"SELECT AVG() FROM sm;"}),"error: AVG needs an argument",1);
     expect("COUNT(*) is not what SUM() falls back to",run({"SELECT SUM() FROM sm;"}),"\n"+[&]{ std::ostringstream o; o << I(6.0) << ','; return o.str(); }()+"\n",0);
     expect("a plain item next to SUM needs GROUP BY",run({"SELECT col1, SUM(col2) FROM sm;"}),"error: an aggregate cannot be mixed",1);
+    // MIN(x) and MAX(x): the smallest and largest by the order of the encoded values (numbers by their value; strings by their bytes;
+    // a column of both by bytes), unknown values skipped; of nothing the projective infinity, which is above and below every value.
+    run({"INSERT INTO mn VALUES 1,10;","INSERT INTO mn VALUES 2,20;","INSERT INTO mn VALUES 3,2.5;","INSERT INTO mn VALUES 4;","INSERT INTO mn VALUES 5,-4;",
+         "INSERT INTO ms VALUES 1,'pear';","INSERT INTO ms VALUES 2,'apple';","INSERT INTO ms VALUES 3,'fig';","INSERT INTO ms VALUES 4,'figs';",
+         "INSERT INTO mx VALUES 1,5;","INSERT INTO mx VALUES 2,'abc';",
+         "INSERT INTO ml VALUES 1,'a-long-common-beginning-then-2';","INSERT INTO ml VALUES 2,'a-long-common-beginning-then-1';",
+         "INSERT INTO mh VALUES 1,'a-long-common-beginning-then-1';","INSERT INTO mh VALUES 2,'a-long-common-beginning-then-2';"});
+    const I infinity=I::infinity();
+    std::vector<std::pair<std::string,bool>> mm={
+      {"MIN and MAX of numbers, a missing column skipped",line("SELECT MIN(col2) FROM mn;",{I(-4.0)}) && line("SELECT MAX(col2) FROM mn;",{I(20.0)})},
+      {"MIN and MAX of a column every row has",line("SELECT MIN(col1) FROM mn;",{I(1.0)}) && line("SELECT MAX(col1) FROM mn;",{I(5.0)})},
+      {"MIN and MAX of strings, a string that begins another is the larger",line("SELECT MIN(col2) FROM ms;",{I(lex::scalar(std::string("apple")))}) && line("SELECT MAX(col2) FROM ms;",{I(lex::scalar(std::string("pear")))})},
+      {"a column of a string and a number: by bytes, the string is the smaller",line("SELECT MIN(col2) FROM mx;",{I(lex::scalar(std::string("abc")))}) && line("SELECT MAX(col2) FROM mx;",{I(5.0)})},
+      {"long strings that differ only at the end (a double could not tell them apart): the order is the bytes'",
+         line("SELECT MIN(col2) FROM ml;",{I(lex::scalar(std::string("a-long-common-beginning-then-1")))}) && line("SELECT MAX(col2) FROM mh;",{I(lex::scalar(std::string("a-long-common-beginning-then-2")))})},
+      {"WHERE",line("SELECT MIN(col2) FROM mn WHERE col1 >= 3;",{I(-4.0)}) && line("SELECT MAX(col2) FROM mn WHERE col1 >= 3;",{I(2.5)})},
+      {"an expression argument",line("SELECT MIN(col1 * 2) FROM mn;",{I(2.0)}) && line("SELECT MAX(col1 * 2) FROM mn;",{I(10.0)})},
+      {"several aggregates in one pass",line("SELECT COUNT(*), MIN(col1), MAX(col1), SUM(col1) FROM mn;",{I(5.0),I(1.0),I(5.0),I(15.0)})},
+      {"of nothing: the projective infinity, for both",line("SELECT MIN(col2) FROM mn WHERE col1 > 100;",{infinity}) && line("SELECT MAX(col2) FROM mn WHERE col1 > 100;",{infinity})},
+      {"only unknown values (no row has the column): the projective infinity",line("SELECT MIN(col2) FROM mn WHERE col1 == 4;",{infinity}) && line("SELECT MAX(col2) FROM mn WHERE col1 == 4;",{infinity})},
+    };
+    for( auto const &c : mm ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: MIN/MAX: " << c.first << "\n"; } }
+    expect("MIN() needs an argument",run({"SELECT MIN() FROM mn;"}),"error: MIN needs an argument",1);
+    expect("MAX() needs an argument",run({"SELECT MAX() FROM mn;"}),"error: MAX needs an argument",1);
     // a table that has split, values in eighths so that every sum is exact in whatever order the rows are read
     int bad=0; const int N=300;
     auto eighths=[](int i){ char b[32]; std::snprintf(b,sizeof b,"%.3f",i/8.0); return std::string(b); };
@@ -1091,8 +1129,10 @@ static void statement_tests(){
       double sum=0; int n=0; for( int i=0;i<N;++i ){ if( i>=k ){ sum += i/8.0; ++n; } }
       const std::string w=" FROM sb WHERE col1 >= "+std::to_string(k)+";";
       if( !line("SELECT SUM(col2)"+w,{I(sum)}) || !line("SELECT AVG(col2)"+w,{n ? I(sum)/I((double)n) : zero_over_zero}) || !line("SELECT COUNT(col2)"+w,{I((double)n)}) ){ ++bad; }
+      if( !line("SELECT MIN(col2)"+w,{n ? I(std::max(k,0)/8.0) : I::infinity()}) || !line("SELECT MAX(col2)"+w,{n ? I((N-1)/8.0) : I::infinity()})
+          || !line("SELECT MIN(col1)"+w,{n ? I((double)std::max(k,0)) : I::infinity()}) || !line("SELECT MAX(col1)"+w,{n ? I((double)(N-1)) : I::infinity()}) ){ ++bad; }
     }
-    if( bad ){ ++failures; std::cerr << "statement test FAIL: SUM/AVG over a larger table differ from the model in " << bad << " cases\n"; }
+    if( bad ){ ++failures; std::cerr << "statement test FAIL: SUM/AVG/MIN/MAX over a larger table differ from the model in " << bad << " cases\n"; }
   }
   // DATE, DATE_TO_DAYS, DAYS_TO_DATE: dates are ISO 8601 strings; a value that is not one is unknown
   {

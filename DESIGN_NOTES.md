@@ -1819,3 +1819,31 @@ against a model for 8 thresholds. Controls, each failing the checks it should: S
 (the empty and all-string cases and 2 cases of the larger table), AVG counting strings in its divisor (3 checks).
 Not a cause but worth knowing: three of my statement-test failures during this step were my own data (a one-character string that is a number;
 a helper that counted an echoed WHERE line); the tests that fail should be read before the code.
+
+## 56. MIN and MAX; the identity is the projective infinity (2026-12-26; tools/spikes/end_of_order_spike.cpp)
+
+**The question** (section 48, the owner's proposal): MIN of nothing is `(inf,-)`, the end of the order above every value, and MAX of nothing is
+`(inf,+)`, the end below every value, the identities of min and max. How is an end of the order carried as a value? The spike printed and
+compared the candidates against 5, a string, and the empty value:
+- both ends `(inf,-)`: the universal interval (`is_universal`): every comparison is U. Unusable as a value.
+- both ends `(inf,+)`: prints `( TRUE )`, is below 5 and 'zzz' but ABOVE the stored empty value, so `max` of it and `''` would be it, not `''`:
+  not an exact identity.
+- the number overflow codes (`\xff\xff`, `\1\1`): points that sort correctly against numbers, but strings can be above `\xff\xff`.
+- `interval::infinity()`, the computed projective infinity: prints `""_s`, a point; as the left operand of a comparison it is the lowest (`inf < 5`
+  T), and as the right operand the highest (section 49's position rule). It is the single point at infinity seen from either side, which is what
+  `(inf,-)` and `(inf,+)` are, so ONE value is the identity of both: `min(x, inf)` is x and `max(inf, x)` is x. That is what MIN and MAX of
+  nothing return. (Printed, MIN of nothing and MAX of nothing look the same, `""_s`; the stored empty value prints the same way.)
+
+**MIN and MAX of a column are byte order** (the owner: the smallest and largest do not depend on the implementation): the per-row function in
+`functab` returns the argument when it is a single value, else unknown (a missing column; the computed infinity, which is not a value to
+compare); the select layer keeps the smallest or largest ENCODED value. Numbers compare by their value because the encoding orders them; strings
+by their bytes (a string that begins another is the larger); a column of both by bytes, so a string is below a positive number. No number is read
+or converted. The stored empty value is the lowest value, as everywhere (section 49). Comparison by the decoded double would not do: strings
+that differ only after the double's digits compare equal (control c below).
+Tests (sql.h): numbers with a missing column, a column every row has, strings, a string and a number, long strings that differ only at the end,
+WHERE, an expression argument, several aggregates, nothing selected, only unknown values, MIN() refused, and a 300-row table that has split
+against a model. Controls, each failing the checks it should: MIN keeping the larger (6+ checks), the answer for nothing being the universal
+range (3 checks), comparison by the decoded double (the long-strings check; it passed before that check existed: the first set of strings could
+not tell the two apart, which is why the check was added).
+Not built: MIN and MAX from a leaf's `column_range` without reading its rows (the summary holds exactly the smallest and largest encoded value of
+a column, but a covered leaf must also have every row carry the column; the same condition as COUNT(col)), aggregates in the join SELECT, GROUP BY.
