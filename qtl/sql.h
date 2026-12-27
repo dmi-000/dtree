@@ -404,10 +404,25 @@ static void run_select(const boost::variant<std::string,std::vector<qtl::expr>> 
 	       if( key_of[i]<0 ){ std::cout << "error: " << items[i].stringify() << " is neither an aggregate nor in GROUP BY\n"; return; }
 	     }
 	     for( auto const &e : items ){ if( is_aggregate(e) && aggregate_table().at(*e.identifier).needs_argument && e.branches.empty() ){ std::cout << "error: " << *e.identifier << " needs an argument\n"; return; } }
-	     bool only_rows=!grouped; for( auto const &e : items ){ if( !is_aggregate(e) || *e.identifier!="COUNT" || !e.branches.empty() ){ only_rows=false; } }
-	     if( only_rows ){      // COUNT(*) alone, no GROUP BY: the store counts, and a leaf whose rows all qualify is not read
-	       const double n=(double)v.count_rows();
-	       for( std::size_t i=0; i<items.size(); ++i ){ std::cout << qtl::interval(n) << ','; }
+	     // Without GROUP BY, a list of COUNT(*) and COUNT(column) is counted by the store: a leaf whose rows all qualify, and all have the column, is
+	     // counted whole and not read (section 54). COUNT of an expression is not: it reads the rows.
+	     std::vector<std::size_t> need(items.size(),0);      // the number of columns a row must have to be counted by COUNT(item)
+	     bool leaf_count=!grouped;
+	     for( std::size_t i=0; i<items.size() && leaf_count; ++i ){
+	       if( !is_aggregate(items[i]) || *items[i].identifier!="COUNT" ){ leaf_count=false; break; }
+	       if( items[i].branches.empty() ){ need[i]=0; continue; }
+	       qtl::expr probe=items[i]; qtl::expr bound=probe.bind(names_for(from));         // read only: which column the argument is, after the names are bound
+	       const auto &arg=bound.branches[0];
+	       if( arg.o==qtl::op::column && arg.identifier && !arg.identifier->empty() && arg.identifier->find_first_not_of("0123456789")==std::string::npos ){
+	         need[i]=std::stoul(*arg.identifier)+1;
+	       }else{ leaf_count=false; }
+	     }
+	     if( leaf_count ){
+	       std::map<std::size_t,double> counted;
+	       for( std::size_t i=0; i<items.size(); ++i ){
+	         if( !counted.count(need[i]) ){ counted[need[i]]=(double)v.count_rows(need[i]); }
+	         std::cout << qtl::interval(counted[need[i]]) << ',';
+	       }
 	       std::cout << '\n';
 	       return;
 	     }
@@ -1121,6 +1136,17 @@ static void statement_tests(){
       int want_ge=0, want_eq=0; for( int i=0; i<N; ++i ){ const int a=(i*37)%101; if( a>=k ){ ++want_ge; } if( a==k ){ ++want_eq; } }
       if( !got("SELECT COUNT(*) FROM cb WHERE col1 >= "+std::to_string(k)+";",{want_ge}) || !got("SELECT COUNT(col2) FROM cb WHERE col1 == "+std::to_string(k)+";",{want_eq}) ){ ++bad; }
     }
+    // COUNT(column) over rows of different widths, in a table that has split: a leaf is counted whole only if every row has the column
+    { const int M=300; int w2=0, w3=0;
+      for( int i=0; i<M; ++i ){
+        std::string row=std::to_string(i); if( i%3 ){ row+=","+std::to_string(i%11); if( i%5==0 ){ row+=","+std::to_string(i%13); } }
+        run({"INSERT INTO cw3 VALUES "+row+";"}); }
+      for( int k : {-1,0,1,50,150,299,300} ){
+        int n=0, n2=0, n3=0; for( int i=0;i<M;++i ){ if( i>=k ){ ++n; if( i%3 ){ ++n2; if( i%5==0 ){ ++n3; } } } }
+        if( !got("SELECT COUNT(*), COUNT(col1), COUNT(col2), COUNT(col3) FROM cw3 WHERE col1 >= "+std::to_string(k)+";",{n,n,n2,n3}) ){ ++bad; }
+        if( !got("SELECT COUNT(col2) FROM cw3 WHERE col1 >= "+std::to_string(k)+";",{n2}) || !got("SELECT COUNT(col3 + 1) FROM cw3 WHERE col1 >= "+std::to_string(k)+";",{n3}) ){ ++bad; }
+      }
+      (void)w2; (void)w3; }
     if( !got("SELECT COUNT(*) FROM cb;",{N}) ){ ++bad; }
     // rows stored twice are one row: COUNT(*) is the number of different rows, as SELECT shows them
     run({"INSERT INTO cd VALUES 1,'a';","INSERT INTO cd VALUES 1,'a';","INSERT INTO cd VALUES 2,'b';","INSERT INTO cd VALUES 2,'b';","INSERT INTO cd VALUES 2,'b';","INSERT INTO cd VALUES 3;"});

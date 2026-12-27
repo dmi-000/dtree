@@ -1933,3 +1933,22 @@ preset of base dimensions (length, mass, time, current, temperature, amount, lum
 affine axis. An undeclared column is UNSPECIFIED, which is not dimensionless: no warnings for it. Each functab function needs a rule (ROUND, ABS keep the dimension, POWER with a
 constant scales it, SQRT halves it). Units (km to m, offset units such as degrees C) are the layer after dimensions and are left out. Order of work: atomic classes with
 point/quantity propagation first; keep the kind representation open to a dimension vector.
+
+## 59. COUNT(column) counted by leaf; why MIN and MAX are not (2026-12-27)
+
+`SELECT COUNT(*), COUNT(col1), COUNT(col3) FROM t [WHERE ...]` with no GROUP BY is counted by the store: `lval::count_rows(need_columns)` counts the DIFFERENT rows that have at least
+`need_columns` columns; a leaf the predicate covers (or any leaf when there is no predicate) is counted whole, without reading its rows, when every row has the columns
+(`block::min_columns() >= need_columns`; the fewest-columns count may be too small, never too large, so a wrong answer is impossible and a leaf with short rows is read), and
+its distinct count is known (section 54). The rows of a leaf that is read are counted if they have the columns. The SQL layer binds the names and looks only at which column
+the argument is (`op::column`, its index plus one is `need_columns`); `COUNT(col1 + 1)` and every other expression read the rows, as before. NOTE for SQL tables: the store's
+column 0 is the table name (the handle's prefix), so `col1` is store column 1; `COUNT(colK)` needs K+1 columns.
+Tests: store 45d (counts with need 1, 2, 3 for every predicate and for no predicate, rows stored once and up to three times, against a row-by-row count with the shortcut off
+and against a model: 598 and 592 comparisons), sql (a 300-row table that has split whose rows have one, two or three columns: COUNT(*), COUNT(col1), COUNT(col2), COUNT(col3)
+in one query, and COUNT(col3 + 1), for seven thresholds). Controls, caught by both the store test and the sql test: the leaf count ignoring the width requirement, and the rows
+read not being filtered by width.
+**MIN and MAX from the leaf summary are not built, and the reason is exactness.** `block_summary` holds a smallest and largest encoded value per column, but only column 0 is
+EXACT after every split (the fast split gives the halves the parent's ranges, which are never narrower and may be wider; `split_sorted_column0` makes column 0 exact, section
+45). In an SQL table column 0 is the table name, so the column a user means is column 1 or later, whose range may be too wide for a minimum or a maximum (too wide is safe for
+pruning and wrong for an answer). Two ways to get there: make every column's range exact in the fast split (the sorted part is ordered by column 0 then column 1 and so on, so
+column 1's range inside a run of one column-0 value is its first and last row: exact only when column 0 is constant in the leaf), or flag a summary as exact and keep the flag
+through insert, erase and the splits. Neither is built; MIN and MAX read the rows.

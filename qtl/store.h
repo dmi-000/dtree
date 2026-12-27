@@ -1977,10 +1977,11 @@ freed by thread T0 here:
      }
      // The number of different rows in view. The same rows a loop over this handle would visit, and so the same number as counting
      // them one by one; a leaf that is wholly in view and can say how many different rows it holds is not read (count_sink).
-     std::size_t count_rows(){
-       count_sink sink; auto *old = active_count_sink; active_count_sink = &sink;
+     // need_columns: count only the rows that have at least that many columns (COUNT(x) of the column x = need_columns - 1); 0 counts every row.
+     std::size_t count_rows(std::size_t need_columns = 0){
+       count_sink sink; sink.need_columns = need_columns; auto *old = active_count_sink; active_count_sink = &sink;
        std::size_t n = 0;
-       try{ for( auto r : *this ){ (void)r; ++n; } }catch( ... ){ active_count_sink = old; throw; }
+       try{ for( auto r : *this ){ if( r.size() >= need_columns ){ ++n; } } }catch( ... ){ active_count_sink = old; throw; }
        active_count_sink = old;
        return n + sink.n;
      }
@@ -2130,7 +2131,9 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // when there is no predicate) adds its number of DIFFERENT rows (block::distinct_rows, which does not read a column) to the sink
   // instead of yielding them one by one; a leaf that cannot say (a row stored twice in its sorted part) is read as before. A leaf
   // reached by a second path is skipped: the lattice is a DAG, and the rows that satisfy the predicate do not depend on the path.
-  struct count_sink { std::size_t n = 0; std::unordered_set<const void*> visited; };
+  // need_columns: COUNT(x) counts the rows that HAVE column k, so a leaf is counted whole only when every row has it (block::min_columns,
+  // which may be too small, never too large); 0 for COUNT(*).
+  struct count_sink { std::size_t n = 0; std::size_t need_columns = 0; std::unordered_set<const void*> visited; };
   inline static count_sink *active_count_sink = nullptr;
   inline static bool count_shortcut = true;        // off: every row is yielded and counted (for tests and timing)
   inline static bool use_leaf_ranges = true;       // off: a leaf is judged by its path alone, not by the values it holds
@@ -2186,7 +2189,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
         // leaf that is not covered, fold the rows that pass the predicate in one at a time. An
         // interior vertex whose whole subtree is covered could carry the combined summary of its
         // children, so that no descent is needed (DESIGN_NOTES.md section 14d).
-        if( active_count_sink && count_shortcut ){
+        if( active_count_sink && count_shortcut && v->leaf().min_columns() >= active_count_sink->need_columns ){
           if( auto d=v->leaf().distinct_rows() ){ active_count_sink->n += *d; ++traversal_stats::leaves_counted; traversal_stats::rows_counted += *d; co_return; }
         }
         // The block is borrowed, not copied: reading writes nothing. Modifying the store while a query is
@@ -2201,7 +2204,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
           ++it;
         }
       }else{
-        if( active_count_sink && count_shortcut && !e.has_value() ){       // no predicate: every row of the leaf counts
+        if( active_count_sink && count_shortcut && !e.has_value() && v->leaf().min_columns() >= active_count_sink->need_columns ){       // no predicate: every row of the leaf counts
           if( auto d=v->leaf().distinct_rows() ){ active_count_sink->n += *d; ++traversal_stats::leaves_counted; traversal_stats::rows_counted += *d; co_return; }
         }
         co_yield search_leaf(l,p,e);
@@ -3885,6 +3888,21 @@ using namespace lex::literals;
         for( int v : {0,3,17,30} ){
           std::size_t want = 0; for( auto const &r : all ){ if( r.size() && r[0] == lex::scalar(v) ){ ++want; } }
           check("prefix handle", epl.s[std::vector<lex::scalar>{lex::scalar(v)}], want);
+        }
+        // COUNT(x) counts the rows that have the column: count_rows(need) with need = 1, 2, 3 against counting the loop's rows with at least that many
+        // columns (shortcut off) and against the model; rows here have one to three columns, so leaves with short rows must be read, not counted whole
+        for( std::size_t need : {1,2,3} ){
+          for( auto const &e : preds ){
+            std::size_t want = 0; for( auto const &r : all ){ if( r.size() >= need && adm(e, r) == qtl::kleen::T ){ ++want; } }
+            qtl::store::count_shortcut = false; std::size_t by_rows = 0; for( auto r : epl.s[e] ){ if( r.size() >= need ){ ++by_rows; } }
+            qtl::store::count_shortcut = true; qtl::traversal_stats::reset();
+            const std::size_t got = epl.s[e].count_rows(need); ++checks; counted_whole += qtl::traversal_stats::leaves_counted;
+            if( got != by_rows || got != want ){ ++f45d; std::cerr << "§45d FAIL need " << need << " " << e.stringify() << ": count_rows " << got << ", by rows " << by_rows << ", model " << want << "\n"; }
+          }
+          std::size_t want = 0; for( auto const &r : all ){ if( r.size() >= need ){ ++want; } }
+          qtl::store::count_shortcut = true; qtl::traversal_stats::reset();
+          const std::size_t got = epl.s[std::vector<lex::scalar>{}].count_rows(need); ++checks; counted_whole += qtl::traversal_stats::leaves_counted;
+          if( got != want ){ ++f45d; std::cerr << "§45d FAIL need " << need << " no predicate: count_rows " << got << ", model " << want << "\n"; }
         }
         if( !dup && pass>0 ){     // two counts that may leave leaves unread: no predicate, and one that most rows satisfy
           // (the store is shared with the sections before this one, whose rows are in view too: strings, packs, rows stored twice)
