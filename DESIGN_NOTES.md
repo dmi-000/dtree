@@ -1867,3 +1867,55 @@ assignment would not, a problem only if a boundary with a zero sign is ever assi
 except `path.h:61` `while(size() <= s.d)`, which would grow without end for a negative column. Not done: the 160 unused-parameter/variable/function warnings; the
 `-isystem` change to the makefile (it takes the default build from four warnings to one, the `operator"" _r` spelling in out.h); `-Wall` in the normal build.
 Lesson: a warning that says "all paths call itself" was worth reading before anything else; two of the three sat in copy-pasted operator macros.
+
+## 58. GROUP BY and DISTINCT (2026-12-27)
+
+`SELECT items FROM t [WHERE cond] [GROUP BY k1, k2, ...]` and `SELECT DISTINCT items FROM t [WHERE cond]` (single table; refused in the join SELECT, which has no
+aggregates either). GROUP BY is the operator on lists of sections 48 and 54: the rows that satisfy WHERE are split by the key list and each group is folded as an
+aggregate list is (COUNT, SUM, AVG, MIN, MAX share one state per group). DISTINCT is GROUP BY every item, so it needs no code of its own (it refuses an aggregate).
+- **Order.** Groups come out in the order of their keys, the engine's byte order (a `std::map` on the framed key; no sort step). It is part of the semantics: a
+  group whose key is unknown comes first; strings sort below positive numbers, as everywhere (MIN and MAX, section 56).
+- **The key is framed.** Each key expression contributes two scalars, a flag (0 unknown, 1 known) and the value, framed by `lex::vector` as PACK frames its
+  components, so ('a','bc') and ('ab','c') are different groups, and an unknown key is a group of its own, not the stored empty value. A key that is the computed
+  infinity is unknown too.
+- **What a select list may hold.** With GROUP BY a plain item must be one of the key expressions (the same text); anything else is an error ("is neither an aggregate
+  nor in GROUP BY"), not a value from some row. With no aggregate it is DISTINCT. Without GROUP BY every item must be an aggregate and there is ONE result row, even
+  for no rows; with GROUP BY, no rows is no result rows. `SELECT COUNT(*) ... GROUP BY k` is one count per group; the COUNT(*) leaf shortcut of section 54 is for the
+  ungrouped query only. An empty GROUP BY is an error.
+- **Rows stored twice are one row** (the rows the query sees are distinct, section 54), so a count per group is a count of different rows.
+Grammar: `KW("GROUP") > KW("BY") > list_rule` after WHERE (`KW` now defined before `select_clause`, so GROUP is a keyword and not the start of a name); the join rule,
+which is tried first, backtracks on it. The body of the SELECT rule is `run_select(list, from, where, group)`, called by the SELECT rule and by SELECT DISTINCT.
+Tests (sql.h): a count, SUM and AVG, MIN and MAX per key, only aggregates (one row per key, not one total), no aggregate, WHERE, an expression key (FLOOR(col1 / 2)),
+an unknown key, nothing selected, a plain item that is not a key, an empty GROUP BY, keys that join to the same bytes, the whole key against its first column, and a
+300-row table that has split against a model (count, SUM, MIN, MAX per key; totals; DISTINCT); DISTINCT of one column, two columns, an unknown value, rows stored twice,
+WHERE, an expression, an aggregate refused. Controls, each failing the check it targets: the COUNT(*) fast path not gated on GROUP BY, the key being its first
+expression only, the key components joined without framing, a row with an unknown key dropped, DISTINCT without grouping. Two of my first controls were not controls
+(one crashed on a printed key that was not there; one regrouped the unknown rows the same way): a control that passes or crashes for another reason proves nothing.
+Not built: HAVING, ORDER BY (the order is the key order), GROUP BY or aggregates in the join SELECT, a per-group shortcut from leaf summaries (a group key that is a
+prefix of the row order would stream, one run of adjacent rows per group, and a covered leaf of one key could add its count), GROUP BY of a computed infinity as a value.
+
+**Advisory column declarations for a lint (owner's idea, 2026-12-27; nothing built).** A type alone does not say that a number is not a quantity (an id, a zip code,
+a phone number): a per-column hint names OPERATOR CLASSES the column is not for: `arithmetic` (+ - * /, POWER, the rounding functions), `ordering` (< > <= >=, band
+joins), `summation` (SUM, AVG), `text` (concatenation, MATCH, SEARCH, the prefix test). Equality, COUNT, MIN/MAX, GROUP BY, DISTINCT and equality joins stay allowed.
+Possible spelling, after the type in CREATE TABLE (which already records a type per column in `is_numeric`, used only to print `table.*`):
+`CREATE TABLE people ( id double NOT arithmetic, zip varchare NOT arithmetic, age double, born date );`, and a statement to attach the same clause to an existing
+table (tables made without CREATE TABLE have no declarations). It lives in the SQL layer beside the column aliases (`symtab`), not in the engine. The lint walks the
+expression trees and WARNS (never refuses); an explicit conversion (`STRING_TO_NUMBER(zip)`) or a no-op marker (`AS_NUMBER(x)`) is the "I mean it" gesture; undeclared
+columns get no warning (inference from usage is a later option). The kinds of a column declaration and the argument and result kinds proposed for `functab` are one
+table, which would also serve the `stringify` hints and the NUMERIC_TO_STRING enclosure above.
+
+**Refinement (owner, 2026-12-27): "arithmetic" is too coarse.** A zip code may be stored and printed as a number and be meaningless to sum, yet `zip - 90000` as an index into a
+table is meaningful. The distinction is POINT versus QUANTITY (an affine scale: dates, temperatures, positions, indexes, zip codes taken as positions): point - point is a
+quantity, point +/- quantity is a point, quantity +/- quantity and quantity * number are quantities; point + point, point * anything, SUM of points and ratios of points are
+meaningless. The operator classes of the lint are then `sum` (a + b of two column values, SUM), `difference` (a - b, and the column plus or minus a constant), `scale`
+(* / POWER), `mean` (AVG and the like), `order` (< > <= >=, MIN, MAX) and `text`; equality, COUNT, GROUP BY, DISTINCT and equality joins are always allowed. A zip code is
+`NOT sum, scale, mean`; an identifier adds `difference` and `order`; the usual levels of measurement can be shorthand for sets of classes (nominal: equality only; ordinal:
+adds order; interval: adds difference and mean; ratio: everything) with per-class overrides. The lint must carry a KIND for every node of an expression (point, quantity, a
+bare literal as a quantity, unknown) so that `zip - 90000` is still a point and `zip - other_zip` is a quantity that may be scaled and summed: a small walk over the tree,
+the same idea as units of measure. Warnings only; an explicit conversion silences them.
+
+**Correction (owner, 2026-12-27): order is not a lint class.** Every value the store can hold is ordered (byte order, section 56), so a range scan over any column is a legitimate
+operation whatever the column means: `order` (< > <= >=, MIN, MAX) is always allowed, like equality. The lint classes are `sum`, `difference`, `scale`, `mean`, `text`; the levels
+are ordinal (equality and order only; nominal merges into it, every stored column is at least ordinal), interval (adds difference and mean) and ratio (adds sum and scale). An id
+is ordinal, a zip code is interval-like with `NOT sum, scale, mean`, a date is interval, a count or a price is ratio. A comparison ACROSS kinds (a number against a string
+literal) is defined by bytes (strings sort below positive numbers) and usually a mistake: a separate kind-mismatch check, not a per-column class.

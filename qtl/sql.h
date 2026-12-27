@@ -347,82 +347,121 @@ static inline const std::map<std::string,aggregate_def> &aggregate_table(){
 static inline bool is_aggregate(const qtl::expr &e){
   return e.o==qtl::op::function && e.identifier && aggregate_table().count(*e.identifier);
 }
-static auto const select_clause=
-  //  (  (lit("SELECT") >> (list_rule | (lit("*")>>attr('*')) ) ) >>  lit("FROM") >> id_rule >> -where_clause  )
-  //  (lit("SELECT") > (list_rule | string("*") ) >> lit("FROM") >> id_rule >> -where_clause)
-  (no_case[lit("SELECT")] > (string("*") | list_rule) >> no_case[lit("FROM")] >> name_rule >> -where_clause)
-  [ ([](auto& ctx){
-	 TRACE( std::cerr << "select_clause" << __LINE__ << "\n"; )
-	 NOTRACE( std::cout << "type(_val): " << qtl::type_name<decltype(_val(ctx))>() << "\n"; )
-	 NOTRACE( std::cout << "type(_attr): " << qtl::type_name<decltype(_attr(ctx))>() << "\n"; )
+// a keyword: the word, not the start of a longer name
+#define KW(w) x3::lexeme[no_case[lit(w)] >> !(x3::alnum | x3::char_('_'))]
+// GROUP BY expr, ...: one row per distinct value of the list (DESIGN_NOTES section 58)
+static auto const group_clause=
+  (KW("GROUP") > KW("BY") > list_rule);
+
+// SELECT list FROM table [WHERE cond] [GROUP BY keys]: run by the SELECT rule and by SELECT DISTINCT (which is GROUP BY every item)
+static void run_select(const boost::variant<std::string,std::vector<qtl::expr>> &list_, const std::string &from_,
+                       boost::optional<qtl::expr> where_, const boost::optional<std::vector<qtl::expr>> &group_){
          using boost::fusion::at_c;
-         NOTRACE( std::cout << "type(at_c<0>): " << qtl::type_name<decltype( at_c<0>( _attr(ctx) ) )>() << '\n'; );
-         NOTRACE( std::cout << "type(at_c<1>): " << qtl::type_name<decltype( at_c<1>( _attr(ctx) ) )>() << '\n'; );
-         //TRACE( std::cout << "type(at_c<2>): " << qtl::type_name<decltype( at_c<2>( _attr(ctx) ) )>() << '\n'; );
-	 NOTRACE( std::cout << "which: " << at_c<0>( _attr(ctx)).which() << '\n'; )
+	 TRACE( std::cerr << "select_clause" << __LINE__ << "\n"; )
+         using boost::fusion::at_c;
+	 NOTRACE( std::cout << "which: " << list_.which() << '\n'; )
 	 std::cout << "SELECT ";
 
-	 if( at_c<0>( _attr(ctx)).which() == 0 ){ // *
+	 if( list_.which() == 0 ){ // *
 	   std::cout << "*\n";
 	 }else{ //list_rule
-	     for( auto x: boost::get<std::vector<qtl::expr>>( at_c<0>(_attr(ctx)) ) ){
+	     for( auto x: boost::get<std::vector<qtl::expr>>( list_ ) ){
 	       std::cout << x.stringify() << '\n';
              }
          }
 
-	 std::string from = at_c<1>( _attr(ctx) );
+	 std::string from = from_;
 	 std::cout << "FROM "  << from << "\n";
 
-         if(  at_c<2>( _attr(ctx) ) ){
-	   std::cout << "WHERE " << at_c<2>( _attr(ctx) )->stringify() <<'\n';
+         if(  where_ ){
+	   std::cout << "WHERE " << where_->stringify() <<'\n';
+         }
+         if(  group_ ){
+	   std::cout << "GROUP BY";
+	   for( auto const &k : *group_ ){ std::cout << ' ' << k.stringify(); }
+	   std::cout << '\n';
          }
 	 NOTRACE( std::cout << file << '\n'; );
-         auto v = at_c<2>(_attr(ctx))
-             ? file[from][at_c<2>(_attr(ctx))->bind(names_for(from))]
+         auto v = where_
+             ? file[from][where_->bind(names_for(from))]
              : file[from];
 	 TRACE(std::cout << v.predicate << '\n'; )
-	 if( at_c<0>( _attr(ctx)).which() != 0 ){
-	   const auto &items=boost::get<std::vector<qtl::expr>>( at_c<0>(_attr(ctx)) );
+	 if( list_.which() != 0 ){
+	   const auto &items=boost::get<std::vector<qtl::expr>>( list_ );
+	   const bool grouped=(bool)group_;
 	   std::size_t aggregates=0; for( auto const &e : items ){ if( is_aggregate(e) ){ ++aggregates; } }
-	   if( aggregates ){
-	     if( aggregates!=items.size() ){ std::cout << "error: an aggregate cannot be mixed with other items without GROUP BY\n"; return; }
-	     for( auto const &e : items ){ if( aggregate_table().at(*e.identifier).needs_argument && e.branches.empty() ){ std::cout << "error: " << *e.identifier << " needs an argument\n"; return; } }
-	     bool only_rows=true; for( auto const &e : items ){ if( *e.identifier!="COUNT" || !e.branches.empty() ){ only_rows=false; } }
-	     if( only_rows ){      // COUNT(*) alone: the store counts, and a leaf whose rows all qualify is not read
+	   if( aggregates || grouped ){
+	     // GROUP BY k1, k2, ...: one result row per different value of the list, in the order of the keys (the engine's byte order), the rows of a group
+	     // folded as an aggregate list is. A plain item must be one of the key expressions (the same text). Without GROUP BY every item is an aggregate and
+	     // there is one result row, whatever the rows.
+	     std::vector<qtl::expr> keys; if( grouped ){ keys=*group_; }
+	     if( grouped && keys.empty() ){ std::cout << "error: GROUP BY needs an expression\n"; return; }
+	     std::vector<int> key_of(items.size(),-1);       // for a plain item: which GROUP BY expression it is
+	     for( std::size_t i=0; i<items.size(); ++i ){
+	       if( is_aggregate(items[i]) ){ continue; }
+	       if( !grouped ){ std::cout << "error: an aggregate cannot be mixed with other items without GROUP BY\n"; return; }
+	       for( std::size_t j=0; j<keys.size(); ++j ){ if( items[i].stringify()==keys[j].stringify() ){ key_of[i]=(int)j; break; } }
+	       if( key_of[i]<0 ){ std::cout << "error: " << items[i].stringify() << " is neither an aggregate nor in GROUP BY\n"; return; }
+	     }
+	     for( auto const &e : items ){ if( is_aggregate(e) && aggregate_table().at(*e.identifier).needs_argument && e.branches.empty() ){ std::cout << "error: " << *e.identifier << " needs an argument\n"; return; } }
+	     bool only_rows=!grouped; for( auto const &e : items ){ if( !is_aggregate(e) || *e.identifier!="COUNT" || !e.branches.empty() ){ only_rows=false; } }
+	     if( only_rows ){      // COUNT(*) alone, no GROUP BY: the store counts, and a leaf whose rows all qualify is not read
 	       const double n=(double)v.count_rows();
 	       for( std::size_t i=0; i<items.size(); ++i ){ std::cout << qtl::interval(n) << ','; }
 	       std::cout << '\n';
 	       return;
 	     }
-	     std::vector<double> sum(items.size(),0), added(items.size(),0);      // each item is evaluated as a call, per row, and the values that are not unknown are added
-	     std::vector<std::optional<std::string>> best(items.size());           // MIN and MAX: the smallest or largest encoded value so far (byte order is the engine's order)
+	     struct group_state { std::vector<qtl::interval> key_values; std::vector<double> sum, added; std::vector<std::optional<std::string>> best; };
+	     auto fresh=[&]{ group_state g; g.sum.assign(items.size(),0); g.added.assign(items.size(),0); g.best.resize(items.size()); return g; };
+	     std::map<std::string,group_state> groups;        // by the framed key: the order of the map is the order of the keys
+	     if( !grouped ){ groups.emplace(std::string(),fresh()); }
 	     for( auto r:v ){
 	       auto p=path()+r;
+	       std::string gk; std::vector<qtl::interval> kv;
+	       if( grouped ){
+	         // each key component is two scalars, a flag (0 unknown, 1 known) and the value, framed by lex::vector as PACK frames its components: the
+	         // pair ('a','bc') is not ('ab','c'), an unknown key is a group of its own that sorts first and is not the stored empty value
+	         std::vector<lex::scalar> parts;
+	         for( auto const &k : keys ){
+	           qtl::expr e=k; const auto one=e.bind(names_for(from)).eval({},p); kv.push_back(one);
+	           if( one.is_point() && !one.is_inf_point() ){ parts.push_back(lex::scalar(1)); parts.push_back(one.l().value()); }
+	           else{ parts.push_back(lex::scalar(0)); parts.push_back(lex::scalar(std::string())); }
+	         }
+	         lex::vector<lex::scalar> framed(parts); gk=std::string(framed.view_());
+	       }
+	       auto it=groups.find(gk);
+	       if( it==groups.end() ){ it=groups.emplace(gk,fresh()).first; it->second.key_values=kv; }
+	       group_state &g=it->second;
 	       for( std::size_t i=0; i<items.size(); ++i ){
+	         if( key_of[i]>=0 ){ continue; }
 	         qtl::expr e=items[i];
-	         const auto one=e.bind(names_for(from)).eval({},p);
+	         const auto one=e.bind(names_for(from)).eval({},p);      // the whole call, per row
 	         if( !one.is_point() ){ continue; }
 	         switch( aggregate_table().at(*items[i].identifier).kind ){
-	         case aggregate_kind::sum:      sum[i] += (double)(lex::number)one.l().value(); added[i] += 1; break;
-	         case aggregate_kind::smallest: { const std::string b(one.l().value()._this._this); if( !best[i] || b < *best[i] ){ best[i]=b; } } break;
-	         case aggregate_kind::largest:  { const std::string b(one.l().value()._this._this); if( !best[i] || *best[i] < b ){ best[i]=b; } } break;
+	         case aggregate_kind::sum:      g.sum[i] += (double)(lex::number)one.l().value(); g.added[i] += 1; break;
+	         case aggregate_kind::smallest: { const std::string b(one.l().value()._this._this); if( !g.best[i] || b < *g.best[i] ){ g.best[i]=b; } } break;
+	         case aggregate_kind::largest:  { const std::string b(one.l().value()._this._this); if( !g.best[i] || *g.best[i] < b ){ g.best[i]=b; } } break;
 	         }
 	       }
 	     }
-	     for( std::size_t i=0; i<items.size(); ++i ){
-	       const auto &def=aggregate_table().at(*items[i].identifier);
-	       if( def.kind==aggregate_kind::sum ){ std::cout << def.finish(sum[i],added[i]) << ','; }
-	       else if( best[i] ){ std::cout << qtl::interval(lex::scalar(lex::raw(*best[i]))) << ','; }
-	       else{ std::cout << qtl::interval::infinity() << ','; }      // MIN or MAX of nothing: the projective infinity, the identity of both
+	     for( auto const &kg : groups ){
+	       const group_state &g=kg.second;
+	       for( std::size_t i=0; i<items.size(); ++i ){
+	         if( key_of[i]>=0 ){ std::cout << g.key_values[key_of[i]] << ','; continue; }
+	         const auto &def=aggregate_table().at(*items[i].identifier);
+	         if( def.kind==aggregate_kind::sum ){ std::cout << def.finish(g.sum[i],g.added[i]) << ','; }
+	         else if( g.best[i] ){ std::cout << qtl::interval(lex::scalar(lex::raw(*g.best[i]))) << ','; }
+	         else{ std::cout << qtl::interval::infinity() << ','; }      // MIN or MAX of nothing: the projective infinity, the identity of both
+	       }
+	       std::cout << '\n';
 	     }
-	     std::cout << '\n';
 	     return;
 	   }
 	 }
 	 for( auto r:v ){
 	   NOTRACE( continue; /* profile just the query with no output */)
 	    NOTRACE( std::cout << __LINE__ << "\n"; )
-	    if( at_c<0>( _attr(ctx)).which() == 0 ){
+	    if( list_.which() == 0 ){
 	      if( auto s0=symtab.find(from); s0 != symtab.end() && s0->second.find("*") != s0->second.end() ) {
                 auto p=path()+r;
 	        s0->second["*"s].eval({},p);
@@ -437,7 +476,7 @@ static auto const select_clause=
 	    }else{
 	      auto p=path()+r;
 	      NOTRACE( std::cout << p << '\n');
-	      for( auto e: boost::get<std::vector<qtl::expr>>( at_c<0>(_attr(ctx)) ) ){
+	      for( auto e: boost::get<std::vector<qtl::expr>>( list_ ) ){
 	        std::cout << e.bind(names_for(from)).eval({},p)  << ',';
               }
             }
@@ -445,6 +484,27 @@ static auto const select_clause=
          }
 
 	 NOTRACE( std::cout << file << '\n'; );
+}
+
+static auto const select_clause=
+  //  (  (lit("SELECT") >> (list_rule | (lit("*")>>attr('*')) ) ) >>  lit("FROM") >> id_rule >> -where_clause  )
+  //  (lit("SELECT") > (list_rule | string("*") ) >> lit("FROM") >> id_rule >> -where_clause)
+  (no_case[lit("SELECT")] > (string("*") | list_rule) >> no_case[lit("FROM")] >> name_rule >> -where_clause >> -group_clause)
+  [ ([](auto& ctx){
+         using boost::fusion::at_c;
+         run_select(at_c<0>(_attr(ctx)), at_c<1>(_attr(ctx)), at_c<2>(_attr(ctx)), at_c<3>(_attr(ctx)));
+      })]
+  ;
+
+// SELECT DISTINCT list FROM table [WHERE cond]: the different rows of the list, in key order: GROUP BY every item
+static auto const select_distinct_clause=
+  (no_case[lit("SELECT")] >> KW("DISTINCT") > list_rule >> no_case[lit("FROM")] >> name_rule >> -where_clause)
+  [ ([](auto& ctx){
+         using boost::fusion::at_c;
+         const std::vector<qtl::expr> &items=at_c<0>(_attr(ctx));
+         for( auto const &e : items ){ if( is_aggregate(e) ){ std::cout << "error: DISTINCT cannot be used with an aggregate\n"; return; } }
+         run_select(boost::variant<std::string,std::vector<qtl::expr>>(items), at_c<1>(_attr(ctx)), at_c<2>(_attr(ctx)),
+                    boost::optional<std::vector<qtl::expr>>(items));
       })]
   ;
 
@@ -463,8 +523,6 @@ static auto const select_clause=
 inline static bool join_probe=true;
 inline static bool join_substitute=true;
 inline static std::size_t join_substitute_min_rows=2000;
-// a keyword: the word, not the start of a longer name
-#define KW(w) x3::lexeme[no_case[lit(w)] >> !(x3::alnum | x3::char_('_'))]
 static auto const select_join_clause=
   (no_case[lit("SELECT")] >> (string("*") | list_rule) >> no_case[lit("FROM")]
    >> name_rule >> -( !(KW("LEFT") | KW("RIGHT") | KW("FULL") | KW("OUTER") | KW("INNER") | KW("JOIN")) >> name_rule )          // table, alias
@@ -705,7 +763,7 @@ static auto const delete_clause=
   ;
 
  static auto const sql_rule=
-   ( (select_join_clause | select_clause | set_clause | alias_clause | insert_clause | delete_clause | create_table_clause) > (lit(";")|x3::eoi) )
+   ( (select_join_clause | select_distinct_clause | select_clause | set_clause | alias_clause | insert_clause | delete_clause | create_table_clause) > (lit(";")|x3::eoi) )
    ;
 
 } // end namespace qtl
@@ -1121,6 +1179,69 @@ static void statement_tests(){
     for( auto const &c : mm ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: MIN/MAX: " << c.first << "\n"; } }
     expect("MIN() needs an argument",run({"SELECT MIN() FROM mn;"}),"error: MIN needs an argument",1);
     expect("MAX() needs an argument",run({"SELECT MAX() FROM mn;"}),"error: MAX needs an argument",1);
+    // GROUP BY: one result row per different value of the key list, in key order (the engine's byte order), each row folded as an aggregate list is.
+    {
+      auto result=[&](const std::string &q){ std::vector<std::string> out; std::istringstream in(run({q}));
+        for( std::string l; std::getline(in,l); ){ if( !l.empty() && l.back()==',' ){ out.push_back(l); } } return out; };
+      auto row_of=[&](std::vector<qtl::interval> v){ std::ostringstream o; for( auto const &x : v ){ o << x << ','; } return o.str(); };
+      auto is=[&](const std::string &q,std::vector<std::vector<qtl::interval>> want){ std::vector<std::string> w; for( auto &r : want ){ w.push_back(row_of(r)); } return result(q)==w; };
+      const I nul(nullptr);
+      const I text(lex::scalar(std::string("text-not-number")));
+      run({"INSERT INTO gt VALUES 1,10;","INSERT INTO gt VALUES 1,20;","INSERT INTO gt VALUES 2,5;","INSERT INTO gt VALUES 2,'text-not-number';",
+           "INSERT INTO gt VALUES 3,7.5;","INSERT INTO gt VALUES 3,2.5;","INSERT INTO gt VALUES 4;","INSERT INTO gt VALUES 1,10;"});     // the last is a row stored twice
+      std::vector<std::pair<std::string,bool>> gs={
+        {"a count per key, in key order",is("SELECT col1, COUNT(*) FROM gt GROUP BY col1;",{{I(1.0),I(2.0)},{I(2.0),I(2.0)},{I(3.0),I(2.0)},{I(4.0),I(1.0)}})},
+        {"SUM and AVG per key (a key with no numbers: 0 and 0/0)",is("SELECT col1, SUM(col2), AVG(col2) FROM gt GROUP BY col1;",
+            {{I(1.0),I(30.0),I(15.0)},{I(2.0),I(5.0),I(5.0)},{I(3.0),I(10.0),I(5.0)},{I(4.0),I(0.0),I(0.0)/I(0.0)}})},
+        {"MIN and MAX per key (the string is below the numbers; nothing: the projective infinity)",is("SELECT col1, MIN(col2), MAX(col2) FROM gt GROUP BY col1;",
+            {{I(1.0),I(10.0),I(20.0)},{I(2.0),text,I(5.0)},{I(3.0),I(2.5),I(7.5)},{I(4.0),I::infinity(),I::infinity()}})},
+        {"only aggregates: still one row per key, not one total",is("SELECT COUNT(*) FROM gt GROUP BY col1;",{{I(2.0)},{I(2.0)},{I(2.0)},{I(1.0)}})},
+        {"no aggregate: the different values of the key",is("SELECT col1 FROM gt GROUP BY col1;",{{I(1.0)},{I(2.0)},{I(3.0)},{I(4.0)}})},
+        {"WHERE then GROUP BY",is("SELECT col1, COUNT(*) FROM gt WHERE col1 >= 3 GROUP BY col1;",{{I(3.0),I(2.0)},{I(4.0),I(1.0)}})},
+        {"an expression as the key",is("SELECT FLOOR(col1 / 2), COUNT(*) FROM gt GROUP BY FLOOR(col1 / 2);",{{I(0.0),I(2.0)},{I(1.0),I(4.0)},{I(2.0),I(1.0)}})},
+        {"an unknown key is a group of its own, first; then by bytes",is("SELECT col2, COUNT(*) FROM gt GROUP BY col2;",
+            {{nul,I(1.0)},{text,I(1.0)},{I(2.5),I(1.0)},{I(5.0),I(1.0)},{I(7.5),I(1.0)},{I(10.0),I(1.0)},{I(20.0),I(1.0)}})},
+        {"nothing selected: no group (and without GROUP BY one row)",result("SELECT col1, COUNT(*) FROM gt WHERE col1 > 100 GROUP BY col1;").empty()
+            && is("SELECT COUNT(*) FROM gt WHERE col1 > 100;",{{I(0.0)}})},
+      };
+      for( auto const &c : gs ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: GROUP BY: " << c.first << "\n"; } }
+      expect("a plain item that is not a key",run({"SELECT col2, COUNT(*) FROM gt GROUP BY col1;"}),"is neither an aggregate nor in GROUP BY",1);
+      expect("an empty GROUP BY",run({"SELECT col1 FROM gt GROUP BY;"}),"error: GROUP BY needs an expression",1);
+      // the key is framed: ('a','bc') is not ('ab','c'); and each key alone may repeat while the pair does not
+      run({"INSERT INTO gk VALUES 'a','bc',1;","INSERT INTO gk VALUES 'a','bc',2;","INSERT INTO gk VALUES 'ab','c',3;",
+           "INSERT INTO gq VALUES 1,1,'x';","INSERT INTO gq VALUES 1,2,'x';","INSERT INTO gq VALUES 2,1,'x';","INSERT INTO gq VALUES 2,1,'y';"});
+      auto S=[](const char *t){ return I(lex::scalar(std::string(t))); };
+      std::vector<std::pair<std::string,bool>> gk={
+        {"keys that join to the same bytes are different groups",is("SELECT col1, col2, COUNT(*) FROM gk GROUP BY col1, col2;",{{S("a"),S("bc"),I(2.0)},{S("ab"),S("c"),I(1.0)}})},
+        {"the whole key decides, not its first column",is("SELECT col1, col2, COUNT(*) FROM gq GROUP BY col1, col2;",{{I(1.0),I(1.0),I(1.0)},{I(1.0),I(2.0),I(1.0)},{I(2.0),I(1.0),I(2.0)}})},
+        {"one key column alone",is("SELECT col1, COUNT(*) FROM gq GROUP BY col1;",{{I(1.0),I(2.0)},{I(2.0),I(2.0)}})},
+      };
+      for( auto const &c : gk ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: GROUP BY: " << c.first << "\n"; } }
+      // DISTINCT is GROUP BY every item: the different rows, in key order, a row stored twice once, an unknown value once (first)
+      std::vector<std::pair<std::string,bool>> ds={
+        {"DISTINCT one column",is("SELECT DISTINCT col1 FROM gt;",{{I(1.0)},{I(2.0)},{I(3.0)},{I(4.0)}})},
+        {"DISTINCT two columns",is("SELECT DISTINCT col1, col2 FROM gq;",{{I(1.0),I(1.0)},{I(1.0),I(2.0)},{I(2.0),I(1.0)}})},
+        {"DISTINCT of a column with an unknown value",is("SELECT DISTINCT col2 FROM gt;",{{nul},{text},{I(2.5)},{I(5.0)},{I(7.5)},{I(10.0)},{I(20.0)}})},
+        {"DISTINCT rows, one stored twice and one with no second column",is("SELECT DISTINCT col1, col2 FROM gt;",
+            {{I(1.0),I(10.0)},{I(1.0),I(20.0)},{I(2.0),text},{I(2.0),I(5.0)},{I(3.0),I(2.5)},{I(3.0),I(7.5)},{I(4.0),nul}})},
+        {"DISTINCT with WHERE",is("SELECT DISTINCT col1 FROM gt WHERE col1 >= 3;",{{I(3.0)},{I(4.0)}})},
+        {"DISTINCT of an expression",is("SELECT DISTINCT col1 + 1 FROM gt;",{{I(2.0)},{I(3.0)},{I(4.0)},{I(5.0)}})},
+      };
+      for( auto const &c : ds ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: DISTINCT: " << c.first << "\n"; } }
+      expect("DISTINCT with an aggregate",run({"SELECT DISTINCT col1, COUNT(*) FROM gt;"}),"error: DISTINCT cannot be used with an aggregate",1);
+      // a table that has split, against a model and against invariants: the counts of the groups add up to the count, the sums to the sum,
+      // the smallest of the smallest is the smallest (values in eighths: exact in any order)
+      const int N=300; int bad=0;
+      for( int i=0; i<N; ++i ){ char b[32]; std::snprintf(b,sizeof b,"%.3f",i/8.0); run({"INSERT INTO gs VALUES "+std::to_string(i%7)+","+std::string(b)+";"}); }
+      std::vector<std::vector<qtl::interval>> want; double tot_n=0, tot_sum=0;
+      for( int k=0; k<7; ++k ){ double n=0, sum=0, lo=1e9, hi=-1e9; for( int i=0;i<N;++i ){ if( i%7==k ){ ++n; sum+=i/8.0; lo=std::min(lo,i/8.0); hi=std::max(hi,i/8.0); } }
+        want.push_back({I((double)k),I(n),I(sum),I(lo),I(hi)}); tot_n+=n; tot_sum+=sum; }
+      if( !is("SELECT col1, COUNT(*), SUM(col2), MIN(col2), MAX(col2) FROM gs GROUP BY col1;",want) ){ ++bad; }
+      if( tot_n!=N || tot_sum!=[&]{ double t=0; for( int i=0;i<N;++i ){ t+=i/8.0; } return t; }() ){ ++bad; }
+      if( !is("SELECT COUNT(*), SUM(col2), MIN(col2), MAX(col2) FROM gs;",{{I((double)N),I(tot_sum),I(0.0),I((N-1)/8.0)}}) ){ ++bad; }
+      if( !is("SELECT DISTINCT col1 FROM gs;",{{I(0.0)},{I(1.0)},{I(2.0)},{I(3.0)},{I(4.0)},{I(5.0)},{I(6.0)}}) ){ ++bad; }
+      if( bad ){ ++failures; std::cerr << "statement test FAIL: GROUP BY over a larger table differs from the model in " << bad << " cases\n"; }
+    }
     // a table that has split, values in eighths so that every sum is exact in whatever order the rows are read
     int bad=0; const int N=300;
     auto eighths=[](int i){ char b[32]; std::snprintf(b,sizeof b,"%.3f",i/8.0); return std::string(b); };
