@@ -325,6 +325,13 @@ static auto const insert_clause=
    (no_case[lit("WHERE")] > expr_rule)
 ;
 
+// Aggregates in a select list. COUNT(*) and COUNT() count the rows; COUNT(x) the rows where x is not unknown. When every item of the
+// list is an aggregate the query returns one row, folded over the rows that satisfy WHERE (an aggregate is an operator on the list of
+// rows; DESIGN_NOTES section 48). Mixed with plain items it needs GROUP BY, which does not exist yet.
+static inline bool is_aggregate(const qtl::expr &e){
+  static const std::set<std::string> names{"COUNT"};
+  return e.o==qtl::op::function && e.identifier && names.count(*e.identifier);
+}
 static auto const select_clause=
   //  (  (lit("SELECT") >> (list_rule | (lit("*")>>attr('*')) ) ) >>  lit("FROM") >> id_rule >> -where_clause  )
   //  (lit("SELECT") > (list_rule | string("*") ) >> lit("FROM") >> id_rule >> -where_clause)
@@ -359,6 +366,25 @@ static auto const select_clause=
              ? file[from][at_c<2>(_attr(ctx))->bind(names_for(from))]
              : file[from];
 	 TRACE(std::cout << v.predicate << '\n'; )
+	 if( at_c<0>( _attr(ctx)).which() != 0 ){
+	   const auto &items=boost::get<std::vector<qtl::expr>>( at_c<0>(_attr(ctx)) );
+	   std::size_t aggregates=0; for( auto const &e : items ){ if( is_aggregate(e) ){ ++aggregates; } }
+	   if( aggregates ){
+	     if( aggregates!=items.size() ){ std::cout << "error: an aggregate cannot be mixed with other items without GROUP BY\n"; return; }
+	     std::vector<double> count(items.size(),0);      // each item is evaluated as a call (COUNT is a per-row indicator in functab) and the values are summed
+	     for( auto r:v ){
+	       auto p=path()+r;
+	       for( std::size_t i=0; i<items.size(); ++i ){
+	         qtl::expr e=items[i];
+	         const auto one=e.bind(names_for(from)).eval({},p);
+	         if( one.is_point() ){ count[i] += (double)(lex::number)one.l().value(); }
+	       }
+	     }
+	     for( std::size_t i=0; i<items.size(); ++i ){ std::cout << qtl::interval(count[i]) << ','; }
+	     std::cout << '\n';
+	     return;
+	   }
+	 }
 	 for( auto r:v ){
 	   NOTRACE( continue; /* profile just the query with no output */)
 	    NOTRACE( std::cout << __LINE__ << "\n"; )
@@ -976,6 +1002,35 @@ static void statement_tests(){
     }catch( ... ){ ++bad; std::cerr << "statement test FAIL: UNPACK threw on arbitrary bytes\n"; }
     if( bad || accepted<20000 ){ ++failures; std::cerr << "statement test FAIL: UNPACK on arbitrary bytes: " << bad << " accepted values that are not a pack's exact encoding; accepted " << accepted << " of " << tried << "\n"; }
     else{ std::cerr << "UNPACK on arbitrary bytes: " << tried << " strings, " << accepted << " accepted, every one the exact encoding of its components\n"; }
+  }
+  // COUNT(*), COUNT() and COUNT(x): the rows that satisfy WHERE, and the rows where x is not unknown. One result row.
+  {
+    run({"INSERT INTO ct VALUES 1,'a';","INSERT INTO ct VALUES 2,'b';","INSERT INTO ct VALUES 3,'c';","INSERT INTO ct VALUES 4,'12';","INSERT INTO ct VALUES 5,'e';",
+         "INSERT INTO ct VALUES 9;","INSERT INTO ct VALUES 10;","INSERT INTO ct VALUES 3,'c2';"});
+    auto enc=[](std::vector<int> v){ std::ostringstream o; for( int n : v ){ o << qtl::interval((double)n) << ','; } return o.str(); };
+    auto got=[&](const std::string &q,std::vector<int> want){ return count(run({q}),"\n"+enc(want)+"\n")==1; };
+    std::vector<std::pair<std::string,bool>> checks={
+      {"COUNT(*)",got("SELECT COUNT(*) FROM ct;",{8})}, {"COUNT()",got("SELECT COUNT() FROM ct;",{8})},
+      {"COUNT(col1) counts the rows that have it",got("SELECT COUNT(col1) FROM ct;",{8})},
+      {"COUNT(col2) skips the rows without a second column",got("SELECT COUNT(col2) FROM ct;",{6})},
+      {"two aggregates, one pass",got("SELECT COUNT(*), COUNT(col2) FROM ct;",{8,6})},
+      {"WHERE",got("SELECT COUNT(*) FROM ct WHERE col1 > 2;",{6}) && got("SELECT COUNT(*) FROM ct WHERE col1 == 3;",{2})},
+      {"WHERE and an argument",got("SELECT COUNT(col2) FROM ct WHERE col1 > 2;",{4})},
+      {"no row satisfies WHERE: 0",got("SELECT COUNT(*) FROM ct WHERE col1 > 100;",{0}) && got("SELECT COUNT(col2) FROM ct WHERE col1 > 100;",{0})},
+      {"an expression argument: unknown is not counted",got("SELECT COUNT(STRING_TO_NUMBER(col2)) FROM ct;",{1}) && got("SELECT COUNT(col1 + 1) FROM ct;",{8})},
+      {"an empty table: 0",got("SELECT COUNT(*) FROM s0;",{0})},
+    };
+    for( auto const &c : checks ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: COUNT: " << c.first << "\n"; } }
+    expect("an aggregate with a plain item needs GROUP BY",run({"SELECT col1, COUNT(*) FROM ct;"}),"error: an aggregate cannot be mixed",1);
+    // a larger table, so that the store has split: COUNT against a model for many WHERE
+    int bad=0; const int N=400;
+    for( int i=0; i<N; ++i ){ run({"INSERT INTO cb VALUES "+std::to_string((i*37)%101)+","+std::to_string(i)+";"}); }
+    for( int k : {-1,0,1,17,50,99,100,101,200} ){
+      int want_ge=0, want_eq=0; for( int i=0; i<N; ++i ){ const int a=(i*37)%101; if( a>=k ){ ++want_ge; } if( a==k ){ ++want_eq; } }
+      if( !got("SELECT COUNT(*) FROM cb WHERE col1 >= "+std::to_string(k)+";",{want_ge}) || !got("SELECT COUNT(col2) FROM cb WHERE col1 == "+std::to_string(k)+";",{want_eq}) ){ ++bad; }
+    }
+    if( !got("SELECT COUNT(*) FROM cb;",{N}) ){ ++bad; }
+    if( bad ){ ++failures; std::cerr << "statement test FAIL: COUNT over a larger table differs from the model in " << bad << " cases\n"; }
   }
   // DATE, DATE_TO_DAYS, DAYS_TO_DATE: dates are ISO 8601 strings; a value that is not one is unknown
   {

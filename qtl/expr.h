@@ -220,6 +220,11 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
      })]
    ;
 
+ // the arguments of a call: a list, or a lone * (COUNT(*)), which is the empty list: the call has no argument
+ static auto const args_rule=
+   x3::rule<struct args_rule, std::vector<qtl::expr>>{}=
+   ( (lit("*") >> x3::attr(std::vector<qtl::expr>{})) | list_rule );
+
  static auto const name_rule=
    as_string( lexeme[(lit("x::x")>>!id_char) | lit("?") | (alpha >> *id_char) | (char_('"') > *(char_ - char_('"')) > char_('"'))]  );
 
@@ -249,7 +254,7 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
 
  static auto const id_rule=expr_rule_t{} = 
    //   (name_rule >> -( lit("(") >>  expr_rule  /* >> (expr_rule % lit(",")) */ >> lit(")") ) )[ ([](auto& ctx){ 
-     (name_rule >> -( lit("(") >  list_rule >  lit(")") ) )[ ([](auto& ctx){ 
+     (name_rule >> -( lit("(") >  args_rule >  lit(")") ) )[ ([](auto& ctx){ 
        using boost::fusion::at_c;
 		TRACE(	  std::cerr << "id_rule " << "\n"; )
 		NOTRACE( std::cout << "type(_attr): " <<  qtl::type_name<decltype(_attr(ctx))>() << "\n"; )

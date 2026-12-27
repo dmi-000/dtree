@@ -1743,3 +1743,19 @@ a range apart (`LOWER`/`UPPER` and an open/closed reader would be two functions,
 ordered and ranges are not, so a stored range would be a tuple (pack of lo, hi, flags) whose sort order is only an index key; overlap
 and containment would prune through per-leaf aggregates (the largest upper end per leaf, §48), not through the sort. Not built; no
 requirement yet.
+
+**Type mistakes, a lint, and string operators (owner's discussion, 2026-12-26; nothing built).** Arithmetic on a string is not refused
+by the engine (`'12'+1` prints `"32"`, `'a'+1` prints `"d"`: the bytes are read as a number encoding), which is right for a program that
+means it (fast inverse square root) and wrong for a mistake. The mistake can be caught ABOVE the engine, in the SQL layer, and as a
+warning, not an error: (a) at parse time when an operand is a string literal under an arithmetic operator (suggest
+`NUMERIC_TO_STRING(STRING_TO_NUMBER('12')+1)` when `'13'` was expected); (b) for `col2+1`, from declared column types where CREATE TABLE
+gave them (the create clause already records `is_numeric`), or from inferred usage (a column used under `+` and under `DATE` is a
+conflict), which needs a table of function signatures (kinds: number, string, any) in `functab`; the same kinds would serve the
+`stringify` hints and the NUMERIC_TO_STRING enclosure above. A lint is a program over the statements, not a change to the engine
+(interpretation is up to the program). Lower priority than the whole-leaf shortcut for COUNT.
+String concatenation: `||` is taken (logical or) and `+` is the temptation; `&` is free (the bit-and is commented out in OP_TABLE) but
+reads like `&&`; `.` clashes with `table.column`. `++` (Haskell, Erlang, Elm append) is free in the grammar (no unary plus exists, so
+`a++b` is not a valid `a+(+b)` today); it would bind looser than `+`. The vector framing makes concatenation of two packs' content the
+pack of all the components, so one operator would append strings AND lists. Candidates for notation beyond that, by ubiquity in
+predicates: concatenation, MATCH/SEARCH (exist), prefix test (a range, so it can prune); the rest as functions (SUBSTR/slice, REPLACE,
+FORMAT with a pack of arguments, UPPER/LOWER, LENGTH, TRIM).

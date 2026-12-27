@@ -683,6 +683,11 @@ inline static const std::map<std::string,functab_entry>functab={
             return operand_t(parts[i-1]);
           }catch( ... ){ return operand_t(nullptr); }
        }, /*pure=*/true}},
+       // COUNT(x), COUNT(): the aggregate COUNT of ONE row: 1 when x is not unknown (always, for COUNT()), else 0. The SQL layer folds the
+       // per-row values of an aggregate in a select list by summing them (sql.h is_aggregate); used elsewhere it is just that indicator.
+       {"COUNT",{[](const std::vector<operand_t> &v)->operand_t{
+          return operand_t(lex::scalar(lex::number((double)((v.empty() || !v[0].is_null()) ? 1 : 0))));
+       }, /*pure=*/true}},
        {"NUMERIC_TO_STRING",{[](const std::vector<operand_t> &v){
           std::stringstream s;
 	  int i=0;
