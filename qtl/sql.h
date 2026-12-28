@@ -1764,7 +1764,7 @@ static void statement_tests(){
     namespace L=qtl::lint;
     auto codes=[&](const std::string &q){ L::clear_report(); run({q}); std::string c; for( auto const &d : L::report ){ c += d.code + " "; } return c; };
     L::enabled=true; L::clear_report();
-    run({"CREATE TABLE ln1 ( n double, s varchare, w double nominal, q varchare NOT arithmetic, d dubble, e double bogus );"});
+    run({"CREATE TABLE ln1 ( n double, s varchare text, w double nominal, q varchare NOT arithmetic, d dubble, e double bogus, r varchare raw );"});
     std::string declared; for( auto const &d : L::report ){ declared += d.code + " "; }
     run({"INSERT INTO ln1 VALUES 1,'a',3,'x',5,6;","INSERT INTO ln1 VALUES 2,'b',4,'y',7,8;"});
     std::vector<std::pair<std::string,bool>> ls={
@@ -1783,7 +1783,10 @@ static void statement_tests(){
       {"a comparison with a quoted literal is not arithmetic",codes("SELECT n FROM ln1 WHERE s == 'a';")==""},
       {"an operand of unknown kind (the dubble column) is not reported",codes("SELECT n + d FROM ln1;")==""},
       {"a value taken from SET is a literal of unknown form: not reported",(run({"SET lv = 7;"}),codes("SELECT n + lv FROM ln1;")=="")},
-      {"two findings in one expression are two reports",codes("SELECT s + q FROM ln1;")=="L2 L2 "},
+      {"a varchare column declared raw holds any bytes: arithmetic on it is silent",codes("SELECT r + 1 FROM ln1;")==""},
+      {"a varchare column with no word says nothing about its values: silent",codes("SELECT q + 1 FROM ln1;")==""},
+      {"a varchare column declared text is characters: L2",codes("SELECT s + 1 FROM ln1;")=="L2 "},
+      {"two findings in one expression are two reports",codes("SELECT s + s FROM ln1;")=="L2 L2 "},
     };
     // the operands that could not be checked are counted
     L::clear_report(); run({"SELECT n + d, n + lv FROM ln1;"});

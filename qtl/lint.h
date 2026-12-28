@@ -15,7 +15,8 @@
 //   L1 arithmetic with a literal written in quotes ('12'+1: the bytes are read as a number, which is rarely what was meant)
 //   L2 arithmetic on a column declared as a string (or on a function that returns one)
 //   L5 an unknown type name in CREATE TABLE (it is treated as text; a misspelt `double` would silently be a string column)
-//   L7 an unknown word in a column's declaration (the words after the type; recognised ones are not enforced yet)
+//   L7 an unknown word in a column's declaration (the words after the type; `text` and `raw` are enforced)
+// A column is a string only when its declaration says `text`; `varchare` alone is storage and printing and says nothing about the values (DESIGN_NOTES section 63).
 // needs qtl::expr (expr.h, which has no include guard: the includer has already included it, as sql.h does)
 #include <cstdint>
 #include <cstdlib>
@@ -57,14 +58,16 @@ inline void note(const std::string &code, const std::string &message, const std:
 }
 
 // the types CREATE TABLE knows (sql.h's is_numeric holds the same two names)
+// A type says how a column is stored and printed, not what its values mean: `double` is a number, `varchare` is unknown until the declaration says
+// `text` (characters: L1/L2 apply) or `raw` (any bytes, numbers included: no check applies). An unknown type name is nullopt (L5).
 inline std::optional<kind> type_kind(const std::string &t){
   if( t == "double" ){ return kind::number; }
-  if( t == "varchare" ){ return kind::string; }
+  if( t == "varchare" ){ return kind::unknown; }
   return std::nullopt;
 }
-// the words a declaration may use after the type; none is enforced yet
+// the words a declaration may use after the type; `text` and `raw` are enforced (the others are recorded only)
 inline const std::set<std::string> &known_words(){
-  static const std::set<std::string> w{"NOT", "arithmetic", "nominal", "quantity", "point"};
+  static const std::set<std::string> w{"NOT", "arithmetic", "nominal", "quantity", "point", "text", "raw"};
   return w;
 }
 
@@ -73,7 +76,11 @@ inline const std::set<std::string> &known_words(){
 inline void declare_column(const std::string &table, int number, const std::string &name, const std::string &type, const std::vector<std::string> &words){
   column_decl d; d.name = name; d.type = type; d.words = words;
   if( auto k = type_kind(type) ){ d.k = *k; }
-  else if( enabled ){ note("L5", "unknown type '" + type + "' for " + table + "." + name + " (treated as text; known: double, varchare)", ""); }
+  else if( enabled ){ note("L5", "unknown type '" + type + "' for " + table + "." + name + " (known: double, varchare)", ""); }
+  { for( auto const &w : words ){
+    if( w == "text" ){ d.k = kind::string; }        // characters: arithmetic on it is a mistake
+    if( w == "raw" ){ d.k = kind::unknown; }        // any bytes, a number may live here: no check applies
+  } }
   if( enabled ){ for( auto const &w : words ){ if( !known_words().count(w) ){ note("L7", "unknown word '" + w + "' in the declaration of " + table + "." + name, ""); } } }
   tables[table][number] = d;
 }

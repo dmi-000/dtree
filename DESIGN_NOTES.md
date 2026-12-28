@@ -2122,3 +2122,10 @@ Corpus run (the whole sql test with `QTL_LINT=1`, and each file of fuzz/sql.in):
 existing statement reads undeclared `colN` columns, which the lint cannot check, so it said nothing. What would be checkable and is not hooked: the join tests, which declare `k varchare` and then do arithmetic on `k`
 (`j1.k + 1 == j2.k`). When joins are linted, expect L2 on those tests: `varchare` in them means "any bytes" and the numbers stored in those columns are what the lint calls a mismatch. Whether that is a true positive (the tables
 are mis-declared) or says `varchare` should not mean string-only is for the owner to decide before the join hook is written.
+[Decided 2026-12-28, see the next paragraph: `varchare` alone says nothing; `text` and `raw` are declared.]
+
+Decision (owner, 2026-12-28): a column's KIND comes from its declaration words, not from the type name. A string in this engine is any bytes (stored with NUL escaped, compared bytewise, bytes above 0x7f allowed; nothing in the
+library treats a string as ASCII or UTF-8), so "text" is intent, not content. `double` is a number; `varchare` alone is unknown (the lint is silent: it is how a column is stored and printed); `text` makes it a string
+(L1 and L2 apply); `raw` says any bytes, numbers included (no check applies; same as no word, but stated). More words are welcome (a `number` word for numbers kept in a `varchare` column is the next candidate).
+Effects: the join tests, whose `varchare` columns hold numbers, need no change when joins are hooked up; L2 protects only columns somebody marked `text` (it never guesses). Implemented in `lint::declare_column`, the one place
+a declaration is read. Tests: a bare `varchare` and `raw` are silent, `text` gives L2 (the lint block in sql.h); control, caught: the `text` word ignored failed the 7 tests that depend on it.
