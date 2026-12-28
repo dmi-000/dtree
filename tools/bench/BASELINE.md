@@ -184,3 +184,18 @@ it barely moves with load: spread 0.1% to 0.7% over 6 to 8 alternating runs) wit
 - blockport2 merged with generalize 1855d65 (merge done in a scratch worktree by MERGING_blockport2.md; the same two conflicts): 5.19 G, instructions +0.62% over blockport2,
   cycles +0.2%, fastest 1-column time 0.109 s against 0.101 s (+7.5%) but the medians differ by 2.3% (0.1158 against 0.1132); rows evaluated and answers identical.
   So there is a real but small cost in instructions (under 1%); a 6% wall-time difference measured on a shared machine is mostly noise, and the instruction count is the number to compare.
+
+### Where the +0.6% goes (2026-12-28, blockport4 e80c417 against blockport2 9cb6d81, `tools/bench/prefix.cpp`, -O2, 200,000 rows, 500 queries)
+Chris's blockport4 is blockport2 plus the mapped file and transactions, merged with generalize af16a7d, so it is not the pure merge measured above; it is what was available to take apart.
+Instructions retired, 3 runs each, spread under 0.1%: blockport2 5.158 G, blockport4 5.244 G (+1.7%). Load alone (queries 0): 2.277 G and 2.314 G (+0.04 G, +1.6%); so the queries add 2.881 G and 2.930 G (+0.049 G, +1.7%).
+- `qtl::use_function_ranges = false` (generalize's range-exact functions) changes nothing: 5.246 G.
+- Exact call counts, from clang's source-based coverage (`-fprofile-instr-generate -fcoverage-mapping`, -O0, 30,000 rows, 200 queries; identical answers): the sum of all function entries is +286,370 (+0.96%) in blockport4, of which
+  `block::framed_bytes` is +283,110 (1,006,550 to 1,289,660). Every one of those calls is in the LOAD phase (load only: the same counts; the queries alone: 0 difference). They are the adjacent-equal loop of `merge()` that sets
+  `sorted_distinct_` (two calls per merged row). 37 M instructions over 283 k calls is about 131 instructions a call, which is the whole load-phase difference. So the load-phase cost is the price of that flag, and half of it is avoidable:
+  the loop calls `framed_bytes` twice per row where the previous row's view could be kept (not done; saves about 0.35% of this benchmark).
+- The search-phase +1.7% (+49 M instructions, about 98 k per query) is NOT explained: the queries call the same functions the same number of times, except `optree::hints` and one constructor, which are called a handful of times per
+  query (3 to 6 calls) in blockport4 and were absent from blockport2's profile. The extra instructions are inside calls, or in code generation (inlining differs between the two trees); call counts cannot show either.
+  Tools that would: per-function instruction counts (Instruments or Linux `perf record -e instructions`), which this machine does not have. Chris has Linux and `perf`; the measurement to ask for is `perf record -e instructions` of
+  `prefix.cpp` on blockport2 and blockport4, and the difference per symbol.
+- The earlier merge of 1855d65 (before `sorted_distinct_` existed) had load +0.16% and search +1.0%, so the search-phase part was already there before the flag and the flag's cost was added to load later.
+Scratch trees: blockport2 and blockport4 extracted with `git archive`, nothing added to the repository's refs except the read-only fetch of `upstream/blockport4`.
