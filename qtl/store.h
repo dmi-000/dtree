@@ -1,4 +1,7 @@
 #pragma once
+#include <chrono>
+#define HAVE_SPLIT_COUNTERS 1
+#define HAVE_SPLIT_POLICY 1     // store::split_min_rows, split_waste_factor, split_vertex_rows   // tools/bench/mixed.cpp uses the split counters when they exist
 #include <random>
 //#define _LIBCPP_BEGIN_NAMESPACE_STD namespace std{
 //#define _LIBCPP_END_NAMESPACE_STD }
@@ -1635,7 +1638,13 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   // APPLY to the leaf at path p. Does nothing, and returns false, if there is no leaf there, if the boundary
   // is outside the leaf's range on the column, or if it leaves one side without rows. Otherwise the leaf
   // becomes an interior vertex with two leaf children, and the result is true.
+  // Counted for tools/bench/mixed.cpp (how much splitting costs): attempts, splits made, rows in the leaves that were split, and the time inside.
+  inline static unsigned long split_attempts = 0, splits_made = 0, split_rows = 0;   // (HAVE_SPLIT_COUNTERS, for the bench)
+  inline static double split_seconds = 0;
   static bool split_at_path(const lattice &l, const path &p, int i, const boundary_t &bnd){
+    const auto t0 = std::chrono::steady_clock::now();
+    struct timer{ std::chrono::steady_clock::time_point t0; ~timer(){ split_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } } timed{t0};
+    ++split_attempts;
     if( !boundary_divides_range(p, i, bnd) ){ return false; }
     auto at = (*(l.m)).find(p);
     if( at == (*(l.m)).end() || !at->second || !at->second->is_leaf() ){ return false; }
@@ -1655,6 +1664,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     nv[i]   = { {}, { bnd } };
     TRACE( std::cerr << "split: root[" << p << "] -> interior on column " << i << " at boundary " << bnd << "\n"; )
     root[p] = std::make_shared<vertex>(nv);
+    ++splits_made; split_rows += leaf.size();
     return true;
   }
   // APPLY to the leaf that holds row r (found with route(), the rule inserts and deletes use).
@@ -1683,7 +1693,32 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   }
 
   // Choose and apply, for the leaf a search has just read: the first candidate that can be applied.
+  // When a read may split the leaf it has just read (DESIGN_NOTES section 64). Both settings are OFF by default: a read then splits as it always did (the
+  // first leaf it reads with more than two rows failing the predicate). A split makes one more leaf, and every later query that reaches the leaf visits
+  // one more vertex or two, which costs about as much as evaluating split_vertex_rows rows (measured: 300 on generalize); it pays only for a leaf that
+  // many rows are read from in vain.
+  //   split_min_rows:     a leaf with fewer rows than this is not split by a read.
+  //   split_waste_factor: "rent or buy". Count, per leaf (in memory, never in the file: a read must write nothing), the rows read from it that failed the
+  //                       predicate; split it only once that count reaches factor * (its rows + 2 * split_vertex_rows), what the split costs in row
+  //                       evaluations. 1 is the break-even; a leaf that is read for what it holds, or only once, is left alone. The counter is dropped
+  //                       when the leaf splits. (Keyed by path: after root.clear() a stale counter only brings a split earlier.)
+  inline static std::size_t split_min_rows = 0;
+  inline static double split_waste_factor = 0;
+  inline static double split_vertex_rows = 300;
+  inline static std::map<path, double, path::lexicographical_less> split_waste;
+  inline static unsigned long split_leaf_calls = 0; inline static double split_leaf_seconds = 0;   // the whole step, choosing included (tools/bench/mixed.cpp)
   static void split_leaf(const lattice &l, const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const sample<row> &pass, const sample<row> &fail){
+    const auto t0 = std::chrono::steady_clock::now();
+    struct timer{ std::chrono::steady_clock::time_point t0; ~timer(){ split_leaf_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } } timed{t0};
+    ++split_leaf_calls;
+    {
+      const std::size_t n = pass.count + fail.count;                       // every row of the leaf was read (count is exact, size() a sample)
+      if( split_min_rows && n < split_min_rows ){ return; }
+      if( split_waste_factor > 0 ){
+        double &w = split_waste[p]; w += fail.count;
+        if( w < split_waste_factor * (n + 2 * split_vertex_rows) ){ return; }
+      }
+    }
     TRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << p << ")\n"; )
     if( !split_on_read ){
       if( !learned_split ){ return; }
@@ -1694,7 +1729,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
       for( auto cur : at->second->leaf() ){ learned_split(cur.expand(), c->first, c->second); break; }   // any row of the leaf
       return;
     }
-    for_each_split_candidate(p, e, pass, fail, [&](int i, const boundary_t &bnd){ return split_at_path(l, p, i, bnd); });
+    for_each_split_candidate(p, e, pass, fail, [&](int i, const boundary_t &bnd){ const bool done = split_at_path(l, p, i, bnd); if( done ){ split_waste.erase(p); } return done; });
   }
 
    static void dumpsharedmap(){

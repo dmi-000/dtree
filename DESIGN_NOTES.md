@@ -2152,3 +2152,40 @@ Tests (sql.h lint block, 10 checks): a text column of the first and of the secon
 the message text. Control, caught: the offsets ignored failed 9 of the 10.
 Corpus (the whole sql test with `QTL_LINT=1`): 20 findings, all from the lint's own tests; 173 operands checked and 102 not checkable (23 before joins were hooked). The existing join tests are therefore UNCHECKED, not
 shown clean: nothing in them is declared `text`.
+
+## 64. When does a split pay? Mixed queries fragment the lattice (2026-12-28)
+
+Chris reported (blockport4, Wisconsin benchmark): with splitting on, one row by column 0 averaged 381 ms on 100,000 rows against 0.25 ms with `store::split_on_read = false`. `tools/bench/mixed.cpp` (11 integer columns,
+16 kinds of query on different columns, each asked ROUNDS times with new values; the same queries in both modes; a checksum of the returned rows per kind) reproduces it, and `tools/bench/mixed_fit.py`, `mixed_cost.py` take it apart.
+Instructions retired are reliable on this shared machine; times are not (read them as ratios).
+**What the numbers say** (generalize, 10,000 rows, 10 rounds, 160 queries):
+- Splitting on: 12.4 s, 199 G instructions, 4,115 leaves for 10,000 rows (about 2.4 rows each), 4,114 splits. Off: 2.05 s, 32 G, 1 leaf. Blockport4 (the same bench, its own tree): 2.45 s against 0.39 s, 3,023 leaves.
+  The cost is NOT the splitting: the whole split step, choosing included, is 8% of query time (1.0 s of 12.4). It is the queries walking a fragmented lattice.
+- Each query kind alone, 10,000 rows: splitting on is about 2x faster than off on 15 of the 16 kinds (e.g. kind 1 0.95 G against 1.52 G instructions). Kind 13 gains nothing (it returns no rows: its two columns come from the same
+  number, so a random pair never matches; a weak member of the mix, left as it is). So splitting works for a repeated kind of query and loses only when the kinds are mixed: each cut made for one kind is paid by all the others.
+- A vertex visit costs about 30 microseconds on a frozen fragmented lattice, nearly the same for every kind (0.028 to 0.038 ms per vertex visited, whatever rows were evaluated or yielded); a plain scan evaluates a row in about
+  100 ns. So one vertex visit is about 300 row evaluations. (The instruction-count fit over the single-kind runs gave 288, but with a median error of 23% and a worst of 51%: those runs visit only 10 to 124 vertices, so it cannot
+  identify the coefficient; the frozen-lattice timing is the figure to use.) On blockport4 the visit costs about 10 microseconds and a row is cheap (its sorted leaf answers column-0 lookups without evaluating rows), so the break-even
+  differs by tree: a setting, not a constant.
+- At 100,000 rows (2 rounds) the gap closes on generalize: current rule 2.87 s and 51.5 G, off 4.03 s and 65.9 G (scanning 100,000 rows is dear, so splitting still wins); blockport4 18.1 G on, 15.6 G off.
+**Rules tried** (store.h; each setting is OFF by default, so nothing changes unless it is set; answers identical in every run, by checksum):
+- `split_min_rows`, a leaf with fewer rows is not split by a read. 10,000 rows, all kinds: current rule 12.9 s, 4,115 leaves, 199 G; min 300: 1.32 s, 56 leaves, 21.3 G; min 600: 1.23 s, 28 leaves, 21.5 G; min 1200: 1.34 s; min 2400:
+  1.44 s, 11 leaves, 23.4 G; splitting off 1.95 s, 32.0 G. Better than no splitting at all. At 100,000 rows: current 2.87 s, 1,295 leaves, 51.5 G; min 600 2.56 s, 267 leaves, 43.5 G; min 2400 2.61 s, 75 leaves, 44.8 G; min 10,000
+  4.23 s (nothing worth splitting is left). Single kinds alone keep their win with min 600 and 2400 (kind 1 and kind 7, 1.1 to 1.2 G against 1.8 G off).
+- `split_waste_factor`, "rent or buy": a per-leaf count in memory of the rows read in vain, split once it reaches factor x (rows + 2 x 300). NOT competitive as built: factor 1 gives 2.67 s and 437 leaves (10,000 rows), 4 gives
+  1.93 s, 16 gives 1.55 s; at 100,000 rows with 2 rounds the counters never fill (factor 4: 3.64 s, 21 leaves) and the single-kind win is lost at factor 16 (1.8 G = off): it needs many repeats of the same read before it acts, which a
+  short run does not give. Kept for experiments; I would not turn it on.
+**Not measured:** the policies on blockport4 (the settings exist only here; Chris's tree needs them merged first, and its cheap row scans mean a larger minimum or a cost-based one); longer runs for rent-or-buy; more than 100,000
+rows; a workload that changes. Wall times are from a shared machine.
+**Hints from the user** (owner's question; nothing built): splits only change layout, never answers, so a wrong hint costs speed only. Today `store::split_at(lattice, row, column, boundary)` applies one from C++ and `learned_split`
+records one for a writer; SQL reaches neither. Candidates: words in a column's declaration (`hot`: a lower threshold, `cold`: never split on it, e.g. a two-valued column; read by the one function that reads the lint's words);
+an explicit pre-split statement or bulk-load option that cuts at quantiles; a query hint. The store keeps no declarations (they would be re-run each session, or Chris stores them in the file).
+Suggestion for the owner to decide: turn on a minimum leaf size by default, with the figure from the per-vertex cost (about 2 x 300 / (rows saved per query) rows, so 600 to 2,400 here) and let a tree set its own.
+
+### Comments and the `--` / `++` operators (owner, 2026-12-28; nothing built)
+The SQL grammar skips only whitespace; there are no comments. Wanted: a comment channel for hints (to the lint, to the splitter, to other readers), invisible to the engine. Constraints found:
+- `5--3` and `5 -- 3` already parse, and evaluate to 8 (5 minus negative 3; checked by storing the results: `"\x90"_s` for both `5 -- 3` and `5 - -3`, `"\x84"_s` for `5 - 3`), and the printer writes `5 - -3` as `5-- 3`.
+  So a `--` comment would change the value of statements that exist and would break the printer's own output.
+- In expressions `--` and `++` are reserved by the owner to mean the lower and upper boundary (x minus or plus an infinitesimal, the engine's `infi` and `supre`); this is not exposed at the SQL layer yet. When it is, `x--`
+  must be told from `a - -b` by what follows it (an operand: binary minus then negate; `)`, `,`, an operator or the end: the boundary). That also takes `++` away from the string-concatenation idea in section 53, which needs another spelling.
+So `--` is NOT a comment starter. First slice: `/* ... */` (no existing meaning: `/` cannot be followed by `*`), plain comments skipped, `/*+ ... */` hint comments captured with their positions for the statement's action to read.
