@@ -1975,3 +1975,51 @@ once with its unknown columns (unknown sorts first, as in a table), and the answ
 Implementation cost: the join rule's attribute gains a leading `optional<bool>`, so every `at_c<N>(at)` in its action moved to N+1 (nothing else changed).
 Tests (sql.h, in the join-aggregate block): one column (6 pairs, 3 keys), two columns, a column of the second table, over a left join, with WHERE, of an expression, equal to GROUP BY on the same item;
 the two errors. Control, caught: the join ignoring DISTINCT failed all 7 result checks. Not built: DISTINCT inside an aggregate (`COUNT(DISTINCT x)`).
+
+## 62. Spike: what would storing rows as a set cost? (2026-12-27)
+
+Question from section 54: if an insert never stored a row the leaf already holds, COUNT, DISTINCT and `dedup_search` would not have to cope with copies. Stopping rule fixed before measuring: if
+the extra cost per insert is a few percent, design it; if it is far more, keep the flag (`sorted_distinct_`) and the query-time dedup. Program: `tools/spikes/set_insert_spike.cpp` (built with
+`-Dprivate=public` to reach `block`'s internals; a real change would live in `block`). One block, rows of 3 columns (word, small number, running number), leaf sizes 2,000 and 20,000, 400,000 inserts each,
+instructions retired (`/usr/bin/time -l`), the cost of building the offered rows subtracted (mode 3), every mode ending in one full merge. Three ways to insert:
+- plain: `block::insert` as it is today;
+- eager: look first (binary search of the sorted part by framed bytes, a hash set of the tail's encoded rows), append only if absent;
+- lazy: plain insert, and when the tail is merged drop adjacent-equal rows (the merge already compares neighbours to set `sorted_distinct_`).
+
+Instructions per run, billions, after subtracting the setup:
+
+| leaf rows | repeats offered | plain | eager | lazy |
+|---|---|---|---|---|
+| 2,000 | 0% | 1.213 | 1.877 (+55%) | 1.214 (+0.1%) |
+| 2,000 | 50% | 1.086 | 1.108 (+2.0%) | 1.307 (+20%) |
+| 20,000 | 0% | 1.291 | 2.042 (+58%) | 1.288 (-0.3%) |
+| 20,000 | 50% | 1.148 | 1.269 (+11%) | 1.422 (+24%) |
+
+Rows held at the end: eager and lazy agree (200,040 and 199,931 of 400,000 offered at 50%; 400,000 at 0%), plain keeps every copy. Two independent implementations agreeing is not proof the count is the true
+number of different rows (the generator's own count was not printed); it is a consistency check.
+Reading, by the rule above:
+- Eager fails it: +55-58% per insert when rows are mostly new, which is the common case; it wins only when many inserts repeat a row (the lookup then saves the append).
+- Lazy costs nothing when nothing repeats and leaves the insert path alone. Its +20-24% at 50% repeats is a spike artifact I have NOT measured away: the spike rebuilds the block a second time to drop the
+  copies, where a real change would drop them inside the rebuild `merge()` already does. Expected cost there is near zero; unmeasured. [Corrected the same day, see the follow-up below: measured, +2% to +4%.]
+- Lazy does not make a leaf a set at every moment: copies in the tail stay until the next merge, so queries still dedup and `distinct_rows()` still counts the tail. What it buys is that copies
+  do not accumulate in storage, and that `sorted_distinct_` is true after every merge. It would also have to correct `summary_.count` (the flag approach never changed the count).
+- For Chris's mapped blocks: lazy rewrites nothing that merge does not already rewrite (and journal); eager's lookups only read, and an insert that finds its row writes nothing, but the cost above is paid on every insert.
+Not measured: the whole store (routing and the lattice dilute these percentages), -O2, a leaf read back from a file (starts with everything in the tail), erase, strings with long common prefixes.
+Recommendation (not a decision): do not build eager. Lazy duplicate dropping inside `merge()` is worth doing if keeping copies is judged a defect; it changes no result a query can see, only what is stored.
+
+Follow-up the same day (the same program, three more modes; rows held at the end in brackets):
+
+| leaf rows | repeats | plain | eager | tail-only look | sorted-only look | lazy, two passes | lazy, one pass |
+|---|---|---|---|---|---|---|---|
+| 2,000 | 0% | 1.250 | 1.886 (+51%) | 1.660 (+33%) | 1.700 (+36%) | 1.234 (-1%) | 1.230 (-2%) |
+| 2,000 | 50% | 1.079 | 1.122 (+4%) [200,040] | 1.328 (+23%) [351,852] | 1.027 (-5%) [232,018] | 1.307 (+21%) | 1.119 (+4%) [200,040] |
+| 20,000 | 0% | 1.286 | 2.040 (+59%) | 1.719 (+34%) | 1.859 (+45%) | 1.329 (+3%) | 1.316 (+2%) |
+| 20,000 | 50% | 1.177 | 1.294 (+10%) [199,931] | 1.457 (+24%) [359,566] | 1.144 (-3%) [222,328] | 1.423 (+21%) | 1.219 (+4%) [199,931] |
+
+(G instructions retired, setup subtracted. Run to run the plain column moved by about 1% (3.492 to 3.526 G for the same program), so differences under 2% are noise.)
+- Lazy dropping inside the one rebuild `merge()` makes costs +2% to +4% over plain insert at both repeat rates and holds exactly the different rows (the same counts as eager). That is the "few percent" of the stopping rule.
+  The earlier +20% was the second rebuild, as suspected.
+- The eager cost splits about evenly: looking only in a hash set of the tail costs +33%, looking only in the sorted part +36% to +45% (the two overlap in the encoding they share, so they do not add up to the eager +51% to +59%).
+  The tail-only look is the bad bargain: it pays a third more per insert and catches only 12% to 21% of the repeats (351,852 and 359,566 rows held of 400,000, against 200,000 different).
+  The sorted-only look catches most repeats here (232,018 and 222,328 held) because the generator repeats a row picked from all earlier ones; a workload that repeats only recent rows would favour the tail instead (not measured).
+- So the intermediate asked about (work done opportunistically, when the block is being rebuilt anyway) is the lazy one-pass version; a cheap check on insert buys little for what it costs.
