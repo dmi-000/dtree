@@ -1177,6 +1177,36 @@ using namespace std::string_literals;
   if( !failures ){ std::cerr << "syntax tests PASSED\n"; }
   assert(failures == 0);
 }
+{ // stringify_natural (DESIGN_NOTES section 63): literals print as they were written, and the printed text parses back to the same tree
+  auto text=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r;
+    bool ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); return std::make_pair(ok,r); };
+  int bad=0, n=0, wrote_back=0;
+  const std::vector<std::string> cases{ "1", "2.5", "1e10", "0.001", "12345678901234567890", "0.1+0.2", "1+2*3", "ROUND(2.5)+1", "NUMERIC_TO_STRING(7)",
+    "'abc'", "'12'", "'it\\'s'", "'a\\\\b'", "'x'=='y'", "col1+'x'", "col1==12", "col1=='12'", "'caf\xc3\xa9'", "'a b'", "''", "-3", "2*-3", "col1>=-0.5" };
+  for( auto const &c : cases ){
+    auto [ok,r]=text(c); ++n;
+    if( !ok ){ ++bad; std::cerr << "stringify_natural FAIL: does not parse: " << c << "\n"; continue; }
+    const std::string before=r.stringify(), nat=r.stringify_natural(), after=r.stringify();
+    auto [ok2,r2]=text(nat);
+    if( before!=after ){ ++bad; std::cerr << "stringify_natural FAIL: the flag leaked into stringify(): " << c << "\n"; }
+    else if( !ok2 ){ ++bad; std::cerr << "stringify_natural FAIL: " << c << " printed as " << nat << ", which does not parse\n"; }
+    else if( r2.stringify()!=before ){ ++bad; std::cerr << "stringify_natural FAIL: " << c << " printed as " << nat << ", which parses to a different tree\n"; }
+    else if( nat.find("_s")!=std::string::npos ){ ++bad; std::cerr << "stringify_natural FAIL: " << c << " still has bytes in " << nat << "\n"; }
+    else{ ++wrote_back; }
+  }
+  // a number and the text with the same bytes are told apart by how they were written
+  // (the number 1 is the single byte 0x82; the quoted literal '\x82' is the same bytes, so only the written form says which it is)
+  auto num=text("1").second, str=text("'\x82'").second;
+  const bool apart= num.stringify()==str.stringify() && num.stringify_natural()=="1" && str.stringify_natural()=="'\x82'";
+  if( !apart ){ ++bad; std::cerr << "stringify_natural FAIL: the number 1 and the string of the same byte print as " << num.stringify_natural() << " and " << str.stringify_natural() << " (the same bytes; want 1 and a quoted byte)\n"; }
+  // a literal the program built has no written form: it prints as bytes until something says what it is
+  qtl::expr built(qtl::op::lit,qtl::interval(5.0));
+  if( built.stringify_natural()!=built.stringify() ){ ++bad; std::cerr << "stringify_natural FAIL: a built literal printed differently with no form\n"; }
+  built.print_form=1;
+  if( built.stringify_natural()!="5" || built.stringify()==built.stringify_natural() ){ ++bad; std::cerr << "stringify_natural FAIL: print_form 1 printed " << built.stringify_natural() << "\n"; }
+  std::cerr << "stringify_natural: " << n << " statements, " << wrote_back << " printed as written and parsed back to the same tree, " << bad << " wrong\n";
+  if( bad ){ return 1; }
+}
 { // evaluation: negation, null, number text (spec sections 4, 5.4, 5.6)
   auto col=[](const char *i){ return qtl::expr(qtl::op::column,std::string(i)); };
   std::vector<qtl::interval> row{qtl::interval(5.0)}; // column 1 is absent

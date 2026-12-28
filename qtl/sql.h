@@ -421,7 +421,7 @@ static void aggregate_rows(const std::vector<qtl::expr> &items, const boost::opt
 static void lint_statement(const std::string &table,const std::vector<qtl::expr> &items,const boost::optional<qtl::expr> &where,
                            const boost::optional<std::vector<qtl::expr>> &group){
   if( !qtl::lint::enabled ){ return; }
-  auto one=[&](qtl::expr e){ const std::string text=e.stringify(); qtl::expr b=e.bind(names_for(table)); qtl::lint::check(b,table,text); };
+  auto one=[&](qtl::expr e){ const std::string text=qtl::lint::natural_text(e,table); qtl::expr b=e.bind(names_for(table)); qtl::lint::check(b,table,text); };
   for( auto const &e : items ){ one(e); }
   if( where ){ one(*where); }
   if( group ){ for( auto const &k : *group ){ one(k); } }
@@ -1788,6 +1788,20 @@ static void statement_tests(){
       {"a varchare column declared text is characters: L2",codes("SELECT s + 1 FROM ln1;")=="L2 "},
       {"two findings in one expression are two reports",codes("SELECT s + s FROM ln1;")=="L2 L2 "},
     };
+    // printing as written: a literal the program built (a value taken from SET) takes its form from where it sits
+    {
+      using qtl::op; using E=qtl::expr;
+      auto col=[](const char *i){ return E(op::column,std::string(i)); };
+      auto built=[](const qtl::interval &v){ return E(op::lit,v); };
+      const std::string under_plus=L::natural_text(E(op::plus,{col("1"),built(qtl::interval(7.0))}),"ln1");
+      const std::string beside_text=L::natural_text(E(op::equal_to,{col("2"),built(qtl::interval(lex::string(std::string("ab"))))}),"ln1");
+      const std::string beside_unknown=L::natural_text(E(op::equal_to,{col("3"),built(qtl::interval(7.0))}),"ln1");     // column 3 is `w double nominal`: a number
+      const std::string beside_nothing=L::natural_text(E(op::equal_to,{col("9"),built(qtl::interval(7.0))}),"ln1");     // no such column: unknown, so bytes
+      ls.push_back({"a built literal under + prints as a number",under_plus=="1_col+7"});
+      ls.push_back({"a built literal beside a column declared text prints as a string",beside_text=="2_col=='ab'"});
+      ls.push_back({"a built literal beside a number column prints as a number",beside_unknown=="3_col==7"});
+      ls.push_back({"a built literal beside a column of unknown kind prints as bytes, as it always did",beside_nothing==E(op::equal_to,{col("9"),built(qtl::interval(7.0))}).stringify()});
+    }
     // the operands that could not be checked are counted
     L::clear_report(); run({"SELECT n + d, n + lv FROM ln1;"});
     ls.push_back({"unchecked operands are counted, not passed",L::unchecked==2 && L::checked==2 && L::report.empty()});

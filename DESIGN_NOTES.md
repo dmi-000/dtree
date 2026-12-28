@@ -2129,3 +2129,17 @@ library treats a string as ASCII or UTF-8), so "text" is intent, not content. `d
 (L1 and L2 apply); `raw` says any bytes, numbers included (no check applies; same as no word, but stated). More words are welcome (a `number` word for numbers kept in a `varchare` column is the next candidate).
 Effects: the join tests, whose `varchare` columns hold numbers, need no change when joins are hooked up; L2 protects only columns somebody marked `text` (it never guesses). Implemented in `lint::declare_column`, the one place
 a declaration is read. Tests: a bare `varchare` and `raw` are silent, `text` gives L2 (the lint block in sql.h); control, caught: the `text` word ignored failed the 7 tests that depend on it.
+
+### Built, the printer hint (2026-12-28)
+`expr::stringify_natural()` prints a statement with its literals as they were WRITTEN: a number as decimal text (`decimal_text`, the one NUMERIC_TO_STRING uses), a string in quotes with the parser's escape (a backslash before a
+quote or a backslash); `stringify()` is unchanged (the flag is `qtl::print_natural`, thread-local, set only for the length of one `stringify_natural()` call and restored by a guard). The leaf printer reads two bytes of the node:
+`written_form` (set by the parser, section above) and `print_form` (for a literal the program built, e.g. a value taken from SET: set by `lint::annotate` from the literal's place: under arithmetic or `ABS FLOOR CEIL ROUND POWER
+NUMERIC_TO_STRING SUM AVG` a number, as the argument of `STRING_TO_NUMBER` a string, beside a comparison the kind of the known side; otherwise bytes, as before). `lint::natural_text(expr, table)` does both steps and now gives the
+lint's messages their text: `s+1` and `'12'+1`, not `s+"\x82"_s`.
+Findings while building: `12` and `'12'` are DIFFERENT bytes (a number is its encoding; the string is the characters 1 and 2), so the ambiguity written_form removes is between a number and a quoted string that happens to hold a
+number's bytes (the number 1 is the byte 0x82, and `'\x82'` is a string of that byte): the test uses that pair. My first test assumed `12` and `'12'` were equal bytes and failed on the assumption, not on the code.
+Tests (expr.h, in the evaluation block): 23 statements (numbers of every size, strings with quotes, backslashes, spaces, the empty string and a byte above 0x7f, arithmetic, a function, comparisons, negatives) are printed as
+written, parsed again, and must give the SAME tree as the original, with no `_s` bytes left in the text; the flag does not leak into stringify(); the number 1 and the string of its byte print as `1` and `'\x82'`; a built literal
+prints as bytes until it has a form. In sql.h: a built literal under `+`, beside a `text` column, beside a number column, beside an unknown kind (bytes). Controls, each caught: no quote escape (2 statements fail: one does not
+parse, one parses to a different tree), the written form ignored (the number statements fail to parse back), the expected kind not propagated (the 3 built-literal tests fail).
+Not built: packs and dates printed in their own notation (a PACK call prints as a call already; a `DATE` result is a string literal and prints as one); `stringify_natural` of an interval literal (a range prints as bytes).

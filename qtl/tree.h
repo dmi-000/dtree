@@ -272,6 +272,9 @@ friend std::ostream& operator<<(std::ostream& os, const tree &o){
  }; // end class tree
 
 
+// stringify() prints a literal as its encoded bytes (`"\x82"_s`). While this is set (stringify_natural(), below, sets it for the length of one call)
+// a literal prints as it would be WRITTEN: a number as decimal text, a string in quotes. Default off: nothing that prints today changes.
+inline thread_local bool print_natural=false;
      template<class V=qtl::interval, class V1=/*std::vector<V>*/intvec<lex::scalar>>
 class operation{
   public:
@@ -302,6 +305,9 @@ class operation{
     // number and the text with the same bytes are the same literal once parsed. 0 unknown (built by the program, folded, or substituted
     // from SET), 1 written as a number, 2 written in quotes. Evaluation never reads it; copies keep it.
     std::uint8_t written_form=0;
+    // For a literal the program built (written_form 0): how to print it when print_natural is set, 0 as bytes, 1 as a number, 2 as a string. Set by
+    // lint::natural_text from the context (a literal under + is a number); printing only, evaluation never reads it.
+    std::uint8_t print_form=0;
     using symbol_table=std::map<std::string,operand_t>;
     std::optional<symbol_table> sym;
     // F10c: named outside Xsearch/Xmatch's macro bodies below because a
@@ -955,6 +961,15 @@ static inline ps stri_lit(const operation &o, const std::string &s,const Vp &v){
 #if 0
 }
 #endif
+  if( print_natural && o.cachevalue && o.cachevalue->is_point() ){
+    const unsigned form=o.written_form ? o.written_form : o.print_form;
+    const lex::scalar sv=o.cachevalue->l().value();
+    if( form==1 && lex::is_canonical_number((lex::number)sv) ){ return ps(decimal_text((lex::number)sv),o.precedence()); }
+    if( form==2 ){
+      std::string q="'"; for( char c : (std::string)(lex::string)sv ){ if( c=='\\' || c=='\'' ){ q+='\\'; } q+=c; }   // the parser's escape: a backslash before a quote or a backslash
+      return ps(q+"'",o.precedence());
+    }
+  }
   std::string t;
 {
 #if 0
@@ -1261,6 +1276,11 @@ class optree:public BASE_T{
  std::string stringify()const{
    return this->template recurse<struct OP::ps>(&OP::stringify);
   }
+ // as stringify(), with literals printed as written (print_natural); the flag is restored when the call ends
+ std::string stringify_natural()const{
+   struct guard{ bool old; guard():old(print_natural){ print_natural=true; } ~guard(){ print_natural=old; } } g;
+   return stringify();
+ }
 #if 0
  // V eval(const typename OP::symbol_table &syms={},const std::vector<V> &cols={})const{
  //   return base_t::template recurse<V,const typename OP::symbol_table &,const std::vector<V> &>(&OP::eval,syms,cols);

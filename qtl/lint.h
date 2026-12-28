@@ -104,9 +104,10 @@ inline kind function_kind(const std::string &f, kind first_arg){
 }
 
 // What `e` is, reporting what looks wrong inside it. `e` is bound (names replaced by column(N)), `cols` is the declared columns of the
-// table it reads (or null), `text` is the statement's expression as written, for the message.
+// table it reads (or null), `text` is the statement's expression as written, for the message. With report false it only answers
+// (no finding, no count).
 // (the children of a node are `node`s, not `expr`s: passing one as an expr would copy the node without its branches)
-inline kind kind_of(const node &e, const table_decl *cols, const std::string &text){
+inline kind kind_of(const node &e, const table_decl *cols, const std::string &text, bool report=true){
   using qtl::op;
   switch( e.o ){
     case op::lit:    return e.written_form == 1 ? kind::number : e.written_form == 2 ? kind::string : kind::unknown;
@@ -117,12 +118,13 @@ inline kind kind_of(const node &e, const table_decl *cols, const std::string &te
     }
     case op::function: {
       kind first = kind::unknown; bool have = false;
-      for( auto const &b : e.branches ){ const kind k = kind_of(b, cols, text); if( !have ){ first = k; have = true; } }
+      for( auto const &b : e.branches ){ const kind k = kind_of(b, cols, text, report); if( !have ){ first = k; have = true; } }
       return e.identifier ? function_kind(*e.identifier, first) : kind::unknown;
     }
     case op::negate: case op::pow: case op::multiplies: case op::divides: case op::plus: case op::minus: {
       for( auto const &b : e.branches ){
-        const kind k = kind_of(b, cols, text);
+        const kind k = kind_of(b, cols, text, report);
+        if( !report ){ continue; }
         if( k == kind::unknown ){ ++unchecked; ++totals_unchecked; continue; }
         ++checked; ++totals_checked;
         if( k != kind::string ){ continue; }
@@ -133,12 +135,45 @@ inline kind kind_of(const node &e, const table_decl *cols, const std::string &te
     }
     case op::equal_to: case op::not_equal_to: case op::less: case op::greater: case op::greater_equal: case op::less_equal:
     case op::logical_not: case op::logical_and: case op::logical_or: case op::match: case op::search:
-      for( auto const &b : e.branches ){ (void)kind_of(b, cols, text); }
+      for( auto const &b : e.branches ){ (void)kind_of(b, cols, text, report); }
       return kind::truth;
     default:
-      for( auto const &b : e.branches ){ (void)kind_of(b, cols, text); }
+      for( auto const &b : e.branches ){ (void)kind_of(b, cols, text, report); }
       return kind::unknown;
   }
+}
+
+// ---- printing a statement the way it was written (the stringify hint, section 63) ----
+// Sets print_form on the literals the program built (written_form 0, e.g. a value taken from SET) from where they sit: under arithmetic or
+// a function that takes numbers a literal is a number; the other side of a comparison takes the kind of the side that is known. A literal the
+// parser read already says how it was written. Printing only: evaluation never reads print_form.
+inline void annotate(node &e, kind expected, const table_decl *cols){
+  using qtl::op;
+  if( e.o == op::lit ){ if( e.written_form == 0 ){ e.print_form = expected == kind::number ? 1 : expected == kind::string ? 2 : 0; } return; }
+  static const std::set<std::string> number_args{"ABS", "FLOOR", "CEIL", "ROUND", "POWER", "NUMERIC_TO_STRING", "SUM", "AVG"};
+  for( std::size_t i = 0; i < e.branches.size(); ++i ){
+    kind want = kind::unknown;
+    switch( e.o ){
+      case op::negate: case op::pow: case op::multiplies: case op::divides: case op::plus: case op::minus: want = kind::number; break;
+      case op::equal_to: case op::not_equal_to: case op::less: case op::greater: case op::greater_equal: case op::less_equal:
+        if( e.branches.size() == 2 ){ want = kind_of(e.branches[1 - i], cols, "", false); }
+        break;
+      case op::function:
+        if( e.identifier && number_args.count(*e.identifier) ){ want = kind::number; }
+        else if( e.identifier && *e.identifier == "STRING_TO_NUMBER" ){ want = kind::string; }
+        break;
+      default: break;
+    }
+    annotate(e.branches[i], want, cols);
+  }
+}
+// the statement text with literals as written: numbers as decimal text, strings in quotes (else as stringify() prints them)
+inline std::string natural_text(const qtl::expr &e, const std::string &table){
+  qtl::expr copy = e;
+  const table_decl *cols = nullptr;
+  if( auto t = tables.find(table); t != tables.end() ){ cols = &t->second; }
+  annotate(copy, kind::unknown, cols);
+  return copy.stringify_natural();
 }
 
 inline void check(const node &bound, const std::string &table, const std::string &text){
