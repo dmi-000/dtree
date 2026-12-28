@@ -2102,3 +2102,23 @@ A comment form (`/*+ lint nominal */`) remains a later option for people who wan
 
 Standing note (owner, 2026-12-27): these convention decisions (warnings to `std::cerr`, the slot after the type, the `LINT` statement, the names) are not final and may be reversed later. Keep the lint's
 declaration reading in ONE place (a function that turns a column's declaration into a lint-table entry) so a change of convention touches one function and no test of a check.
+
+### Built, stage 1 (2026-12-27): L1, L2, L5, L7 and `SET LINT = 1`
+Files: `qtl/lint.h` (kinds, the lint table, the walk, the checks), one byte `operation::written_form` (tree.h; set by the two literal rules in expr.h: 1 written as a number, 2 written in quotes, 0 anything else),
+hooks in sql.h (CREATE TABLE records each column and its words through ONE function, `lint::declare_column`; SET LINT; the table SELECT's items, WHERE and GROUP BY, and DELETE's WHERE are walked after binding).
+Not built yet: L3, L4, L6, joins (a join's columns need the tables' offsets), the printer hint, classes, `AS_NUMBER`, the `LINT table.column` statement.
+Facts found while building:
+- A literal's kind cannot be recovered from its value (an advisor's catch before any code): `12` and `'12'` are the same bytes once parsed, so the parser now says how each was written. A value taken from `SET a = 1`
+  or folded at parse time is built by the program and has form 0, so the lint does not know it: counted as unchecked, never as a finding.
+- `NOT arithmetic` after a type parses as ONE expression, the prefix operator `~` (NOT) applied to the name `arithmetic`; `nominal` and `bogus` are bare names; a call `quantity(...)` is a function node. `head_words` reads all three.
+- `create_table_clause` used `is_numeric[y]`, which INSERTS an unknown type name into the global map as non-numeric; it now uses `find`. (A real, if harmless, defect the lint work found; L5 reports the name.)
+- A tree's children are `tree<operation<>>`, not `expr`: passing a child where an `expr` is wanted copies the node WITHOUT its branches. The first version of the walk did that and saw only the top level of an expression; it
+  failed 3 of its own tests, which is how it was found. The walk takes the tree type.
+- `stringify()` of a statement shows a literal as its bytes (`s+"\x82"_s` for `s + 1`), so a warning's "in:" text is hard to read: the first user of the printer hint (section 63, below).
+Tests (sql.h, before the final store clear): 17 checks in one block: each of L1, L2, L5, L7; silent cases (a number column, a number literal, a comparison with a quoted literal, an unknown column kind, a value from SET); the checks
+reach unary minus, WHERE, GROUP BY, DELETE, and arithmetic inside a function; two findings in one expression are two reports; unchecked operands are counted (2 checked, 2 not); a query's output is identical with the lint on and off;
+SET LINT = 1 / 0. Controls, each failed exactly the tests it should: the literal's written form ignored (L1 test only); the old `is_numeric[y]` restored (the "not added" test only); the by-value walk described above (3 tests).
+Corpus run (the whole sql test with `QTL_LINT=1`, and each file of fuzz/sql.in): 11 findings, all from the lint's own tests, 72 operands checked and 23 not checkable. Read that as WEAK evidence of no false positives: almost every
+existing statement reads undeclared `colN` columns, which the lint cannot check, so it said nothing. What would be checkable and is not hooked: the join tests, which declare `k varchare` and then do arithmetic on `k`
+(`j1.k + 1 == j2.k`). When joins are linted, expect L2 on those tests: `varchare` in them means "any bytes" and the numbers stored in those columns are what the lint calls a mismatch. Whether that is a true positive (the tables
+are mis-declared) or says `varchare` should not mean string-only is for the owner to decide before the join hook is written.

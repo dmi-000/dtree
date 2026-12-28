@@ -120,6 +120,7 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
                              )
                           )
                 );
+		_val(ctx).written_form=1;                 // written as a number (the lint reads it)
 		NOTRACE( std::cerr << "_val=" << _val(ctx) << "\n"; )
 	 }) ] ;
 
@@ -178,6 +179,7 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
        NOTRACE( std::cerr << "number(lex::string).raw=" << lex::number(lex::string(s)).raw() << '\n'; )
        NOTRACE( std::cerr << "(std::string)number(lex::string).raw=" << qtl::visible((std::string)lex::number(lex::string(s)).raw()) << '\n'; )
        _val(ctx)=expr(op::lit,interval(lex::string(s)));
+       _val(ctx).written_form=2;                     // written in quotes (the lint reads it)
        NOTRACE( std::cerr << "_val(ctx)=" << _val(ctx) << '\n'; )
   })
    ]

@@ -298,6 +298,10 @@ class operation{
     // semantics.
     std::optional<bool> mutable constant_subtree;
     std::optional<std::string> identifier;
+    // How a literal was WRITTEN, set by the parser and read only by the lint (qtl/lint.h): the value alone cannot say, because a
+    // number and the text with the same bytes are the same literal once parsed. 0 unknown (built by the program, folded, or substituted
+    // from SET), 1 written as a number, 2 written in quotes. Evaluation never reads it; copies keep it.
+    std::uint8_t written_form=0;
     using symbol_table=std::map<std::string,operand_t>;
     std::optional<symbol_table> sym;
     // F10c: named outside Xsearch/Xmatch's macro bodies below because a

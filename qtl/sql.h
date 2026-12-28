@@ -1,5 +1,6 @@
 #include "expr.h"
 #include "store.h"
+#include "lint.h"
 #define BOOST_NSPIRIT_X3_DEBUG
 #include <boost/spirit/home/x3.hpp>
 #include <boost/spirit/home/x3/binary/binary.hpp>
@@ -162,6 +163,7 @@ static auto const assignment_list=
            qtl::cout << x.first << " = " << x.second.stringify() << "\n";;
 	   auto v=x.second.bind(names_for(prefix)).eval();
 	   valtab[prefix][x.first]=v;
+	   if( prefix.empty() && x.first=="LINT" ){ qtl::lint::enabled = ((qtl::kleen)(v != qtl::interval(0.0)) == qtl::kleen::T); }   // SET LINT = 1 turns the lint on
 	   if( !prefix.empty() ){
 	     valtab[""][prefix + sep + x.first]=v;
 	   }else if( auto f=x.first.find(sep); f>0 && f < x.first.size()-sep.size() ){
@@ -266,18 +268,21 @@ static auto const create_table_clause=
 	 std::cout << prefix << '\n';
 	 std::vector<qtl::expr> v;
 	 int col=0;
+	 qtl::lint::tables[prefix].clear();                                 // a table created again starts with no declarations
 	 for( auto a: at_c<1>( _attr(ctx) ) ){
            ++col;
 	   NOTRACE( std::cout << "type(a): " << qtl::type_name<decltype(a)>() << "\n";) 
 	   auto x=at_c<0>(a);
 	   auto y=at_c<1>(a);
+	   { std::vector<std::string> words; for( auto const &w : at_c<2>(a) ){ for( auto const &x : qtl::lint::head_words(w) ){ words.push_back(x); } }
+	     qtl::lint::declare_column(prefix,col,x,y,words); }          // advisory; nothing below reads it
 	   NOTRACE( std::cout << "type(x): " << qtl::type_name<decltype(x)>() << "\n"; )
     	   NOTRACE( std::cout << "type(x): " << qtl::type_name<decltype(y)>() << "\n";) 
 	     qtl::cout << "ALIAS " << prefix << "." << x << " = column(" << col << ")" << '\n';
 	   auto e=qtl::expr(op::column,std::to_string(col));
 	   symtab[prefix][x] = e;
 	   symtab[""][prefix + sep + x] = e;
-	   if( is_numeric[y] ){
+	   if( auto ty=is_numeric.find(y); ty!=is_numeric.end() && ty->second ){      // find: operator[] would add an unknown type name to the map
 	     e=qtl::expr(qtl::operation(op::function,"NUMERIC_TO_STRING"s), {e});
 	   }
 	   v.push_back(e);
@@ -412,6 +417,16 @@ static void aggregate_rows(const std::vector<qtl::expr> &items, const boost::opt
 	     }
 }
 
+// The lint over the expressions of one statement on one table (only when SET LINT = 1): bound as a query binds them, then read, never evaluated.
+static void lint_statement(const std::string &table,const std::vector<qtl::expr> &items,const boost::optional<qtl::expr> &where,
+                           const boost::optional<std::vector<qtl::expr>> &group){
+  if( !qtl::lint::enabled ){ return; }
+  auto one=[&](qtl::expr e){ const std::string text=e.stringify(); qtl::expr b=e.bind(names_for(table)); qtl::lint::check(b,table,text); };
+  for( auto const &e : items ){ one(e); }
+  if( where ){ one(*where); }
+  if( group ){ for( auto const &k : *group ){ one(k); } }
+}
+
 // SELECT list FROM table [WHERE cond] [GROUP BY keys]: run by the SELECT rule and by SELECT DISTINCT (which is GROUP BY every item)
 static void run_select(const boost::variant<std::string,std::vector<qtl::expr>> &list_, const std::string &from_,
                        boost::optional<qtl::expr> where_, const boost::optional<std::vector<qtl::expr>> &group_){
@@ -431,6 +446,7 @@ static void run_select(const boost::variant<std::string,std::vector<qtl::expr>> 
 
 	 std::string from = from_;
 	 std::cout << "FROM "  << from << "\n";
+	 lint_statement(from_, list_.which()==0 ? std::vector<qtl::expr>{} : boost::get<std::vector<qtl::expr>>(list_), where_, group_);
 
          if(  where_ ){
 	   std::cout << "WHERE " << where_->stringify() <<'\n';
@@ -787,6 +803,7 @@ static auto const delete_clause=
 	 if( at_c<1>(_attr(ctx)) ){
 	   std::cout <<  "WHERE " << at_c<1>( _attr(ctx) )->stringify() << '\n';
 	 }
+	 lint_statement(from, {}, at_c<1>(_attr(ctx)), boost::none);
 	 // Delete exactly the rows a SELECT with the same WHERE returns: a row for
 	 // which the condition is unknown stays.
 	 auto v = at_c<1>(_attr(ctx))
@@ -1741,6 +1758,48 @@ static void statement_tests(){
     expect("DISTINCT with an aggregate in a join",run({"SELECT DISTINCT j1.k, COUNT(*)"+inner+";"}),"error: DISTINCT cannot be used with an aggregate",1);
     expect("DISTINCT * in a join",run({"SELECT DISTINCT *"+inner+";"}),"error: * cannot be used with DISTINCT",1);
     expect("* with GROUP BY in a join",run({"SELECT *"+inner+" GROUP BY j1.k;"}),"error: * cannot be used with GROUP BY",1);
+  }
+  // the lint (DESIGN_NOTES section 63, stage 1): findings are read from lint::report; evaluation must not change with it on or off
+  {
+    namespace L=qtl::lint;
+    auto codes=[&](const std::string &q){ L::clear_report(); run({q}); std::string c; for( auto const &d : L::report ){ c += d.code + " "; } return c; };
+    L::enabled=true; L::clear_report();
+    run({"CREATE TABLE ln1 ( n double, s varchare, w double nominal, q varchare NOT arithmetic, d dubble, e double bogus );"});
+    std::string declared; for( auto const &d : L::report ){ declared += d.code + " "; }
+    run({"INSERT INTO ln1 VALUES 1,'a',3,'x',5,6;","INSERT INTO ln1 VALUES 2,'b',4,'y',7,8;"});
+    std::vector<std::pair<std::string,bool>> ls={
+      {"CREATE TABLE: an unknown type is L5 and an unknown word is L7, a known word is silent",declared=="L5 L7 "},
+      {"an unknown type is no longer added to is_numeric",qtl::is_numeric.count("dubble")==0 && qtl::is_numeric.size()==2},
+      {"a number column plus 1 is silent",codes("SELECT n + 1 FROM ln1;")==""},
+      {"a string column plus 1 is L2",codes("SELECT s + 1 FROM ln1;")=="L2 "},
+      {"a string column in WHERE arithmetic is L2",codes("SELECT n FROM ln1 WHERE s * 2 > 3;")=="L2 "},
+      {"a string column in GROUP BY arithmetic is L2",codes("SELECT COUNT(*) FROM ln1 GROUP BY s + 1;")=="L2 "},
+      {"a quoted literal under + is L1",codes("SELECT '12' + 1 FROM ln1;")=="L1 "},
+      {"a literal written as a number is silent",codes("SELECT 12 + 1 FROM ln1;")==""},
+      {"unary minus on a string column is L2",codes("SELECT -s FROM ln1;")=="L2 "},
+      {"a function that returns a string is a string",codes("SELECT NUMERIC_TO_STRING(n) + 1 FROM ln1;")=="L2 "},
+      {"a function that returns a number is a number",codes("SELECT ROUND(n) + 1 FROM ln1;")==""},
+      {"DELETE ... WHERE is read too",codes("DELETE FROM ln1 WHERE s + 1 > 99;")=="L2 "},
+      {"a comparison with a quoted literal is not arithmetic",codes("SELECT n FROM ln1 WHERE s == 'a';")==""},
+      {"an operand of unknown kind (the dubble column) is not reported",codes("SELECT n + d FROM ln1;")==""},
+      {"a value taken from SET is a literal of unknown form: not reported",(run({"SET lv = 7;"}),codes("SELECT n + lv FROM ln1;")=="")},
+      {"two findings in one expression are two reports",codes("SELECT s + q FROM ln1;")=="L2 L2 "},
+    };
+    // the operands that could not be checked are counted
+    L::clear_report(); run({"SELECT n + d, n + lv FROM ln1;"});
+    ls.push_back({"unchecked operands are counted, not passed",L::unchecked==2 && L::checked==2 && L::report.empty()});
+    // results do not depend on the lint
+    L::enabled=false; L::clear_report();
+    const std::string off=run({"SELECT n, s, n + 1 FROM ln1 WHERE n > 0;"}), off_codes=codes("SELECT s + 1 FROM ln1;");
+    L::enabled=true; L::clear_report();
+    const std::string on=run({"SELECT n, s, n + 1 FROM ln1 WHERE n > 0;"});
+    ls.push_back({"with the lint off nothing is reported",off_codes==""});
+    ls.push_back({"a query gives the same output with the lint on and off",on==off && !on.empty()});
+    // SET LINT = 1 / 0
+    L::enabled=false; run({"SET LINT = 1;"}); const bool turned_on=L::enabled; run({"SET LINT = 0;"}); const bool turned_off=!L::enabled;
+    ls.push_back({"SET LINT = 1 turns the lint on and SET LINT = 0 off",turned_on && turned_off});
+    for( auto const &c : ls ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: lint: " << c.first << "\n"; } }
+    L::enabled=false; L::clear_report(); L::tables.clear();
   }
   qtl::store::root.clear();
   qtl::symtab=symtab0;
