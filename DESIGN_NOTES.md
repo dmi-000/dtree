@@ -1958,11 +1958,20 @@ through insert, erase and the splits. Neither is built; MIN and MAX read the row
 The fold of sections 54, 55, 56 and 58 is now ONE function, `aggregate_rows(items, group, for_each_row, eval_on)` in sql.h, and the SELECT on a table and the SELECT on a join both call it: the
 caller says how to visit the rows (a table: the rows the query returns; a join: the joined rows that satisfy WHERE) and how to evaluate an expression on a row (a table: bind the names and
 evaluate on the row's path; a join: bind the names, shifted to the tables' offsets, and evaluate on the wide row). `COUNT(*)` and `COUNT(column)` counted by leaf (section 59) stay a table-only
-shortcut in `run_select`. In the join rule `GROUP BY keys` follows WHERE; `*` with GROUP BY is refused; DISTINCT is not in the join SELECT (the DISTINCT rule is for one table).
+shortcut in `run_select`. In the join rule `GROUP BY keys` follows WHERE; `*` with GROUP BY is refused; DISTINCT over a join came later (section 61).
 A row with no partner in a LEFT JOIN is one row (COUNT(*) counts it) whose columns of the other table are unknown (COUNT(column), SUM, AVG, MIN, MAX skip them; a group of such rows has COUNT(column) 0,
 SUM 0, AVG 0/0, MIN and MAX the projective infinity).
 Tests (sql.h, after the join tests, on j1 and j2 of those tests): COUNT(*) of the 6 pairs; a count per key; only aggregates with GROUP BY (one row per key); a left join (COUNT(*) 7, COUNT(j2.b) 6, and per
 key 0, 4, 1, 1); MIN and MAX of a string column; MIN of a column with no partner (the infinity); SUM and AVG (16 and 16/6); WHERE; GROUP BY on a column of the second table; nothing selected, with and without
 GROUP BY; the three errors. Controls, each caught: the join fold ignoring WHERE (4 checks), the join never taking the aggregate path (all of them). Moving the fold out of `run_select` changed no result:
 every earlier test still passes.
-Not built: DISTINCT over a join; aggregates over a join through a store shortcut (every joined row is read, as it must be: the pairs are made by the join).
+Not built: aggregates over a join through a store shortcut (every joined row is read, as it must be: the pairs are made by the join).
+
+## 61. SELECT DISTINCT over a join (2026-12-27)
+
+Section 60 left DISTINCT out of the join SELECT. It is in now, with no new fold: the join rule takes an optional `DISTINCT` after `SELECT` and, when present, calls `aggregate_rows` with every item as the
+GROUP BY list (exactly what the table's `select_distinct_clause` does). The rows are the joined rows that satisfy WHERE, so a pair that repeats shows once, a LEFT JOIN row with no partner shows
+once with its unknown columns (unknown sorts first, as in a table), and the answer is in key order. Refused: DISTINCT with an aggregate or GROUP BY (as for a table), and `DISTINCT *`.
+Implementation cost: the join rule's attribute gains a leading `optional<bool>`, so every `at_c<N>(at)` in its action moved to N+1 (nothing else changed).
+Tests (sql.h, in the join-aggregate block): one column (6 pairs, 3 keys), two columns, a column of the second table, over a left join, with WHERE, of an expression, equal to GROUP BY on the same item;
+the two errors. Control, caught: the join ignoring DISTINCT failed all 7 result checks. Not built: DISTINCT inside an aggregate (`COUNT(DISTINCT x)`).

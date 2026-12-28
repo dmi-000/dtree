@@ -547,7 +547,7 @@ inline static bool join_probe=true;
 inline static bool join_substitute=true;
 inline static std::size_t join_substitute_min_rows=2000;
 static auto const select_join_clause=
-  (no_case[lit("SELECT")] >> (string("*") | list_rule) >> no_case[lit("FROM")]
+  (no_case[lit("SELECT")] >> -(KW("DISTINCT") >> x3::attr(true)) >> (string("*") | list_rule) >> no_case[lit("FROM")]
    >> name_rule >> -( !(KW("LEFT") | KW("RIGHT") | KW("FULL") | KW("OUTER") | KW("INNER") | KW("JOIN")) >> name_rule )          // table, alias
    >> +( -(KW("LEFT") >> x3::attr(true)) >> -(KW("RIGHT") >> x3::attr(true)) >> -(KW("FULL") >> x3::attr(true))
          >> -(KW("OUTER")|KW("INNER")) >> KW("JOIN")
@@ -557,26 +557,27 @@ static auto const select_join_clause=
   [ ([](auto& ctx){
          using boost::fusion::at_c;
          auto &at=_attr(ctx);
-         const bool star = at_c<0>(at).which()==0;
+         const bool star = at_c<1>(at).which()==0;
+         const bool distinct = bool(at_c<0>(at));
          struct tab_t { std::string table, alias; int side=0; std::optional<qtl::expr> on; };   // side: 0 inner, 1 left
          std::vector<tab_t> tabs;                                                                // as written; side: 0 inner, 1 left, 2 right, 3 full
-         tabs.push_back({at_c<1>(at), at_c<2>(at) ? *at_c<2>(at) : at_c<1>(at), 0, std::nullopt});
-         for( auto const &g : at_c<3>(at) ){
+         tabs.push_back({at_c<2>(at), at_c<3>(at) ? *at_c<3>(at) : at_c<2>(at), 0, std::nullopt});
+         for( auto const &g : at_c<4>(at) ){
            tab_t t; t.table=at_c<3>(g); t.alias=at_c<4>(g) ? *at_c<4>(g) : t.table; t.on=at_c<5>(g);
            t.side = at_c<0>(g) ? 1 : at_c<1>(g) ? 2 : at_c<2>(g) ? 3 : 0;
            tabs.push_back(t);
          }
-         auto &wh=at_c<4>(at);
-         std::cout << "SELECT ";
+         auto &wh=at_c<5>(at);
+         std::cout << "SELECT " << (distinct ? "DISTINCT " : "");
          if( star ){ std::cout << "*\n"; }
-         else{ for( auto x: boost::get<std::vector<qtl::expr>>(at_c<0>(at)) ){ std::cout << x.stringify() << '\n'; } }
+         else{ for( auto x: boost::get<std::vector<qtl::expr>>(at_c<1>(at)) ){ std::cout << x.stringify() << '\n'; } }
          std::cout << "FROM " << tabs[0].table << (tabs[0].alias!=tabs[0].table?" "+tabs[0].alias:"");
          for( std::size_t k=1; k<tabs.size(); ++k ){
            std::cout << (tabs[k].side==1?" LEFT JOIN ":tabs[k].side==2?" RIGHT JOIN ":tabs[k].side==3?" FULL JOIN ":" JOIN ") << tabs[k].table << (tabs[k].alias!=tabs[k].table?" "+tabs[k].alias:"")
                      << "\nON " << tabs[k].on->stringify() << "\n";
          }
          if( wh ){ std::cout << "WHERE " << wh->stringify() << '\n'; }
-         if( at_c<5>(at) ){ std::cout << "GROUP BY"; for( auto const &k : *at_c<5>(at) ){ std::cout << ' ' << k.stringify(); } std::cout << '\n'; }
+         if( at_c<6>(at) ){ std::cout << "GROUP BY"; for( auto const &k : *at_c<6>(at) ){ std::cout << ' ' << k.stringify(); } std::cout << '\n'; }
 
          // executed as written, left to right (a RIGHT JOIN keeps the rows of its table that nothing matched, with the
          // earlier columns unknown, and drops the earlier rows that matched nothing)
@@ -737,15 +738,17 @@ static auto const select_join_clause=
 
          // the answer: aggregates and GROUP BY are folded over the joined rows that satisfy WHERE, as for a table (aggregate_rows)
          if( !star ){
-           const auto &items=boost::get<std::vector<qtl::expr>>(at_c<0>(at));
+           const auto &items=boost::get<std::vector<qtl::expr>>(at_c<1>(at));
            bool any_aggregate=false; for( auto const &e : items ){ any_aggregate = any_aggregate || is_aggregate(e); }
-           if( any_aggregate || at_c<5>(at) ){
-             aggregate_rows(items, at_c<5>(at),
+           // DISTINCT is GROUP BY every item (as for one table)
+           if( distinct && ( any_aggregate || at_c<6>(at) ) ){ std::cout << "error: DISTINCT cannot be used with an aggregate or GROUP BY\n"; return; }
+           if( any_aggregate || distinct || at_c<6>(at) ){
+             aggregate_rows(items, distinct ? boost::optional<std::vector<qtl::expr>>(items) : at_c<6>(at),
                             [&](auto f){ for( auto const &w : cur ){ if( whc && !holds(*whc,w) ){ continue; } f(w); } },
                             [&](const qtl::expr &e,const wide_t &w){ qtl::expr c=e; return c.bind(names).eval({},qtl::intvec<lex::scalar>(w)); });
              return;
            }
-         }else if( at_c<5>(at) ){ std::cout << "error: * cannot be used with GROUP BY\n"; return; }
+         }else if( distinct || at_c<6>(at) ){ std::cout << "error: * cannot be used with " << (distinct ? "DISTINCT" : "GROUP BY") << "\n"; return; }
          for( auto const &w : cur ){
            if( whc && !holds(*whc,w) ){ continue; }
            if( star ){
@@ -760,7 +763,7 @@ static auto const select_join_clause=
              }
            }else{
              wide_t padded=w;
-             for( auto e : boost::get<std::vector<qtl::expr>>(at_c<0>(at)) ){
+             for( auto e : boost::get<std::vector<qtl::expr>>(at_c<1>(at)) ){
                std::cout << e.bind(names).eval({},qtl::intvec<lex::scalar>(padded)) << ',';
              }
            }
@@ -1722,10 +1725,21 @@ static void statement_tests(){
       {"GROUP BY on a key of the second table",is("SELECT j2.b, COUNT(*)"+inner+" GROUP BY j2.b;",{{S("b2"),I(2.0)},{S("b2b"),I(2.0)},{S("b3"),I(1.0)},{S("b5"),I(1.0)}})},
       {"no GROUP BY, nothing selected: one row of the identities",is("SELECT COUNT(*), SUM(j1.k)"+inner+" WHERE j1.k > 100;",{{I(0.0),I(0.0)}})},
       {"GROUP BY, nothing selected: no row",result("SELECT j1.k, COUNT(*)"+inner+" WHERE j1.k > 100 GROUP BY j1.k;").empty()},
+      // DISTINCT over a join is GROUP BY every item: the different rows of the list, in key order, a pair that repeats once
+      {"DISTINCT of one column: 6 pairs, 3 keys",is("SELECT DISTINCT j1.k"+inner+";",{{I(2.0)},{I(3.0)},{I(5.0)}})},
+      {"DISTINCT of two columns",is("SELECT DISTINCT j1.k, j2.b"+inner+";",{{I(2.0),S("b2")},{I(2.0),S("b2b")},{I(3.0),S("b3")},{I(5.0),S("b5")}})},
+      {"DISTINCT of the other table's column",is("SELECT DISTINCT j2.b"+inner+";",{{S("b2")},{S("b2b")},{S("b3")},{S("b5")}})},
+      {"DISTINCT over a left join keeps the row with no partner",is("SELECT DISTINCT j1.k"+left+";",{{I(1.0)},{I(2.0)},{I(3.0)},{I(5.0)}})},
+      {"DISTINCT with WHERE",is("SELECT DISTINCT j1.k"+inner+" WHERE j2.b != 'b2';",{{I(2.0)},{I(3.0)},{I(5.0)}})},
+      {"DISTINCT of an expression",is("SELECT DISTINCT j1.k + 1"+inner+";",{{I(3.0)},{I(4.0)},{I(6.0)}})},
+      {"SELECT DISTINCT over a join is the same as the table's DISTINCT over a join of one",
+         result("SELECT DISTINCT j1.k"+inner+";")==result("SELECT j1.k"+inner+" GROUP BY j1.k;")},
     };
     for( auto const &c : js ){ if( !c.second ){ ++failures; std::cerr << "statement test FAIL: join aggregates: " << c.first << "\n"; } }
     expect("a plain item next to an aggregate in a join",run({"SELECT j1.k, COUNT(*)"+inner+";"}),"error: an aggregate cannot be mixed",1);
     expect("a plain item that is not a key in a join",run({"SELECT j1.a, COUNT(*)"+inner+" GROUP BY j1.k;"}),"is neither an aggregate nor in GROUP BY",1);
+    expect("DISTINCT with an aggregate in a join",run({"SELECT DISTINCT j1.k, COUNT(*)"+inner+";"}),"error: DISTINCT cannot be used with an aggregate",1);
+    expect("DISTINCT * in a join",run({"SELECT DISTINCT *"+inner+";"}),"error: * cannot be used with DISTINCT",1);
     expect("* with GROUP BY in a join",run({"SELECT *"+inner+" GROUP BY j1.k;"}),"error: * cannot be used with GROUP BY",1);
   }
   qtl::store::root.clear();
