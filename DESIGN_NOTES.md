@@ -2023,3 +2023,12 @@ Follow-up the same day (the same program, three more modes; rows held at the end
   The tail-only look is the bad bargain: it pays a third more per insert and catches only 12% to 21% of the repeats (351,852 and 359,566 rows held of 400,000, against 200,000 different).
   The sorted-only look catches most repeats here (232,018 and 222,328 held) because the generator repeats a row picked from all earlier ones; a workload that repeats only recent rows would favour the tail instead (not measured).
 - So the intermediate asked about (work done opportunistically, when the block is being rebuilt anyway) is the lazy one-pass version; a cheap check on insert buys little for what it costs.
+
+Decision (2026-12-27, Dean): plain `block::insert` stays. It is within about 5% of the best option in every row of the tables above, so none of these is a priority. They are kept as a toolkit, to be reached for
+when a condition below is observed (and re-measured then: these numbers are one block, -O1, one row shape):
+- Copies pile up in storage (a block's size or a file's growth is much more than its different rows; `block::distinct_rows()` against `size()` shows it): drop copies inside `merge()`'s own rebuild
+  (the "lazy, one pass" mode of `tools/spikes/set_insert_spike.cpp`; +2% to +4% measured, possibly less if it shares the comparison `merge()` already makes). Needs `summary_.count` corrected.
+- Inserts mostly repeat rows that are already in the sorted part (re-loading a table, an upsert-heavy workload): look in the sorted part before appending (sorted-only mode; saved 3% to 5% at 50% repeats,
+  costs 36% to 45% when rows are new, so only where repeats are the common case).
+- Inserts repeat rows that arrived a moment ago (a retried batch): a look in a hash set of the tail; not measured on such a workload (the generator here repeats a row from all earlier ones).
+- A latency spike from a merge matters (one insert in a few hundred rewrites the whole block): spread the rewrite over inserts; needs two buffers, and does not fit a block that is one journaled run of bytes in a mapped file.
