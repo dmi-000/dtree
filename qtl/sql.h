@@ -631,6 +631,15 @@ static auto const select_join_clause=
            }
          }
          std::optional<qtl::expr> whc; if( wh ){ whc=wh->bind(names); }
+         if( qtl::lint::enabled ){      // the lint over the items, WHERE, every ON and GROUP BY, with the tables' declarations laid side by side
+           std::vector<std::string> tnames; for( auto const &x : ex ){ tnames.push_back(x.table); }
+           const qtl::lint::table_decl wide=qtl::lint::join_decl(tnames,std::vector<std::size_t>(offset.begin(),offset.end()));
+           auto one=[&](qtl::expr e){ const std::string text=qtl::lint::natural_text(e,&wide); qtl::expr b=e.bind(names); qtl::lint::check(b,&wide,text); };
+           if( !star ){ for( auto const &e : boost::get<std::vector<qtl::expr>>(at_c<1>(at)) ){ one(e); } }
+           if( wh ){ one(*wh); }
+           for( std::size_t k=1; k<ex.size(); ++k ){ one(*ex[k].on); }
+           if( at_c<6>(at) ){ for( auto const &g : *at_c<6>(at) ){ one(g); } }
+         }
 
          using wide_t=std::vector<qtl::interval>;
          auto at_k=[](const wide_t &w,std::size_t k){ return k<w.size() ? w[k] : qtl::interval(nullptr); };
@@ -1788,6 +1797,21 @@ static void statement_tests(){
       {"a varchare column declared text is characters: L2",codes("SELECT s + 1 FROM ln1;")=="L2 "},
       {"two findings in one expression are two reports",codes("SELECT s + s FROM ln1;")=="L2 L2 "},
     };
+    // joins: the tables' declarations are laid side by side (table k's column c is column offset(k)+c). lt1 has two columns and lt2 two, so a
+    // wrong offset reads the wrong table's declaration: lt2.note (wide column 3) would be lt1's number column 1... or past the end
+    run({"CREATE TABLE lt1 ( id double, name varchare text );","CREATE TABLE lt2 ( note varchare text, v double );","CREATE TABLE lt3 ( z varchare raw, y varchare );",
+         "INSERT INTO lt1 VALUES 1,'a';","INSERT INTO lt2 VALUES 'p',1;","INSERT INTO lt3 VALUES 'q',2;"});
+    const std::string jn=" FROM lt1 JOIN lt2 ON lt1.id == lt2.v";
+    ls.push_back({"join: a text column of the first table plus 1 is L2",codes("SELECT lt1.name + 1"+jn+";")=="L2 "});
+    ls.push_back({"join: a text column of the SECOND table plus 1 is L2 (offset)",codes("SELECT lt2.note + 1"+jn+";")=="L2 "});
+    ls.push_back({"join: a number column of the second table plus 1 is silent (offset)",codes("SELECT lt2.v + 1"+jn+";")==""});
+    ls.push_back({"join: a number column of the first table plus 1 is silent",codes("SELECT lt1.id + 1"+jn+";")==""});
+    ls.push_back({"join: WHERE is read",codes("SELECT lt1.id"+jn+" WHERE lt2.note * 2 > 3;")=="L2 "});
+    ls.push_back({"join: ON is read",codes("SELECT lt1.id FROM lt1 JOIN lt2 ON lt1.name + 1 == lt2.v;")=="L2 "});
+    ls.push_back({"join: GROUP BY is read",codes("SELECT COUNT(*)"+jn+" GROUP BY lt2.note + 1;")=="L2 "});
+    ls.push_back({"join: a self join reads the same declarations at both offsets",codes("SELECT x.name + 1, y.name + 1 FROM lt1 x JOIN lt1 y ON x.id == y.id;")=="L2 L2 "});
+    ls.push_back({"join: raw and a bare varchare are silent",codes("SELECT lt3.z + 1, lt3.y + 1 FROM lt3 JOIN lt1 ON lt3.y == lt1.id;")==""});
+    ls.push_back({"join: the message reads as written",(codes("SELECT lt1.name + 1"+jn+";"), L::report.size()==1 && L::report[0].text=="lt1.name+1")});
     // printing as written: a literal the program built (a value taken from SET) takes its form from where it sits
     {
       using qtl::op; using E=qtl::expr;

@@ -11,6 +11,7 @@
 //   a literal has the kind it was WRITTEN as (operation::written_form: the value alone cannot say, a number and the text with the
 //   same bytes are one literal once parsed); a function has the kind its signature gives; anything else is unknown, and every check
 //   is silent about unknown.
+// Joins: the columns of the tables side by side (table k's column c is column offset(k)+c, as the join binds them): `join_decl`.
 // Checks:
 //   L1 arithmetic with a literal written in quotes ('12'+1: the bytes are read as a number, which is rarely what was meant)
 //   L2 arithmetic on a column declared as a string (or on a function that returns one)
@@ -168,18 +169,30 @@ inline void annotate(node &e, kind expected, const table_decl *cols){
   }
 }
 // the statement text with literals as written: numbers as decimal text, strings in quotes (else as stringify() prints them)
-inline std::string natural_text(const qtl::expr &e, const std::string &table){
+inline std::string natural_text(const qtl::expr &e, const table_decl *cols){
   qtl::expr copy = e;
-  const table_decl *cols = nullptr;
-  if( auto t = tables.find(table); t != tables.end() ){ cols = &t->second; }
   annotate(copy, kind::unknown, cols);
   return copy.stringify_natural();
 }
+inline std::string natural_text(const qtl::expr &e, const std::string &table){
+  const table_decl *cols = nullptr;
+  if( auto t = tables.find(table); t != tables.end() ){ cols = &t->second; }
+  return natural_text(e, cols);
+}
 
+// the declarations of a join's tables laid side by side: table k's column c is wide column offset[k]+c (the join's own numbering)
+inline table_decl join_decl(const std::vector<std::string> &names, const std::vector<std::size_t> &offset){
+  table_decl wide;
+  for( std::size_t k = 0; k < names.size(); ++k ){
+    if( auto t = tables.find(names[k]); t != tables.end() ){ for( auto const &c : t->second ){ wide[int(offset[k]) + c.first] = c.second; } }
+  }
+  return wide;
+}
+inline void check(const node &bound, const table_decl *cols, const std::string &text){ (void)kind_of(bound, cols, text); }
 inline void check(const node &bound, const std::string &table, const std::string &text){
   const table_decl *cols = nullptr;
   if( auto t = tables.find(table); t != tables.end() ){ cols = &t->second; }
-  (void)kind_of(bound, cols, text);
+  check(bound, cols, text);
 }
 
 // with the environment variable set, a program that ends says how much the lint could and could not check (a corpus run needs the coverage, not only the findings)

@@ -2143,3 +2143,12 @@ written, parsed again, and must give the SAME tree as the original, with no `_s`
 prints as bytes until it has a form. In sql.h: a built literal under `+`, beside a `text` column, beside a number column, beside an unknown kind (bytes). Controls, each caught: no quote escape (2 statements fail: one does not
 parse, one parses to a different tree), the written form ignored (the number statements fail to parse back), the expected kind not propagated (the 3 built-literal tests fail).
 Not built: packs and dates printed in their own notation (a PACK call prints as a call already; a `DATE` result is a string literal and prints as one); `stringify_natural` of an interval literal (a range prints as bytes).
+
+### Built, the lint over joins (2026-12-28)
+The join SELECT now walks its items, WHERE, every ON and GROUP BY (when `SET LINT = 1`). The tables' declarations are laid side by side with `lint::join_decl`: table k's column c is wide column `offset[k]+c`,
+the same numbering the join binds names with (`shift_expr`), so `lt2.note` reads lt2's declaration and not lt1's; a self join reads one table's declarations at two offsets. Messages use `natural_text` with the
+wide declarations, so `lt1.name+1` reads as written. `varchare` alone is unknown (the decision of 2026-12-28), so the existing join tests, whose `varchare` columns hold numbers, say nothing.
+Tests (sql.h lint block, 10 checks): a text column of the first and of the second table (offset), a number column of each (silent), WHERE, ON, GROUP BY, a self join (two findings), `raw` and a bare `varchare` (silent),
+the message text. Control, caught: the offsets ignored failed 9 of the 10.
+Corpus (the whole sql test with `QTL_LINT=1`): 20 findings, all from the lint's own tests; 173 operands checked and 102 not checkable (23 before joins were hooked). The existing join tests are therefore UNCHECKED, not
+shown clean: nothing in them is declared `text`.
