@@ -2032,3 +2032,73 @@ when a condition below is observed (and re-measured then: these numbers are one 
   costs 36% to 45% when rows are new, so only where repeats are the common case).
 - Inserts repeat rows that arrived a moment ago (a retried batch): a look in a hash set of the tail; not measured on such a workload (the generator here repeats a row from all earlier ones).
 - A latency spike from a merge matters (one insert in a few hundred rewrites the whole block): spread the rewrite over inserts; needs two buffers, and does not fit a block that is one journaled run of bytes in a mapped file.
+
+## 63. Design: a lint and printer hints, on one table of kinds (2026-12-27; nothing built)
+
+Starting point (section 53 has the ideas; this orders them and says what to build first). Facts checked in the code today (the CREATE TABLE facts on a driver built on 2026-12-26; that rule has not changed since):
+- `CREATE TABLE t ( name type *expr, ... )` already PARSES expressions after the type and ignores them: `zip varchare NOT arithmetic` is accepted. A declaration syntax needs no grammar change.
+- A type name the engine does not know is accepted without a word: `age dubble` makes a column that is treated as text (`is_numeric[y]` inserts `false`). The only types are `double` and `varchare`.
+- Arithmetic on a string is not refused (`'12'+1`), `SUM`/`AVG` of a text column skip the values that are not numbers (one-character strings count as numbers) and answer 0 and 0/0 with no complaint, and
+  `stringify()` prints a literal as its encoded bytes (`"\x8c"_s`) because the leaf printer sees bytes only.
+
+### The shared base: a kind for every subexpression
+A pass over a parsed expression that says what kind each node has, bottom-up, from three sources: the declared kind of a column (CREATE TABLE), the signature of each operator and function, and the literal's own
+bytes. It reads and never changes the tree, and evaluation never asks it. Kinds to start: `number`, `string`, `truth` (a kleen), `pack`, `unknown`. `unknown` is the answer for an undeclared column and for anything the
+table does not know, and every check is silent on `unknown`. The table of signatures sits BESIDE `functab` and the operator table (keeping OP_TABLE and the parser loosely coupled, as AGENTS.md says), by name:
+`+ - * / ^` number,number to number; comparisons any,any to truth (both known and different is a finding: there is no order between a number and a string); `&& || !` truth; `ROUND FLOOR CEIL ABS POWER` number to number;
+`NUMERIC_TO_STRING` number to string and `STRING_TO_NUMBER` the reverse; `PACK` any... to pack, `UNPACK` pack,number to any; `COUNT` any to number; `SUM AVG` number to number; `MIN MAX` any to the argument's kind.
+A literal has no kind of its own (`'a'` is a string and also a valid number encoding), so it takes the kind its PARENT expects; that matters for printing, below.
+
+### The lint (advisory, never an error, never changes a result)
+Where it runs: above the engine, over a statement the SQL layer has parsed. Where warnings go: not into `std::cout`, which tests compare; a function returning a vector of diagnostics (`code`, message, the
+expression's `stringify()`), printed as `warning:` lines on `std::cerr` by the SQL layer when `SET LINT = 1`. Off by default, so no existing expected output moves.
+First checks (stage 1; each needs no declaration beyond the types CREATE TABLE already takes):
+- L1 arithmetic with a string literal operand (`'12'+1`), suggesting `NUMERIC_TO_STRING(STRING_TO_NUMBER('12')+1)`; L2 arithmetic on a column declared `varchare`; L3 a comparison between sides of known, different kinds;
+- L4 a function argument of the wrong kind (`ROUND('x')`); L5 an unknown type name in CREATE TABLE (`dubble`); L6 `SUM`/`AVG` of a `varchare` column (today silently 0).
+Not a finding: a program that MEANS to read bytes as a number (the fast inverse square root). An explicit marker is needed so it can say so: a no-op function (`AS_NUMBER(x)`, name not decided) the kinds table types as number.
+Every check also COUNTS what it could not check (an `unknown` operand), reported in the summary line: "unchecked" is not "fine".
+Stage 2, classes (the owner's discussion, section 53): advisory words after a column's type, in the slot that already parses: `zip varchare nominal`, `id double nominal`, `price double quantity`, `day double point`.
+What each class allows: `nominal` (a zip code, an id): equality, order, COUNT, MIN/MAX, GROUP BY, DISTINCT, equality joins; NOT `+ - * /`, SUM, AVG. `quantity`: everything numeric. `point` (a date, a position):
+point-point is a quantity, point+quantity a point, AVG yes, SUM and point+point no. Order is allowed for every class ("all data we can store is covered by order"). `NOT arithmetic` is accepted as shorthand for nominal.
+A class is a property of a COLUMN; the kinds pass carries it up an expression (point minus point is a quantity). Stage 3, dimensions (SI-style, currency as one): the class becomes (arithmetic: none|affine|linear,
+dimension: a map from user-named base dimensions to exponents), `+` needs equal dimensions, `*` adds exponents. Unit conversion (metres to feet) is NOT lint: it changes values, so it stays out. The data type is chosen now so
+stage 3 fits (the owner's `zip - 90000` index example becomes a dimension `zip_a` that a table-offset constant must share; judged too fine for stage 2).
+Controls (each lint test needs both): a statement that must fire the check, a near-miss that must not (`col1 + 1` on a `double` column; `'12'` compared with a `varchare` column), and a CORPUS run: the lint over every
+statement in the existing sql tests and `fuzz/sql.in`, where every warning must be a statement written to be wrong, counted, and any other is a false positive to fix before the lint ships.
+
+### Hints to stringify
+`stringify()` builds its text bottom-up (each node sees its children's text), so a leaf cannot know its context. Proposal: the kinds pass also computes, top-down, the kind each LITERAL's parent expects, and stores it in
+a one-byte field of that literal's node (default `unknown`); the leaf printer, given a hint mode (`natural`; default `bytes`, unchanged), prints: expected number and the bytes a canonical number, as decimal text
+(`decimal_text`, the one NUMERIC_TO_STRING uses); expected string, quoted with escapes; expected pack, as `PACK(...)` of its decoded components; otherwise the bytes as now. Defaults change nothing, so no existing
+expected output moves. Annotation must run on the final tree (binding builds a new one). Tests: the round trip (parse `stringify(natural)` and evaluate it to the same value as the original on random inputs, for
+literals that are numbers, strings that look like numbers, packs, and strings with quotes and bytes above 0x7f); `stringify()` unchanged on every existing test; a literal under `==` against an `unknown` column stays bytes.
+A one-character string IS a valid number encoding, so `'x'+1` prints the number it means; that is correct (the engine reads it as that number) and the lint's L1 is what says it is probably a mistake.
+
+### Order of work
+1. The kinds pass and its table (shared). 2. Printer hint on top of it (small; the round trip test is the risk). 3. Lint stage 1, L1-L6, with the corpus run. 4. Classes only after stage 1 has been used on real tables.
+Decisions for the owner: where warnings go (above: `std::cerr`, `SET LINT = 1`); declaration syntax (above: the slot after the type; or a separate `LINT table.column nominal;` statement for tables already created, which suits a
+file that is reopened); the name of the intent marker (`AS_NUMBER`); whether usage inference for undeclared columns is wanted (a column used under `+` and under `DATE` is a conflict, with no declaration); class names.
+
+### Where a declaration lives: precedents (owner's question, 2026-12-27)
+Decision 1: warnings go to `std::cerr`. Wanted of a declaration: invisible to the engine and the store; checked (a typo in it is reported, as L5 reports `dubble`); kept with the column; usable on a table made in an earlier
+session. Facts in this code: `^` exists (`pow`), so a dimension can be written with the expression grammar's own `* / ^`; the store does not hold the aliases `CREATE TABLE` makes (`symtab` is sql.h's, per process; whether a
+saved file carries a schema was not checked), so declarations are re-run each session, and a statement or a sidecar file of statements is natural; the SQL grammar has no comment handling, so a comment form needs a grammar change.
+Precedents, by what they teach:
+- Ignored but parsed (the slot after the type): SQLite takes any words as a column's declared type and derives an affinity from them, ignoring the rest; Python annotations and `Annotated[T, meta]` are evaluated
+  and kept, and the runtime ignores them; Java type annotations (JSR 308) with the Checker Framework's units checker; F# units of measure, which are compile-time only and erased, the closest precedent for dimensions.
+  Syntax is checked by the parser; the meaning of the words is the tool's. Weakness: the words share the expression namespace (`nominal` could be a name someone `SET`).
+- Special comments: Unix `lint` itself (`/*NOTREACHED*/`, `/*VARARGS*/`, `/*FALLTHROUGH*/`), `# noqa`, `# pylint: disable=`, `// NOLINT(...)`, `// eslint-disable-next-line`, `# type: ignore`; Oracle and MySQL optimizer hints
+  `/*+ ... */` (a comment to every engine that does not know it); modelines and `-*- coding -*-`. Fully invisible, but a typo is silent unless the lint has its own parser for them, and the SQL grammar would have to keep comments.
+- Addressed to a named tool: Perl POD `=begin lint ... =end lint` and `=for lint ...` (every formatter ignores the blocks not addressed to it), WEB/CWEB control codes (`@^index^@`, `@!`, tangle ignores what weave uses and
+  the reverse), Doxygen and Javadoc tags, `#pragma` (an unknown one is ignored, `-Wunknown-pragmas` can say so), C++ `[[attributes]]` (an unknown one must be ignored), Rust `#[allow(...)]`, Protocol Buffers custom options
+  (carried in the schema, ignored by a runtime that does not know them), OpenAPI `x-` fields and HTML `data-*` attributes (a reserved prefix that means "for tools"). Lesson: a tool name or prefix in the directive stops
+  collisions and lets two tools coexist: `lint:nominal`.
+- Names: apps Hungarian (Spolsky, "Making Wrong Code Look Wrong": a prefix says the KIND, not the machine type); PostgreSQL domains (`CREATE DOMAIN zip AS text`) make the kind a named type the catalog keeps. A pattern list
+  (`*_id`, `zip*` are nominal) could supply DEFAULT declarations, overridden by an explicit one; heuristic, so a suggestion at most.
+- Sidecar: `.pyi` stubs, `.d.ts`, a `.eslintrc`: declarations about code kept apart from it. Fits a reopened file and costs nothing in the statements themselves. Catalog metadata: `COMMENT ON COLUMN`, MySQL's `COMMENT '...'`.
+Leaning (the owner decides): the slot after the type, with words the lint recognises (`nominal`, `quantity`, `point`, and `quantity(m*s^-1)` for a dimension, an ordinary call expression), plus the separate
+`LINT table.column ...;` statement for tables already created, both stored in one lint table keyed by column; both invisible to the engine, since nothing evaluates them. A typo is reported because the lint owns the vocabulary.
+A comment form (`/*+ lint nominal */`) remains a later option for people who want zero effect even on parsing.
+
+Standing note (owner, 2026-12-27): these convention decisions (warnings to `std::cerr`, the slot after the type, the `LINT` statement, the names) are not final and may be reversed later. Keep the lint's
+declaration reading in ONE place (a function that turns a column's declaration into a lint-table entry) so a change of convention touches one function and no test of a check.
