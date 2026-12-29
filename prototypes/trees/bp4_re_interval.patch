@@ -1,0 +1,10 @@
+--- a/re_and/re_interval.h
++++ b/re_and/re_interval.h
+@@ -600,6 +600,7 @@
+ 
+ public:
+   backtracker(const std::string &subject, int groups) : s(subject), captures(groups+1, {-1,-1}) {}
++  const std::vector<std::pair<long,long>> &captured() const { return captures; }   // the spans of the groups after a match (group 0 is not recorded: the caller knows the start and the end)
+ 
+   bool match(const node &n, size_t pos, const cont &then){
+     // the depth limit protects the native stack

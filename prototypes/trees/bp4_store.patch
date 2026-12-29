@@ -1,0 +1,21 @@
+--- a/qtl/store.h
++++ b/qtl/store.h
+@@ -1677,6 +1677,7 @@
+   // done is reported to learned_split instead, as (a row of the leaf, the column, the boundary), so a
+   // writer can apply it later with split_at(). (A reader of a mapped file cannot write; it records.)
+   inline static bool split_on_read = true;
++  inline static std::size_t split_min_rows = 0;   // EXPERIMENT (see generalize's store.h and DESIGN_NOTES section 64)
+   inline static std::function<void(const row &, int, const boundary_t &)> learned_split;
+ 
+   // Deleting a row costs a pass over its leaf, and a leaf that serves searches by its order (trust_order) may never have been split
+@@ -1725,6 +1726,10 @@
+   // Choose and apply, for the leaf a search has just read: the first candidate that can be applied.
+   static void split_leaf(const lattice &l, const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const sample<row> &pass, const sample<row> &fail, const leaf_read &how){
+     TRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << p << ")\n"; )
++    if( split_min_rows ){                                                  // EXPERIMENT (scratch copy only): a leaf with fewer rows than this is not split by a read
++      auto at = (*(l.m)).find(p);
++      if( at != (*(l.m)).end() && at->second && at->second->is_leaf() && at->second->leaf().size() < split_min_rows ){ return; }
++    }
+     const bool by_order = how.by_order && trust_order;
+     if( by_order && how.wasted <= enough_order ){ return; }
+     auto useless = [&](int i){ return i == 0 && by_order && how.wasted_tail <= enough_order; };

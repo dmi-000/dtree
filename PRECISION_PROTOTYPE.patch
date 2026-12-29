@@ -1,0 +1,180 @@
+diff --git a/qtl/tree.h b/qtl/tree.h
+index 2523213..4b270fd 100644
+--- a/qtl/tree.h
++++ b/qtl/tree.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <boost/math/constants/constants.hpp>
+ //#define _LIBCPP_BEGIN_NAMESPACE_STD namespace std{
+ //#define _LIBCPP_END_NAMESPACE_STD }
+ #include "out.h"
+@@ -561,6 +562,156 @@ static inline std::string decimal_text(const lex::number &x){
+   return sign+d.m.substr(0,1)+(digits>1?"."+d.m.substr(1):"")+"e"+std::to_string(d.e);
+ }
+ 
++// ---- EXPERIMENT (scratch copy): PI, EXP, LN, SQRT with a digits argument; the answer is a RANGE that holds the true value ----
++// PI(d), EXP(x [,d]), LN(x [,d]), SQRT(x [,d]): d significant digits (1..300, default 15). The result is the interval [lo, hi] whose ends are
++// multiples of one unit in the d-th significant digit and which holds the true value, so it is never too narrow; it is a single value when
++// the result is exact (EXP(0), LN(1), SQRT of a perfect square, SQRT of a decimal whose root is a decimal). Computed with Boost's cpp_dec_float
++// at a tier with at least 30 more digits than asked, and widened by that tier's error (a safe overestimate). LN(0) is the projective infinity;
++// LN of a negative number, SQRT of a negative number and EXP beyond +-14000 are unknown.
++template<unsigned N>
++static std::pair<std::string,std::string> enclosure_at(int fn, const std::string &xs, int digits, bool &exact){
++  using MP = boost::multiprecision::number<boost::multiprecision::cpp_dec_float<N>>;
++  MP y, a;
++  exact = false;
++  if( fn==0 ){ y = boost::math::constants::pi<MP>(); }
++  else{
++    a = MP(xs);
++    if( fn==1 ){ y = boost::multiprecision::exp(a); } else if( fn==2 ){ y = boost::multiprecision::log(a); }
++    else{
++      y = boost::multiprecision::sqrt(a);
++      // exact only when the root is a SHORT decimal whose square is the input: round the root to N/2-2 digits, so that the square is exact (it has fewer than N digits)
++      // and equals the input exactly. (y*y == a at the full tier precision is true for every decimal: the product rounds back to the input.)
++      MP yr(y.str(N/2 - 2, std::ios::scientific));
++      if( yr*yr == a ){ y = yr; exact = true; }
++    }
++  }
++  auto text = [&](const MP &v){ return v.str(digits + 2, std::ios::scientific); };
++  if( exact ){ std::string s = text(y); return {s, s}; }
++  if( y == 0 ){ return {"0", "0"}; }
++  MP ay = boost::multiprecision::abs(y);
++  const std::string sc = ay.str(30, std::ios::scientific);                 // d.ddd...e+nn: the exponent
++  const int e10 = std::atoi(sc.c_str() + sc.find('e') + 1);
++  MP scale = e10 - digits + 1 >= 0 ? boost::multiprecision::pow(MP(10), e10 - digits + 1) : MP(1) / boost::multiprecision::pow(MP(10), -(e10 - digits + 1));
++  MP delta = ay / boost::multiprecision::pow(MP(10), (int)N - 12);                                  // the computation's error: far below one unit in the last place asked for
++  MP lo = boost::multiprecision::floor((y - delta) / scale) * scale, hi = boost::multiprecision::ceil((y + delta) / scale) * scale;
++  return {text(lo), text(hi)};
++}
++// A RANGE argument (EXP, LN, SQRT never decrease): the answer is the closed range from the function of the low end to the function of the high end, each end an
++// enclosure itself, so the range holds the answer for every value in it (never too narrow). Mirrors rounded() in interval.h: a null or the infinity point stays,
++// the universal range and a range that wraps through infinity answer the universal range, a range with an end that is not a canonical number (a string) answers
++// the universal range (byte order is numeric order among numbers only), an unbounded end stays unbounded. Domains: LN needs x > 0 (0 gives the infinity, below 0 is
++// unknown for a point), SQRT needs x >= 0, EXP is unknown for |x| > 14000; a range answers over the part of it where a point answers, and null when no part does.
++static operand_t transcend_range(int fn, const std::vector<operand_t> &v){
++  const operand_t &a = v[0];
++  if( a.is_inf_point() || a.is_null() ){ return a; }
++  if( a.is_universal() || a.bipole() ){ return operand_t(); }
++  const bool low_open = a.unbounded() && a.l().value().empty(), high_open = a.unbounded() && a.u().value().empty();
++  if( low_open && high_open ){ return operand_t(); }
++  lex::number lo_x, hi_x;
++  if( !low_open ){ lo_x = (lex::number)a.l().value(); if( !lex::is_canonical_number(lo_x) ){ return operand_t(); } }
++  if( !high_open ){ hi_x = (lex::number)a.u().value(); if( !lex::is_canonical_number(hi_x) ){ return operand_t(); } }
++  auto sign_of = [](const lex::number &n){ const lex::number::sem d = (lex::number::sem)n; return d.m.empty() ? 0 : d.s < 0 ? -1 : 1; };
++  const operand_t *digits = v.size() > 1 ? &v[1] : nullptr;
++  auto at = [&](const lex::number &x){ std::vector<operand_t> w{ operand_t(lex::scalar(x)) }; if( digits ){ w.push_back(*digits); } return transcend(fn, w); };
++  const lex::number zero(0.0);
++  const double bound = 14000;
++  operand_t lo_r, hi_r; bool lo_unbounded = false, hi_unbounded = false;
++  if( fn == 2 ){                                                     // LN: defined for x > 0 (and 0, the infinity)
++    if( !high_open && sign_of(hi_x) < 0 ){ return operand_t(nullptr); }                 // nothing in the range has an answer
++    if( low_open || sign_of(lo_x) <= 0 ){ lo_unbounded = true; }                         // the low part reaches 0: ln runs down to the infinity
++    else{ lo_r = at(lo_x); }
++    if( high_open ){ hi_unbounded = true; }
++    else if( sign_of(hi_x) == 0 ){ return at(zero); }                                  // only x = 0 answers: the infinity
++    else{ hi_r = at(hi_x); }
++  }else if( fn == 3 ){                                               // SQRT: defined for x >= 0
++    if( !high_open && sign_of(hi_x) < 0 ){ return operand_t(nullptr); }
++    if( low_open || sign_of(lo_x) < 0 ){ lo_r = at(zero); } else{ lo_r = at(lo_x); }
++    if( high_open ){ hi_unbounded = true; } else{ hi_r = at(hi_x); }
++  }else{                                                             // EXP: defined for |x| <= 14000
++    if( !low_open && (double)lo_x > bound ){ return operand_t(nullptr); }
++    if( !high_open && (double)hi_x < -bound ){ return operand_t(nullptr); }
++    if( low_open || (double)lo_x < -bound ){ lo_r = at(lex::number(-bound)); } else{ lo_r = at(lo_x); }
++    if( high_open ){ hi_unbounded = true; } else if( (double)hi_x > bound ){ hi_r = at(lex::number(bound)); } else{ hi_r = at(hi_x); }
++  }
++  if( (!lo_unbounded && lo_r.is_null()) || (!hi_unbounded && hi_r.is_null()) ){ return operand_t(); }
++  using b_t = boundary<lex::number>;
++  const b_t lo_b = lo_unbounded ? b_t() : b_t((lex::number)lo_r.l().value(), infi), hi_b = hi_unbounded ? b_t() : b_t((lex::number)hi_r.u().value(), supre);
++  return operand_t(lo_b, hi_b);
++}
++// ---- EXPERIMENT (scratch copy): LEFT(s, n) and SUBSTR(s, i, n), and what they do over a RANGE ----
++// A string is its bytes (no UTF-8 here). LEFT(s,n): the first n bytes. SUBSTR(s,i,n): n bytes from the i-th (1-based). Unknown when s is not a single value or i, n are not whole numbers
++// (i >= 1, n >= 0). Over a range [a,b] of byte order: LEFT never decreases, so the answer is [LEFT(a,n), LEFT(b,n)]. SUBSTR does not in general, but a range whose two ends share
++// a prefix p (k bytes) holds only strings p+t with t between the two suffixes, and then: a substring wholly inside p is that constant; one that starts inside or at the end of p
++// is the rest of p followed by LEFT(t, n-(k-start)), which never decreases in t; one that starts beyond p is not monotone, and the answer is the universal range. A range with an
++// unbounded end, or a null, is as in rounded(): the unbounded end stays for LEFT and SUBSTR answers the universal range.
++static std::string bytes_of(const lex::scalar &s){ return (std::string)(lex::string)s; }
++static operand_t string_operand(const std::string &s){ return operand_t(lex::scalar(s)); }
++static bool whole_number(const operand_t &x, long long lo, long long &out){
++  if( !x.is_point() ){ return false; }
++  const lex::number n=(lex::number)x.l().value(); if( !lex::is_canonical_number(n) || n.is_inf() ){ return false; }
++  const double d=(double)n; if( d!=std::floor(d) || d<lo || d>1e9 ){ return false; }
++  out=(long long)d; return true;
++}
++static operand_t substr_range(const operand_t &a, long long start0, long long len, bool left_only){
++  if( a.is_inf_point() || a.is_null() ){ return a; }
++  if( a.is_universal() || a.bipole() ){ return operand_t(); }
++  const bool low_open = a.unbounded() && a.l().value().empty(), high_open = a.unbounded() && a.u().value().empty();
++  if( low_open && high_open ){ return operand_t(); }
++  using b_t = boundary<lex::scalar>;
++  auto piece = [&](const std::string &s)->std::string{ return start0 >= (long long)s.size() ? std::string() : s.substr((std::size_t)start0, (std::size_t)len); };
++  if( left_only ){                                                     // LEFT: never decreases
++    if( low_open ){ return operand_t(b_t(), b_t(lex::scalar(piece(bytes_of(a.u().value()))), supre)); }
++    if( high_open ){ return operand_t(b_t(lex::scalar(piece(bytes_of(a.l().value()))), infi), b_t()); }
++    return operand_t(b_t(lex::scalar(piece(bytes_of(a.l().value()))), infi), b_t(lex::scalar(piece(bytes_of(a.u().value()))), supre));
++  }
++  if( low_open || high_open ){ return operand_t(); }
++  const std::string x = bytes_of(a.l().value()), y = bytes_of(a.u().value());
++  std::size_t k = 0; while( k < x.size() && k < y.size() && x[k] == y[k] ){ ++k; }
++  if( start0 + len <= (long long)k ){ return string_operand(x.substr((std::size_t)start0, (std::size_t)len)); }          // wholly inside the common prefix: a constant
++  if( start0 > (long long)k ){ return operand_t(); }                                                                      // beyond it: not monotone
++  const std::string head = x.substr((std::size_t)start0, k - (std::size_t)start0);                                         // the rest of the prefix
++  const long long m = len - ((long long)k - start0);
++  const std::string lo = head + x.substr(k, (std::size_t)m), hi = head + y.substr(k, (std::size_t)m);                      // LEFT of each suffix
++  return operand_t(b_t(lex::scalar(lo), infi), b_t(lex::scalar(hi), supre));
++}
++static operand_t left_substr(bool left_only, const std::vector<operand_t> &v){
++  long long i = 1, n = 0;
++  if( left_only ){ if( v.size()!=2 || !whole_number(v[1], 0, n) ){ return operand_t(nullptr); } }
++  else{ if( v.size()!=3 || !whole_number(v[1], 1, i) || !whole_number(v[2], 0, n) ){ return operand_t(nullptr); } }
++  if( v[0].is_point() ){
++    if( v[0].l().value().empty() ){ return string_operand(std::string()); }
++    return string_operand([&]{ const std::string s=bytes_of(v[0].l().value()); return (i-1) >= (long long)s.size() ? std::string() : s.substr((std::size_t)(i-1), (std::size_t)n); }());
++  }
++  return substr_range(v[0], i-1, n, left_only);
++}
++static operand_t transcend(int fn, const std::vector<operand_t> &v){
++  const std::size_t di = fn==0 ? 0 : 1;
++  if( fn != 0 && !v.empty() && !v[0].is_point() ){ return transcend_range(fn, v); }
++  if( v.size() < di || v.size() > di+1 ){ return operand_t(nullptr); }
++  std::string xs; double xd = 0;
++  if( fn != 0 ){
++    if( !v[0].is_point() ){ return operand_t(nullptr); }
++    const lex::number n = (lex::number)v[0].l().value();
++    if( !lex::is_canonical_number(n) || n.is_inf() ){ return operand_t(nullptr); }
++    xs = decimal_text(n); xd = (double)n;
++    if( fn==2 ){ if( xd == 0 ){ return operand_t::infinity(); } if( xd < 0 ){ return operand_t(nullptr); } if( xs == "1" ){ return operand_t(lex::scalar(lex::number(0.0))); } }
++    if( fn==1 ){ if( xd == 0 ){ return operand_t(lex::scalar(lex::number(1.0))); } if( xd > 14000 || xd < -14000 ){ return operand_t(nullptr); } }
++    if( fn==3 && xd < 0 ){ return operand_t(nullptr); }
++  }
++  int digits = 15;
++  if( v.size() > di ){
++    if( !v[di].is_point() ){ return operand_t(nullptr); }
++    const double d = (double)(lex::number)v[di].l().value();
++    if( d != std::floor(d) || d < 1 || d > 300 ){ return operand_t(nullptr); }
++    digits = (int)d;
++  }
++  bool exact = false; std::pair<std::string,std::string> r;
++  const int need = digits + 30;
++  if( need <= 50 ){ r = enclosure_at<50>(fn, xs, digits, exact); } else if( need <= 130 ){ r = enclosure_at<130>(fn, xs, digits, exact); } else { r = enclosure_at<330>(fn, xs, digits, exact); }
++  const lex::number lo(lex::number::sem(r.first)), hi(lex::number::sem(r.second));
++  if( exact || r.first == r.second ){ return operand_t(lex::scalar(lo)); }
++  return operand_t(boundary<lex::number>(lo, -1), boundary<lex::number>(hi, 1));
++}
+ inline static const std::map<std::string,functab_entry>functab={
+        {"ABS",{[](const std::vector<operand_t> &v){
+           if( v.size()==0 ){
+@@ -639,6 +790,12 @@ inline static const std::map<std::string,functab_entry>functab={
+        // about 1e308 is the overflow code). Unknown when an argument is not a single number, and for a negative base with an
+        // exponent that is not a whole number (the result is not real). 0^0 is 1; 0 to a negative power is the projective
+        // infinity (as 1/0 is). Not range_exact: the function is not monotone in either argument over all of its domain.
++       {"LEFT",{[](const std::vector<operand_t> &v)->operand_t{ return left_substr(true,v); }, /*pure=*/true, /*range_exact=*/true}},
++       {"SUBSTR",{[](const std::vector<operand_t> &v)->operand_t{ return left_substr(false,v); }, /*pure=*/true, /*range_exact=*/true}},
++       {"PI",{[](const std::vector<operand_t> &v)->operand_t{ return transcend(0,v); }, /*pure=*/true}},
++       {"EXP",{[](const std::vector<operand_t> &v)->operand_t{ return transcend(1,v); }, /*pure=*/true, /*range_exact=*/true}},
++       {"LN",{[](const std::vector<operand_t> &v)->operand_t{ return transcend(2,v); }, /*pure=*/true, /*range_exact=*/true}},
++       {"SQRT",{[](const std::vector<operand_t> &v)->operand_t{ return transcend(3,v); }, /*pure=*/true, /*range_exact=*/true}},
+        {"POWER",{[](const std::vector<operand_t> &v)->operand_t{
+           if( v.size()!=2 || !v[0].is_point() || !v[1].is_point() ){ return operand_t(nullptr); }
+           const lex::number na=(lex::number)v[0].l().value(), nb=(lex::number)v[1].l().value();

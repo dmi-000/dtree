@@ -1,0 +1,80 @@
+table: 100,000 rows, 8 columns; 14 queries
+base store loaded in 0.36 s
+
+A. BASELINE on the store (only the base columns), answers checked against Python:
+query                                            rows  eval r1  eval r5   ms r1   ms r5  answers
+name = 'Smith'                                   8256        0        0    65.8    16.7  correct
+name > 'zy'                                         0        0        0     0.0     0.0  correct
+zip >= '941' and < '942' (prefix)                 948        0        0   104.3     2.4  correct
+LEFT(name,3) = 'Smi' (prefix fn)                 8267    63478    63478   181.2   136.7  correct
+price*2+1 > 995 (monotone)                        565   100000   100000   314.7   273.2  correct
+UPPER(name) = 'SMITH'                           11736   100000   100000   209.0   197.7  correct
+weekday(day) = 3                                14152   100000   100000   585.0   660.1  correct
+weekday(day) = 3 and cat = 'c2'                  1804    12543    12528   148.4   131.4  correct
+RIGHT(code,1) = 'X'                              4900   100000   100000   161.4   157.7  correct
+LENGTH(name) = 5                                26964   100000   100000   150.4   149.4  correct
+price*qty > 49000 (product, rare)                  29   100000   100000   186.5   192.5  correct
+price*qty = 4000 (product, equal)                  17   100000   100000   197.6   187.5  correct
+UPPER(name)='SMITH' and weekday=3                1700   100000   100000   823.2   789.9  correct
+price > qty (two columns; no `lhs op constant` form)  89788    99434    99434   175.9   175.2  correct
+
+A2. HAND-SOLVED REWRITES of expression queries onto bare columns, same store, same rounds (the alternative to a new column):
+   LEFT(name,3) = 'Smi' (prefix fn)         as written: eval r1 63478, r5 63478, ms r5 136.7  |  on bare columns: eval r1 0, r5 0, ms r5 12.5  correct
+   price*2+1 > 995 (monotone)               as written: eval r1 100000, r5 100000, ms r5 273.2  |  on bare columns: eval r1 0, r5 0, ms r5 1.3  correct
+
+B. CANDIDATE synthetic columns mined from the queries' own expressions: 7
+    (column(2) - 7*FLOOR(column(2)/7))
+    LEFT(column(1),3)
+    LENGTH(column(1))
+    RIGHT(column(3),1)
+    TRANSLATE(column(1),'a-z','A-Z')
+    column(4)*2+1
+    column(4)*column(5)
+
+C. per query: baseline cost (max of rows evaluated and rows returned, warm; the cheaper of the query as written and its hand-solved rewrite) against the exact candidates each candidate column would fetch (rule: suggest if baseline >= 4x candidates)
+   name = 'Smith'                                 no synthetic candidate (bare columns only): baseline 8256
+   name > 'zy'                                    no synthetic candidate (bare columns only): baseline 0
+   zip >= '941' and < '942' (prefix)              no synthetic candidate (bare columns only): baseline 948
+   LEFT(name,3) = 'Smi' (prefix fn)               baseline    8267  best single candidate fetches    8267  -> decline
+   price*2+1 > 995 (monotone)                     baseline     565  best single candidate fetches     565  -> decline
+   UPPER(name) = 'SMITH'                          baseline  100000  best single candidate fetches   11736  -> SUGGEST
+   weekday(day) = 3                               baseline  100000  best single candidate fetches   14152  -> SUGGEST
+   weekday(day) = 3 and cat = 'c2'                baseline   12528  best single candidate fetches   14152  -> decline
+   RIGHT(code,1) = 'X'                            baseline  100000  best single candidate fetches    4900  -> SUGGEST
+   LENGTH(name) = 5                               baseline  100000  best single candidate fetches   26964  -> decline
+   price*qty > 49000 (product, rare)              baseline  100000  best single candidate fetches      29  -> SUGGEST
+   price*qty = 4000 (product, equal)              baseline  100000  best single candidate fetches      17  -> SUGGEST
+   UPPER(name)='SMITH' and weekday=3              baseline  100000  best single candidate fetches   11736  -> SUGGEST
+   price > qty (two columns; no `lhs op constant` form) UNEVALUATED: no `expression op constant` form for the miner
+
+D. CHOOSING a set under a budget of 3 index rows per table row (1 row per family); weighted saving = frequency x (baseline - candidates)
+   saving of each candidate ALONE:
+        1059168  TRANSLATE(column(1),'a-z','A-Z')
+         686784  (column(2) - 7*FLOOR(column(2)/7))
+         599862  column(4)*column(5)
+         285300  RIGHT(column(3),1)
+              0  LEFT(column(1),3)
+              0  LENGTH(column(1))
+              0  column(4)*2+1
+   pick 1: marginal saving   1059168  TRANSLATE(column(1),'a-z','A-Z')
+   pick 2: marginal saving    599862  column(4)*column(5)
+   pick 3: marginal saving    383536  (column(2) - 7*FLOOR(column(2)/7))
+   total saving of the chosen set 2042566; the sum of the chosen candidates' stand-alone savings 2345814 (overstates when two candidates serve one query)
+
+E. INDEX ROWS built from the definitions: 300000 rows in 1.01 s (dropped as unknown: 0)
+query                                          predicted  actual base ms r5 index ms r5 index ms r1  answers
+UPPER(name) = 'SMITH'                              11736   11736      197.7         5.9        28.0  correct
+weekday(day) = 3                                   14152   14152      660.1        10.6        34.4  correct
+price*qty > 49000 (product, rare)                     29      29      192.5         0.0        16.8  correct
+price*qty = 4000 (product, equal)                     17      17      187.5         0.0        21.5  correct
+UPPER(name)='SMITH' and weekday=3                   1700    1700      789.9        18.8        12.9  correct
+
+F. THE SAME COLUMNS AS EXTRA COLUMNS of the table (columns 8..): loaded in 0.87 s
+query                                           eval r1  eval r5   ms r1   ms r5  base eval r5 base ms r5  answers
+UPPER(name) = 'SMITH'                                 0        0    77.7    16.2        100000      197.7  correct
+weekday(day) = 3                                      0        0    92.0    37.2        100000      660.1  correct
+price*qty > 49000 (product, rare)                     0        0    61.3     0.5        100000      192.5  correct
+price*qty = 4000 (product, equal)                     0        0    54.9     5.9        100000      187.5  correct
+UPPER(name)='SMITH' and weekday=3                     0        0     2.5     3.9        100000      789.9  correct
+
+HEADLINE: 14 queries; 13 evaluated, 1 UNEVALUATED; suggested families 3 serving 5 queries; declined 7; failures 0

@@ -1,0 +1,85 @@
+210773 words; families built: F (1.0 rows/word), P (9.7 rows/word), R (1.0 rows/word), S (1.0 rows/word), T (7.6 rows/word); 4279787 rows in 5.28 s, ALL built by evaluating their DEFINITIONS in the engine, the set-valued P and T included
+   engine-built keys of F equal the reference keys: True (609 keys)
+   engine-built keys of P equal the reference keys: True (535 keys)
+   engine-built keys of R equal the reference keys: True (210,773 keys)
+   engine-built keys of S equal the reference keys: True (195,826 keys)
+   engine-built keys of T equal the reference keys: True (26 keys)
+l.......v                        1 lookup(s)  candidates       3  work      53  answers     1  [answers correct]
+..i[sz]e                         2 lookup(s)  candidates    9830  work    9930  answers    21  [answers correct]
+      SUGGEST Pl: CREATE INDEX p ON words (*CONCAT(NUMERIC_TO_STRING(LENGTH(column(0))),'|',POSCHARS(column(0))))
+              rows added 9.7/word; candidates 9830 -> 562; work 9930 -> 662
+[l-p].[m-r].[w-z]                4 lookup(s)  candidates    6195  work    6395  answers   117  [answers correct]
+      SUGGEST L: CREATE INDEX L ON words (CONCAT(NUMERIC_TO_STRING(LENGTH(column(0))),'|',LEFT(column(0),1),RIGHT(column(0),1)))
+              rows added 1.0/word; candidates 6195 -> 309; work 6395 -> 1309
+....i[!stz]e                     1 lookup(s)  candidates   18860  work   18910  answers   673  [answers correct]
+      SUGGEST Pl: CREATE INDEX p ON words (*CONCAT(NUMERIC_TO_STRING(LENGTH(column(0))),'|',POSCHARS(column(0))))
+              rows added 9.7/word; candidates 18860 -> 3838; work 18910 -> 3888
+#@#@#@#@#@#@#@                   5 lookup(s)  candidates    7406  work    7656  answers    20  [answers correct]
+      SUGGEST CV: CREATE INDEX C ON words (TRANSLATE(column(0),'a-z','vcccvcccvcccccvcccccvccccc'))
+              rows added 1.0/word; candidates 7406 -> 20; work 7656 -> 70
+*a*e*i*o*u*                      1 lookup(s)  candidates   69084  work   69134  answers   178  [answers correct]
+      SUGGEST V: CREATE INDEX V ON words (CONCAT(UNIQ(SORTCHARS(REPLACE(column(0),'[^aeiou]',''))),'|',NUMERIC_TO_STRING(LENGTH(column(0)))))
+              rows added 1.0/word; candidates 69084 -> 5577; work 69134 -> 5627
+*@@@@@*                          1 lookup(s)  candidates  210773  work  210773  answers     2  [answers correct]
+x*a                              1 lookup(s)  candidates      42  work      92  answers    42  [answers correct]
+-6:x*a                           1 lookup(s)  candidates      42  work      92  answers     5  [answers correct]
+7-9:x*a                          1 lookup(s)  candidates      42  work      92  answers    12  [answers correct]
+10-:x*a                          1 lookup(s)  candidates      42  work      92  answers    25  [answers correct]
+*xj*                             1 lookup(s)  candidates    2470  work    2520  answers     0  [answers correct]
+      SUGGEST Q: CREATE INDEX Q ON words (*COMBOS(UNIQ(SORTCHARS(column(0))),2))
+              rows added 27.2/word; candidates 2470 -> 28; work 2520 -> 78
+*j.|*j                           2 lookup(s)  candidates    2483  work    2583  answers    77  [answers correct]
+/triangle                        1 lookup(s)  candidates       3  work      53  answers     3  [answers correct]
+/triangle.                      26 lookup(s)  candidates      13  work    1313  answers    13  [answers correct]
+7-:*/rpoyesdif                  46 lookup(s)  candidates       4  work    2304  answers     4  [answers correct]
+10:q*s/squarepeginaroundhole     1 lookup(s)  candidates      90  work     140  answers     0  [answers correct]
+/qxz*                            1 lookup(s)  candidates    3343  work    3393  answers     4  [answers correct]
+      SUGGEST Q: CREATE INDEX Q ON words (*COMBOS(UNIQ(SORTCHARS(column(0))),2))
+              rows added 27.2/word; candidates 3343 -> 59; work 3393 -> 109
+-8:/aeiou*                       1 lookup(s)  candidates   69084  work   69134  answers    24  [answers correct]
+      SUGGEST V: CREATE INDEX V ON words (CONCAT(UNIQ(SORTCHARS(REPLACE(column(0),'[^aeiou]',''))),'|',NUMERIC_TO_STRING(LENGTH(column(0)))))
+              rows added 1.0/word; candidates 69084 -> 24; work 69134 -> 424
+.j*k*                            1 lookup(s)  candidates      46  work      96  answers     3  [answers correct]
+`bonge                           2 lookup(s)  candidates   14715  work   14815  answers     8  [answers correct]
+      SUGGEST M: CREATE INDEX M ON words (*BLANKS(column(0)))
+              rows added 9.7/word; candidates 14715 -> 8; work 14815 -> 258
+?`str.g.ly                       2 lookup(s)  candidates    8241  work    8341  answers    14  [answers correct]
+      SUGGEST Pl: CREATE INDEX p ON words (*CONCAT(NUMERIC_TO_STRING(LENGTH(column(0))),'|',POSCHARS(column(0))))
+              rows added 9.7/word; candidates 8241 -> 1149; work 8341 -> 1249
+kn*&!*s                          1 lookup(s)  candidates    1738  work    1788  answers   189  [answers correct]
+~*gni                            1 lookup(s)  candidates    4978  work    5028  answers    92  [answers correct]
+~*ed                             1 lookup(s)  candidates    9950  work   10000  answers  3446  [answers correct]
+kn*&<                          UNSUPPORTED: > and < (a dictionary word, or its reverse) need a join of the word table with itself on a concatenated or reversed key
+AA                             UNSUPPORTED: capital letters are variables of the equation solver: a search over joins, not an index
+1.1.                           UNSUPPORTED: digits (the same digit is the same letter) need a shape key family
+ace>                           UNSUPPORTED: > and < (a dictionary word, or its reverse) need a join of the word table with itself on a concatenated or reversed key
+
+25 supported queries, 0 wrong answers (phase 1)
+
+PHASE 2: building the suggested definable families ['CV', 'L', 'M', 'Pl', 'Q', 'V'] by evaluating their definitions ...
+   14718992 rows in 24.57 s
+   engine-built keys of CV equal the reference keys the advisor used: True (12,637 keys)
+   engine-built keys of L equal the reference keys the advisor used: True (6,886 keys)
+   engine-built keys of M equal the reference keys the advisor used: True (1,968,452 keys)
+   engine-built keys of Pl equal the reference keys the advisor used: True (5,917 keys)
+   engine-built keys of Q equal the reference keys the advisor used: True (325 keys)
+   engine-built keys of V equal the reference keys the advisor used: True (538 keys)
+query                          suggested predicted  actual  answers
+..i[sz]e                       Pl              562     562     21 correct
+[l-p].[m-r].[w-z]              L               309     309    117 correct
+....i[!stz]e                   Pl             3838    3838    673 correct
+#@#@#@#@#@#@#@                 CV               20      20     20 correct
+*a*e*i*o*u*                    V              5577    5577    178 correct
+*xj*                           Q                28      28      0 correct
+/qxz*                          Q                59      59      4 correct
+-8:/aeiou*                     V                24      24     24 correct
+`bonge                         M                 8       8      8 correct
+?`str.g.ly                     Pl             1149    1149     14 correct
+
+ADVISOR SUMMARY (families to build, by work saved over the queries above):
+  V   saves   132217 work units over 2 queries; 1.0 rows/word; definable: CONCAT(UNIQ(SORTCHARS(REPLACE(column(0),'[^aeiou]',''))),'|',NUMERIC_TO_STRING(LENGTH(column(0)))); serves ['*a*e*i*o*u*', '-8:/aeiou*']
+  Pl  saves    31382 work units over 3 queries; 9.7 rows/word; definable: *CONCAT(NUMERIC_TO_STRING(LENGTH(column(0))),'|',POSCHARS(column(0))); serves ['..i[sz]e', '....i[!stz]e', '?`str.g.ly']
+  M   saves    14557 work units over 1 queries; 9.7 rows/word; definable: *BLANKS(column(0)); serves ['`bonge']
+  CV  saves     7586 work units over 1 queries; 1.0 rows/word; definable: TRANSLATE(column(0),'a-z','vcccvcccvcccccvcccccvccccc'); serves ['#@#@#@#@#@#@#@']
+  Q   saves     5726 work units over 2 queries; 27.2 rows/word; definable: *COMBOS(UNIQ(SORTCHARS(column(0))),2); serves ['*xj*', '/qxz*']
+  L   saves     5086 work units over 1 queries; 1.0 rows/word; definable: CONCAT(NUMERIC_TO_STRING(LENGTH(column(0))),'|',LEFT(column(0),1),RIGHT(column(0),1)); serves ['[l-p].[m-r].[w-z]']

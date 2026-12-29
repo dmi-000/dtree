@@ -1,0 +1,17 @@
+query                                          advisor.py | round  1: cost  fetch  decision | round  3: cost  fetch  decision | round 10: cost  fetch  decision | round 30: cost  fetch  decision | round 100: cost  fetch  decision
+name = 'Smith'                                 no candidate |    8256   None  no candidate |    8256   None  no candidate |    8256   None  no candidate |    8256   None  no candidate |    8256   None  no candidate
+name > 'zy'                                    no candidate |       0   None  no candidate |       0   None  no candidate |       0   None  no candidate |       0   None  no candidate |       0   None  no candidate
+zip >= '941' and < '942' (prefix)              no candidate |     948   None  no candidate |     948   None  no candidate |     948   None  no candidate |     948   None  no candidate |     948   None  no candidate
+LEFT(name,3) = 'Smi' (prefix fn)                  decline |  100000   8267  suggest     * |    8267   8267  decline      |    8267   8267  decline      |    8267   8267  decline      |    8267   8267  decline     
+price*2+1 > 995 (monotone)                        decline |  100000    565  suggest     * |  100000    565  suggest     * |  100000    565  suggest     * |  100000    565  suggest     * |  100000    565  suggest     *
+UPPER(name) = 'SMITH'                             suggest |  100000  11736  suggest      |  100000  11736  suggest      |  100000  11736  suggest      |  100000  11736  suggest      |  100000  11736  suggest     
+weekday(day) = 3                                  suggest |  100000  14152  suggest      |  100000  14152  suggest      |  100000  14152  suggest      |  100000  14152  suggest      |  100000  14152  suggest     
+weekday(day) = 3 and cat = 'c2'                   decline |   12504  14152  decline      |   12508  14152  decline      |   12508  14152  decline      |   12508  14152  decline      |   12508  14152  decline     
+RIGHT(code,1) = 'X'                               suggest |  100000   4900  suggest      |  100000   4900  suggest      |  100000   4900  suggest      |  100000   4900  suggest      |  100000   4900  suggest     
+LENGTH(name) = 5                                  decline |  100000  26964  decline      |  100000  26964  decline      |  100000  26964  decline      |  100000  26964  decline      |  100000  26964  decline     
+price*qty > 49000 (product, rare)                 suggest |  100000     29  suggest      |  100000     29  suggest      |  100000     29  suggest      |  100000     29  suggest      |  100000     29  suggest     
+price*qty = 4000 (product, equal)                 suggest |  100000     17  suggest      |  100000     17  suggest      |  100000     17  suggest      |  100000     17  suggest      |  100000     17  suggest     
+UPPER(name)='SMITH' and weekday=3                 suggest |  100000  11736  suggest      |  100000  11736  suggest      |  100000  11736  suggest      |  100000  11736  suggest      |  100000  11736  suggest     
+
+agreement with the exact-count advisor: round 1: 11/13, round 3: 12/13, round 10: 12/13, round 30: 12/13, round 100: 12/13   (unevaluated by the miner in both: 1: ['price > qty (two columns; no `lhs op constant` form)'])
+* = differs from advisor.py

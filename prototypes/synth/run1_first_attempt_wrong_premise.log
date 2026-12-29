@@ -1,0 +1,78 @@
+table: 100,000 rows, 8 columns; 14 queries
+base store loaded in 0.20 s
+
+A. BASELINE on the store (only the base columns), answers checked against Python:
+query                                            rows  eval r1  eval r3   ms r1   ms r3  answers
+name = 'Smith'                                   8256        0        0    40.8     9.0  correct
+name > 'zy'                                         0        0        0     0.0     0.0  correct
+zip >= '941' and < '942' (prefix)                 948        0        0    44.1     2.0  correct
+LEFT(name,3) = 'Smi' (prefix fn)                 8267    63478    63478    95.3   102.0  correct
+price*2+1 > 995 (monotone)                        565   100000   100000   275.1   262.7  correct
+UPPER(name) = 'SMITH'                           11736   100000   100000   198.8   185.6  correct
+weekday(day) = 3                                14152   100000   100000   569.4   569.6  correct
+weekday(day) = 3 and cat = 'c2'                  1804    12504    12504   140.0    90.6  correct
+RIGHT(code,1) = 'X'                              4900   100000   100000   151.6   134.4  correct
+LENGTH(name) = 5                                26964   100000   100000   139.5   133.0  correct
+price*qty > 49000 (product, rare)                  29   100000   100000   192.7   197.8  correct
+price*qty = 4000 (product, equal)                  17   100000   100000   209.2   298.0  correct
+UPPER(name)='SMITH' and weekday=3                1700   100000   100000  1449.1  1072.9  correct
+price > qty (two columns; no `lhs op constant` form)  89788   100000   100000   177.1   165.2  correct
+
+B. CANDIDATE synthetic columns mined from the queries' own expressions: 7
+    (column(2) - 7*FLOOR(column(2)/7))
+    LEFT(column(1),3)
+    LENGTH(column(1))
+    RIGHT(column(3),1)
+    TRANSLATE(column(1),'a-z','A-Z')
+    column(4)*2+1
+    column(4)*column(5)
+
+C. per query: baseline cost (max of rows evaluated and rows returned, warm) against the exact candidates each candidate column would fetch (rule: suggest if baseline >= 4x candidates)
+   name = 'Smith'                                 no synthetic candidate (bare columns only): baseline 8256
+   name > 'zy'                                    no synthetic candidate (bare columns only): baseline 0
+   zip >= '941' and < '942' (prefix)              no synthetic candidate (bare columns only): baseline 948
+   LEFT(name,3) = 'Smi' (prefix fn)               baseline   63478  best single candidate fetches    8267  -> SUGGEST
+      BUG: a control that the store already prunes was accepted
+   price*2+1 > 995 (monotone)                     baseline  100000  best single candidate fetches     565  -> SUGGEST
+      BUG: a control that the store already prunes was accepted
+   UPPER(name) = 'SMITH'                          baseline  100000  best single candidate fetches   11736  -> SUGGEST
+   weekday(day) = 3                               baseline  100000  best single candidate fetches   14152  -> SUGGEST
+   weekday(day) = 3 and cat = 'c2'                baseline   12504  best single candidate fetches   14152  -> decline
+   RIGHT(code,1) = 'X'                            baseline  100000  best single candidate fetches    4900  -> SUGGEST
+   LENGTH(name) = 5                               baseline  100000  best single candidate fetches   26964  -> decline
+   price*qty > 49000 (product, rare)              baseline  100000  best single candidate fetches      29  -> SUGGEST
+   price*qty = 4000 (product, equal)              baseline  100000  best single candidate fetches      17  -> SUGGEST
+   UPPER(name)='SMITH' and weekday=3              baseline  100000  best single candidate fetches   11736  -> SUGGEST
+   price > qty (two columns; no `lhs op constant` form) UNEVALUATED: no `expression op constant` form for the miner
+
+D. CHOOSING a set under a budget of 3 index rows per table row (1 row per family); weighted saving = frequency x (baseline - candidates)
+   saving of each candidate ALONE:
+        1059168  TRANSLATE(column(1),'a-z','A-Z')
+         686784  (column(2) - 7*FLOOR(column(2)/7))
+         599862  column(4)*column(5)
+         285300  RIGHT(column(3),1)
+         198870  column(4)*2+1
+         110422  LEFT(column(1),3)
+              0  LENGTH(column(1))
+   pick 1: marginal saving   1059168  TRANSLATE(column(1),'a-z','A-Z')
+   pick 2: marginal saving    599862  column(4)*column(5)
+   pick 3: marginal saving    383536  (column(2) - 7*FLOOR(column(2)/7))
+   total saving of the chosen set 2042566; the sum of the chosen candidates' stand-alone savings 2345814 (overstates when two candidates serve one query)
+
+E. INDEX ROWS built from the definitions: 300000 rows in 1.02 s (dropped as unknown: 0)
+query                                          predicted  actual base ms r3 index ms r3 index ms r1  answers
+UPPER(name) = 'SMITH'                              11736   11736      185.6        26.1        26.3  correct
+weekday(day) = 3                                   14152   14152      569.6        36.4        41.3  correct
+price*qty > 49000 (product, rare)                     29      29      197.8         0.3        21.6  correct
+price*qty = 4000 (product, equal)                     17      17      298.0         0.3        18.1  correct
+UPPER(name)='SMITH' and weekday=3                   1700    1700     1072.9        24.7        26.0  correct
+
+F. THE SAME COLUMNS AS EXTRA COLUMNS of the table (columns 8..): loaded in 0.91 s
+query                                           eval r1  eval r3   ms r1   ms r3  base eval r3 base ms r3  answers
+UPPER(name) = 'SMITH'                                 0        0    84.0    20.8        100000      185.6  correct
+weekday(day) = 3                                      0        0    89.1    18.5        100000      569.6  correct
+price*qty > 49000 (product, rare)                     0        0    55.5     0.4        100000      197.8  correct
+price*qty = 4000 (product, equal)                     0        0    52.8     3.1        100000      298.0  correct
+UPPER(name)='SMITH' and weekday=3                     0        0     2.0     4.5        100000     1072.9  correct
+
+HEADLINE: 14 queries; 13 evaluated, 1 UNEVALUATED; suggested families 3 serving 5 queries; declined 5; failures 2

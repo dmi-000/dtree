@@ -1,0 +1,471 @@
+diff --git a/qtl/expr.h b/qtl/expr.h
+index 009f492..ca422cb 100644
+--- a/qtl/expr.h
++++ b/qtl/expr.h
+@@ -275,9 +275,20 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
+ #endif
+ 
+ #if 1
+- static auto const atom_rule=
++ static auto const atom0_rule=
+    expr_rule_t{}=
+    (col_rule | lit_rule | id_rule | '(' > expr_rule > ')')
++   ;
++ // p[i]: component i of a pack, built as UNPACK(p, i) (EXPERIMENT; DESIGN notation framework)
++ static auto const atom_rule=
++   expr_rule_t{}=
++   (atom0_rule >> *( '[' > expr_rule > ']' ))
++   [ ([](auto& ctx){
++       _val(ctx)=boost::fusion::at_c<0>(_attr(ctx));
++       for( auto const &i : boost::fusion::at_c<1>(_attr(ctx)) ){
++         _val(ctx)=qtl::expr(qtl::operation(qtl::op::function,std::string("UNPACK")),{_val(ctx),i});
++       }
++     }) ]
+ #if 0
+   [ ([](auto& ctx){
+ 	 NOTRACE( std::cerr << "atom_rule " << __LINE__ << "\n"; )
+@@ -297,6 +308,37 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
+    ;
+ #endif
+ 
++// `+` over a chain of terms (EXPERIMENT, notation framework rule 2 and 3): when a term was WRITTEN in quotes, the chain is read pairwise from the left:
++// a quoted literal (or a string already built by CONCAT) on either side, and no numeric literal on the other, concatenates; a literal 0 between two
++// terms forces addition of the term before it and the one after it, and a quoted empty string forces concatenation. A chain with no quoted term
++// is untouched (one n-ary plus, as before).
++static bool written_quoted(const expr &x){ return x.o==op::lit && x.written_form==2; }
++static bool written_number(const expr &x){ return x.o==op::lit && x.written_form==1; }
++static bool is_number_built(const expr &x){ return x.o==op::plus||x.o==op::minus||x.o==op::multiplies||x.o==op::divides||x.o==op::pow||x.o==op::negate; }   // the result of arithmetic
++static bool is_string_built(const expr &x){ return x.o==op::function && x.identifier && *x.identifier=="CONCAT"; }
++static bool lit_is_zero(const expr &x){ return written_number(x) && x.cachevalue && x.cachevalue->is_point() && x.cachevalue->l().value()==lex::scalar(0); }
++static bool lit_is_empty_text(const expr &x){ return written_quoted(x) && x.cachevalue && x.cachevalue->is_point() && std::string_view(x.cachevalue->l().value()._this._this).empty(); }
++static expr concat_of(const expr &acc, const expr &b){
++  if( is_string_built(acc) ){                                              // add to the CONCAT already built (a node's children are trees, not exprs: copy the node, push the tree)
++    expr r=acc; r.branches.push_back(static_cast<const qtl::tree<qtl::operation<>>&>(b)); return r;
++  }
++  return expr(operation(op::function,std::string("CONCAT")),std::vector<expr>{acc,b});
++}
++static expr fold(enum op o, const std::vector<expr> &v);
++static expr fold_sum(enum op o, const std::vector<expr> &v){
++  bool any_quoted=false; for( auto const &x : v ){ any_quoted = any_quoted || written_quoted(x); }
++  if( o!=op::plus || !any_quoted ){ return fold(o,v); }
++  expr acc=v[0]; int mode=0;                                              // 0 by the terms, 1 forced addition, 2 forced concatenation
++  for( std::size_t i=1; i<v.size(); ++i ){
++    const expr &b=v[i];
++    if( lit_is_zero(b) ){ acc=fold(op::plus,{acc,b}); mode=1; continue; }
++    if( lit_is_empty_text(b) ){ acc=concat_of(acc,b); mode=2; continue; }
++    const bool by_terms = (written_quoted(b) || written_quoted(acc) || is_string_built(acc)) && !written_number(b) && !written_number(acc) && !is_number_built(acc) && !is_number_built(b);
++    if( mode==2 || (mode==0 && by_terms) ){ acc=concat_of(acc,b); } else { acc=fold(op::plus,{acc,b}); }
++    mode=0;
++  }
++  return acc;
++}
+ static expr fold(enum op o, const std::vector<expr> &v){
+        expr e(o,v);
+        for( auto x:v ){
+@@ -550,7 +592,7 @@ template<char C>
+ 		char o=at_c<0>(at_c<1>(_attr(ctx))[0]);
+          	for( auto i: at_c<1>(_attr(ctx)) ){
+ 		  if( at_c<0>(i) != o ){
+-		    e = fold(o=='+'?op::plus:op::minus,a);
++		    e = fold_sum(o=='+'?op::plus:op::minus,a);
+ 		    //e=qtl::expr(o=='+'?op::plus:op::minus,a);
+ 		    a={e};
+ 		    o=at_c<0>(i);
+@@ -558,7 +600,7 @@ template<char C>
+ 		  a.push_back( at_c<1>(i) );
+ 		}
+ 		//_val(ctx)=qtl::expr(o=='+'?op::plus:op::minus,a);  
+-                _val(ctx)=fold(o=='+'?op::plus:op::minus,a);  
++                _val(ctx)=fold_sum(o=='+'?op::plus:op::minus,a);  
+ 	}else{
+ 	    _val(ctx) =  boost::fusion::at_c<0>(_attr(ctx));
+ 	}
+@@ -576,12 +618,14 @@ template<char C>
+   X(">=",greater_equal) \
+   X("<",less) \
+   X(">",greater) \
++  X("~",search) \
+ //
+ static struct cmp_sym_ : x3::symbols<unsigned>
+    {
+      cmp_sym_()
+        {
+         add
++("!~",1000+(unsigned)(int)op::search)
+ #define X0(o,n) (o,(int)op::n)
+ #define X(o,n) X0(o,n)
+  CMP_TABLE
+@@ -800,7 +844,9 @@ static auto const cmp_rule=expr_rule_t{}=
+ 
+   	         NOTRACE( std::cerr <<  __LINE__ << "\n"; )
+  	         NOTRACE( std::cerr << (void*)&ctx << '\n'; )
+-	         _val(ctx) = expr((enum op)at_c<0>((*at_c<1>(_attr(ctx)))[0]), {at_c<0>(_attr(ctx)),at_c<1>((*at_c<1>(_attr(ctx)))[0])} );
++	         { const unsigned code=at_c<0>((*at_c<1>(_attr(ctx)))[0]); const bool negated=code>=1000;
++	           expr e=expr((enum op)(negated?code-1000:code), {at_c<0>(_attr(ctx)),at_c<1>((*at_c<1>(_attr(ctx)))[0])} );
++	           _val(ctx) = negated ? expr(op::logical_not,{e}) : e; }
+ 	       }
+              }else{
+ 	       // () <? () <? () ... 
+diff --git a/qtl/operators.h b/qtl/operators.h
+index d09f86f..fe35513 100644
+--- a/qtl/operators.h
++++ b/qtl/operators.h
+@@ -35,7 +35,7 @@ X(less,2,<,in2,plus,prunes)			 \
+ X(greater,2,>,in2,plus,prunes)			 \
+ X(greater_equal,2,>=,in2,plus,prunes)			 \
+ X(less_equal,2,<=,in2,plus,prunes)			 \
+-X(complement,1,~,preop,complement,transparent)		 \
++X(complement,1,~,lnot,complement,transparent)		 \
+ /* interval: lo <= x::x < hi  (x::x = "x such that", set-builder notation) */ \
+ X(interval,2,<= x::x <,interval,interval,opaque)		 \
+ X(logical_not,1,!,lnot,equal_to,opaque)		 \
+diff --git a/qtl/tree.h b/qtl/tree.h
+index 2523213..d9e8389 100644
+--- a/qtl/tree.h
++++ b/qtl/tree.h
+@@ -729,6 +729,16 @@ inline static const std::map<std::string,functab_entry>functab={
+           if( !v[0].is_point() ){ return operand_t(); }
+           return v[0];
+        }, /*pure=*/true}},
++       // CONCAT(a, b, ...): the strings joined (EXPERIMENT: what `a + 'x'` is built as when a literal is written in quotes). Unknown if any argument
++       // is not a single value. Not range_exact: the order of a result has no relation to the order of its parts.
++       {"CONCAT",{[](const std::vector<operand_t> &v)->operand_t{
++          std::string out;
++          for( auto const &x : v ){
++            if( !x.is_point() ){ return operand_t(nullptr); }
++            out += (std::string)(lex::string)x.l().value();
++          }
++          return operand_t(lex::scalar(out));
++       }, /*pure=*/true}},
+        {"NUMERIC_TO_STRING",{[](const std::vector<operand_t> &v){
+           std::stringstream s;
+ 	  int i=0;
+@@ -1039,7 +1049,10 @@ static inline ps stri_left_(const operation &o,const std::string& s,const Vp&v){
+   std::string ret;
+   std::string s0;
+   for( auto x:v){
+-    ret += s0+par(o.precedence(),x,true);
++    // the first operand of a left-associative operator is not parenthesised for being the same operator: (x+0)+'q' must print as x+0+'q', the form that reads back as it was built
++    const std::string rhs=par(o.precedence(),x,!(s0.empty() && s=="+"));
++    // `a - -b` must not print as `a-- b`: `--` is reserved for the boundary operator (and a C++ reader would take it as a decrement)
++    ret += s0 + ((s0=="-" && !rhs.empty() && rhs[0]=='-') ? " " : "") + rhs;
+     s0=s;
+   }
+   return ps(ret,o.precedence());
+
+# ---- second part: comments, boundaries, infinity (exp2 against exp) ----
+--- exp/qtl/expr.h	2026-12-28 12:39:15
++++ exp/qtl/expr.h (second copy)	2026-12-28 12:43:29
+@@ -184,7 +184,13 @@
+   })
+    ]
+  ;
+-      static auto const lit_rule=expr_rule_t{} = ((num_rule|quoted_lit_rule)/**/>>-lit("_s")/**/)
++      // ∞ (U+221E, UTF-8 e2 88 9e): the projective infinity, as a number literal (EXPERIMENT; the same value as 1/0)
++      static expr fold(enum op o, const std::vector<expr> &v);
++      static auto const infinity_rule=expr_rule_t{} = lit("\xe2\x88\x9e")[ ([](auto& ctx){
++          expr one(op::lit,interval(1.0)), zero(op::lit,interval(0.0)); one.written_form=1; zero.written_form=1;
++          _val(ctx)=fold(op::divides,{one,zero});     // ∞ is sugar for 1/0: the same tree, so the same behaviour by construction
++        }) ];
++      static auto const lit_rule=expr_rule_t{} = ((num_rule|infinity_rule|quoted_lit_rule)/**/>>-lit("_s")/**/)
+ #if 0
+       [([](auto& ctx){
+ 	TRACE( std::cerr << "lit_rule "<< "\n"; )
+@@ -275,6 +281,10 @@
+ #endif
+ 
+ #if 1
++ // `--` or `++` right after an operand is a boundary only when what follows cannot start an operand (a closing bracket, comma, semicolon, comparison or logical
++ // operator, or the end); otherwise `5--3` and `a - -b` mean what they always did.
++ static auto const boundary_rule=x3::rule<struct boundary_rule_t, std::string>{}=
++   x3::raw[ x3::lexeme[ x3::lit("--") | x3::lit("++") ] ] >> &( x3::char_(")],;<>=!&|") | x3::eoi );
+  static auto const atom0_rule=
+    expr_rule_t{}=
+    (col_rule | lit_rule | id_rule | '(' > expr_rule > ')')
+@@ -282,12 +292,15 @@
+  // p[i]: component i of a pack, built as UNPACK(p, i) (EXPERIMENT; DESIGN notation framework)
+  static auto const atom_rule=
+    expr_rule_t{}=
+-   (atom0_rule >> *( '[' > expr_rule > ']' ))
++   (atom0_rule >> *( '[' > expr_rule > ']' ) >> -boundary_rule)
+    [ ([](auto& ctx){
+        _val(ctx)=boost::fusion::at_c<0>(_attr(ctx));
+        for( auto const &i : boost::fusion::at_c<1>(_attr(ctx)) ){
+          _val(ctx)=qtl::expr(qtl::operation(qtl::op::function,std::string("UNPACK")),{_val(ctx),i});
+        }
++       if( auto const &bd = boost::fusion::at_c<2>(_attr(ctx)); bd ){            // x-- is the lower boundary of x, x++ the upper (parse only: the engine has no value for it yet)
++         _val(ctx)=qtl::expr(qtl::operation(qtl::op::function,std::string(*bd=="--" ? "LOWER_BOUND" : "UPPER_BOUND")),{_val(ctx)});
++       }
+      }) ]
+ #if 0
+   [ ([](auto& ctx){
+@@ -312,6 +325,15 @@
+ // a quoted literal (or a string already built by CONCAT) on either side, and no numeric literal on the other, concatenates; a literal 0 between two
+ // terms forces addition of the term before it and the one after it, and a quoted empty string forces concatenation. A chain with no quoted term
+ // is untouched (one n-ary plus, as before).
++// Comments in a statement (EXPERIMENT): the skipper is whitespace, plus /* ... */ (skipped) and /*+ ... */ (a HINT: skipped, and its text and the offset where it ends are kept
++// in hints_seen for whoever reads hints; the caller sets hint_origin to the start of the text it is parsing). `--` is NOT a comment (5--3 is 5 minus negative 3).
++inline std::vector<std::pair<std::size_t,std::string>> hints_seen;
++inline const char *hint_origin = nullptr;
++inline auto comment_skipper(){
++  namespace x3=boost::spirit::x3; using x3::lit; using x3::char_;
++  auto note=[](auto &ctx){ hints_seen.emplace_back(hint_origin ? std::size_t(&*_where(ctx).begin()-hint_origin) : 0, std::string(_attr(ctx).begin(),_attr(ctx).end())); };
++  return x3::ascii::space | (lit("/*+") >> x3::raw[*(char_ - "*/")][note] >> lit("*/")) | (lit("/*") >> *(char_ - "*/") >> lit("*/"));
++}
+ static bool written_quoted(const expr &x){ return x.o==op::lit && x.written_form==2; }
+ static bool written_number(const expr &x){ return x.o==op::lit && x.written_form==1; }
+ static bool is_number_built(const expr &x){ return x.o==op::plus||x.o==op::minus||x.o==op::multiplies||x.o==op::divides||x.o==op::pow||x.o==op::negate; }   // the result of arithmetic
+--- exp/qtl/sql.h	2026-12-28 12:34:34
++++ exp/qtl/sql.h (second copy)	2026-12-28 12:40:28
+@@ -892,7 +892,7 @@
+ 	    //	    std::cout <<  qtl::type_name<decltype(b)>() << "\n"; 
+ 	    while( b!=e ){
+ 
+-	     boost::spirit::x3::ascii::space_type space;
++	     auto space = qtl::comment_skipper(); qtl::hint_origin = &*s.begin();
+ #if 0
+  static auto const sql_rule =expr_rule_t{}=
+    expr_rule;
+@@ -943,7 +943,7 @@
+ 	    //	    std::cout <<  qtl::type_name<decltype(b)>() << "\n"; 
+ 	    while( b!=e ){
+ 
+-	     boost::spirit::x3::ascii::space_type space;
++	     auto space = qtl::comment_skipper(); qtl::hint_origin = &*s.begin();
+ #if 0
+       TRACE( std::cout << __LINE__ << '\n'; )
+ 		static auto const sql_rule =qtl::assignment_list;
+--- exp/qtl/tree.h	2026-12-28 12:38:54
++++ exp/qtl/tree.h (second copy)	2026-12-28 12:42:39
+@@ -971,10 +971,15 @@
+ #if 0
+ }
+ #endif
++  if( print_natural && o.cachevalue && o.written_form==1 && o.cachevalue->is_point() && o.cachevalue->l().is_inf() ){ return ps(std::string("\xe2\x88\x9e"),o.precedence()); }   // the infinity literal prints as it is written
+   if( print_natural && o.cachevalue && o.cachevalue->is_point() ){
+     const unsigned form=o.written_form ? o.written_form : o.print_form;
+     const lex::scalar sv=o.cachevalue->l().value();
+-    if( form==1 && lex::is_canonical_number((lex::number)sv) ){ return ps(decimal_text((lex::number)sv),o.precedence()); }
++    if( form==1 && lex::is_canonical_number((lex::number)sv) ){
++      std::string d=decimal_text((lex::number)sv);
++      if( d=="inf" ){ d="\xe2\x88\x9e"; } else if( d=="-inf" ){ d="-\xe2\x88\x9e"; }      // the parser reads ∞, not inf
++      return ps(d,o.precedence());
++    }
+     if( form==2 ){
+       std::string q="'"; for( char c : (std::string)(lex::string)sv ){ if( c=='\\' || c=='\'' ){ q+='\\'; } q+=c; }   // the parser's escape: a backslash before a quote or a backslash
+       return ps(q+"'",o.precedence());
+
+# ---- third part: hints read by the lint, and t[pred] filters (exp3 against exp2) ----
+--- exp2/qtl/expr.h	2026-12-28 12:43:29
++++ exp/qtl/expr.h (third copy)	2026-12-28 12:49:43
+@@ -327,11 +327,12 @@
+ // is untouched (one n-ary plus, as before).
+ // Comments in a statement (EXPERIMENT): the skipper is whitespace, plus /* ... */ (skipped) and /*+ ... */ (a HINT: skipped, and its text and the offset where it ends are kept
+ // in hints_seen for whoever reads hints; the caller sets hint_origin to the start of the text it is parsing). `--` is NOT a comment (5--3 is 5 minus negative 3).
+-inline std::vector<std::pair<std::size_t,std::string>> hints_seen;
++inline std::map<std::size_t,std::string> hints_seen;       // by the offset where the hint ends: the parser backtracks, so the same hint is seen several times
+ inline const char *hint_origin = nullptr;
++inline const char *hint_stmt_begin = nullptr, *hint_text_end = nullptr;     // where the statement being parsed starts, and where the text ends (set by the parse loop)
+ inline auto comment_skipper(){
+   namespace x3=boost::spirit::x3; using x3::lit; using x3::char_;
+-  auto note=[](auto &ctx){ hints_seen.emplace_back(hint_origin ? std::size_t(&*_where(ctx).begin()-hint_origin) : 0, std::string(_attr(ctx).begin(),_attr(ctx).end())); };
++  auto note=[](auto &ctx){ hints_seen[hint_origin ? std::size_t(&*_where(ctx).begin()-hint_origin) : 0] = std::string(_attr(ctx).begin(),_attr(ctx).end()); };
+   return x3::ascii::space | (lit("/*+") >> x3::raw[*(char_ - "*/")][note] >> lit("*/")) | (lit("/*") >> *(char_ - "*/") >> lit("*/"));
+ }
+ static bool written_quoted(const expr &x){ return x.o==op::lit && x.written_form==2; }
+--- exp2/qtl/sql.h	2026-12-28 12:40:28
++++ exp/qtl/sql.h (third copy)	2026-12-28 18:02:01
+@@ -267,6 +267,26 @@
+ 	 std::string prefix = at_c<0>(_attr(ctx) );
+ 	 std::cout << prefix << '\n';
+ 	 std::vector<qtl::expr> v;
++	 // hint comments inside the column list, by column: the number of top-level commas before the hint (comments and quoted strings skipped); a hint used here is no longer "unused"
++	 std::map<int,std::vector<std::string>> hint_words;
++	 if( qtl::hint_origin ){
++	   const char *tb=qtl::hint_stmt_begin; const std::size_t tn=qtl::hint_text_end-tb;
++	   int depth=0, colno=0; bool in_q=false;
++	   for( std::size_t i=0; i<tn; ++i ){
++	     const char c=tb[i];
++	     if( in_q ){ if( c=='\\' ){ ++i; } else if( c=='\'' ){ in_q=false; } continue; }
++	     if( c=='\'' ){ in_q=true; continue; }
++	     if( c=='/' && i+1<tn && tb[i+1]=='*' ){
++	       const bool hint = i+2<tn && tb[i+2]=='+'; std::size_t k=i+2; while( k+1<tn && !(tb[k]=='*' && tb[k+1]=='/') ){ ++k; }
++	       if( hint && depth==1 ){
++	         std::istringstream ws(std::string(tb+i+3,tb+k)); for( std::string w; ws>>w; ){ hint_words[colno].push_back(w); }
++	         qtl::hints_seen.erase(std::size_t(tb-qtl::hint_origin)+k);
++	       }
++	       i=k+1; continue;
++	     }
++	     if( c=='(' ){ ++depth; } else if( c==')' ){ --depth; if( depth==0 ){ break; } } else if( c==',' && depth==1 ){ ++colno; }
++	   }
++	 }
+ 	 int col=0;
+ 	 qtl::lint::tables[prefix].clear();                                 // a table created again starts with no declarations
+ 	 for( auto a: at_c<1>( _attr(ctx) ) ){
+@@ -275,6 +295,7 @@
+ 	   auto x=at_c<0>(a);
+ 	   auto y=at_c<1>(a);
+ 	   { std::vector<std::string> words; for( auto const &w : at_c<2>(a) ){ for( auto const &x : qtl::lint::head_words(w) ){ words.push_back(x); } }
++	     if( auto f=hint_words.find(col-1); f!=hint_words.end() ){ for( auto const &x : f->second ){ words.push_back(x); } }          // /*+ ... */ after the type: the same words
+ 	     qtl::lint::declare_column(prefix,col,x,y,words); }          // advisory; nothing below reads it
+ 	   NOTRACE( std::cout << "type(x): " << qtl::type_name<decltype(x)>() << "\n"; )
+     	   NOTRACE( std::cout << "type(x): " << qtl::type_name<decltype(y)>() << "\n";) 
+@@ -528,10 +549,13 @@
+ static auto const select_clause=
+   //  (  (lit("SELECT") >> (list_rule | (lit("*")>>attr('*')) ) ) >>  lit("FROM") >> id_rule >> -where_clause  )
+   //  (lit("SELECT") > (list_rule | string("*") ) >> lit("FROM") >> id_rule >> -where_clause)
+-  (no_case[lit("SELECT")] > (string("*") | list_rule) >> no_case[lit("FROM")] >> name_rule >> -where_clause >> -group_clause)
++  (no_case[lit("SELECT")] > (string("*") | list_rule) >> no_case[lit("FROM")] >> name_rule >> -( lit('[') > expr_rule > lit(']') ) >> -where_clause >> -group_clause)
+   [ ([](auto& ctx){
+          using boost::fusion::at_c;
+-         run_select(at_c<0>(_attr(ctx)), at_c<1>(_attr(ctx)), at_c<2>(_attr(ctx)), at_c<3>(_attr(ctx)));
++         // FROM t[pred] is a WHERE (EXPERIMENT, notation framework): both together are both conditions
++         boost::optional<qtl::expr> cond=at_c<3>(_attr(ctx));
++         if( at_c<2>(_attr(ctx)) ){ cond = cond ? boost::optional<qtl::expr>(*at_c<2>(_attr(ctx)) && *cond) : boost::optional<qtl::expr>(*at_c<2>(_attr(ctx))); }
++         run_select(at_c<0>(_attr(ctx)), at_c<1>(_attr(ctx)), cond, at_c<4>(_attr(ctx)));
+       })]
+   ;
+ 
+@@ -564,10 +588,10 @@
+ inline static std::size_t join_substitute_min_rows=2000;
+ static auto const select_join_clause=
+   (no_case[lit("SELECT")] >> -(KW("DISTINCT") >> x3::attr(true)) >> (string("*") | list_rule) >> no_case[lit("FROM")]
+-   >> name_rule >> -( !(KW("LEFT") | KW("RIGHT") | KW("FULL") | KW("OUTER") | KW("INNER") | KW("JOIN")) >> name_rule )          // table, alias
++   >> name_rule >> -( !(KW("LEFT") | KW("RIGHT") | KW("FULL") | KW("OUTER") | KW("INNER") | KW("JOIN")) >> name_rule ) >> -( lit('[') > expr_rule > lit(']') )   // table, alias, filter
+    >> +( -(KW("LEFT") >> x3::attr(true)) >> -(KW("RIGHT") >> x3::attr(true)) >> -(KW("FULL") >> x3::attr(true))
+          >> -(KW("OUTER")|KW("INNER")) >> KW("JOIN")
+-         >> name_rule >> -( !KW("ON") >> name_rule )                                    // table, alias
++         >> name_rule >> -( !KW("ON") >> name_rule ) >> -( lit('[') > expr_rule > lit(']') )                    // table, alias, filter
+          >> no_case[lit("ON")] >> expr_rule )
+    >> -where_clause >> -group_clause)
+   [ ([](auto& ctx){
+@@ -575,25 +599,25 @@
+          auto &at=_attr(ctx);
+          const bool star = at_c<1>(at).which()==0;
+          const bool distinct = bool(at_c<0>(at));
+-         struct tab_t { std::string table, alias; int side=0; std::optional<qtl::expr> on; };   // side: 0 inner, 1 left
++         struct tab_t { std::string table, alias; int side=0; std::optional<qtl::expr> on; std::optional<qtl::expr> filter; };   // side: 0 inner, 1 left
+          std::vector<tab_t> tabs;                                                                // as written; side: 0 inner, 1 left, 2 right, 3 full
+-         tabs.push_back({at_c<2>(at), at_c<3>(at) ? *at_c<3>(at) : at_c<2>(at), 0, std::nullopt});
+-         for( auto const &g : at_c<4>(at) ){
+-           tab_t t; t.table=at_c<3>(g); t.alias=at_c<4>(g) ? *at_c<4>(g) : t.table; t.on=at_c<5>(g);
++         tabs.push_back({at_c<2>(at), at_c<3>(at) ? *at_c<3>(at) : at_c<2>(at), 0, std::nullopt, at_c<4>(at) ? std::optional<qtl::expr>(*at_c<4>(at)) : std::nullopt});
++         for( auto const &g : at_c<5>(at) ){
++           tab_t t; t.table=at_c<3>(g); t.alias=at_c<4>(g) ? *at_c<4>(g) : t.table; if( at_c<5>(g) ){ t.filter=*at_c<5>(g); } t.on=at_c<6>(g);
+            t.side = at_c<0>(g) ? 1 : at_c<1>(g) ? 2 : at_c<2>(g) ? 3 : 0;
+            tabs.push_back(t);
+          }
+-         auto &wh=at_c<5>(at);
++         auto &wh=at_c<6>(at);
+          std::cout << "SELECT " << (distinct ? "DISTINCT " : "");
+          if( star ){ std::cout << "*\n"; }
+          else{ for( auto x: boost::get<std::vector<qtl::expr>>(at_c<1>(at)) ){ std::cout << x.stringify() << '\n'; } }
+-         std::cout << "FROM " << tabs[0].table << (tabs[0].alias!=tabs[0].table?" "+tabs[0].alias:"");
++         std::cout << "FROM " << tabs[0].table << (tabs[0].alias!=tabs[0].table?" "+tabs[0].alias:""); if( tabs[0].filter ){ std::cout << "[" << tabs[0].filter->stringify() << "]"; }
+          for( std::size_t k=1; k<tabs.size(); ++k ){
+            std::cout << (tabs[k].side==1?" LEFT JOIN ":tabs[k].side==2?" RIGHT JOIN ":tabs[k].side==3?" FULL JOIN ":" JOIN ") << tabs[k].table << (tabs[k].alias!=tabs[k].table?" "+tabs[k].alias:"")
+                      << "\nON " << tabs[k].on->stringify() << "\n";
+          }
+          if( wh ){ std::cout << "WHERE " << wh->stringify() << '\n'; }
+-         if( at_c<6>(at) ){ std::cout << "GROUP BY"; for( auto const &k : *at_c<6>(at) ){ std::cout << ' ' << k.stringify(); } std::cout << '\n'; }
++         if( at_c<7>(at) ){ std::cout << "GROUP BY"; for( auto const &k : *at_c<7>(at) ){ std::cout << ' ' << k.stringify(); } std::cout << '\n'; }
+ 
+          // executed as written, left to right (a RIGHT JOIN keeps the rows of its table that nothing matched, with the
+          // earlier columns unknown, and drops the earlier rows that matched nothing)
+@@ -605,7 +629,18 @@
+          std::vector<std::vector<qtl::row>> rows(ex.size());
+          std::vector<std::size_t> width(ex.size(),0), offset(ex.size(),0);
+          for( std::size_t k=0; k<ex.size(); ++k ){
+-           for( auto r : file[ex[k].table] ){ rows[k].push_back(r); }
++           if( ex[k].filter ){                                              // t[pred]: the table's rows that satisfy pred, BEFORE the join (not the same as a WHERE after it for LEFT, RIGHT and FULL joins)
++             std::map<std::string,expr> fn=names_for(ex[k].table);                     // the table's own names, and its alias.column names
++             if( auto g=symtab.find(""); g!=symtab.end() ){
++               for( auto const &x : g->second ){
++                 if( x.first.compare(0,ex[k].table.size()+sep.size(),ex[k].table+sep)==0 ){ fn[ex[k].alias+sep+x.first.substr(ex[k].table.size()+sep.size())]=x.second; }
++               }
++             }
++             qtl::expr f=*ex[k].filter; f=f.bind(fn);
++             for( auto r : file[ex[k].table][f] ){ rows[k].push_back(r); }
++           }else{
++             for( auto r : file[ex[k].table] ){ rows[k].push_back(r); }
++           }
+            for( auto const &r : rows[k] ){ std::size_t n=0; for( auto const &c:r ){ (void)c; ++n; } width[k]=std::max(width[k],n); }
+            if( k>0 ){ offset[k]=offset[k-1]+width[k-1]; }
+          }
+@@ -638,7 +673,7 @@
+            if( !star ){ for( auto const &e : boost::get<std::vector<qtl::expr>>(at_c<1>(at)) ){ one(e); } }
+            if( wh ){ one(*wh); }
+            for( std::size_t k=1; k<ex.size(); ++k ){ one(*ex[k].on); }
+-           if( at_c<6>(at) ){ for( auto const &g : *at_c<6>(at) ){ one(g); } }
++           if( at_c<7>(at) ){ for( auto const &g : *at_c<7>(at) ){ one(g); } }
+          }
+ 
+          using wide_t=std::vector<qtl::interval>;
+@@ -766,14 +801,14 @@
+            const auto &items=boost::get<std::vector<qtl::expr>>(at_c<1>(at));
+            bool any_aggregate=false; for( auto const &e : items ){ any_aggregate = any_aggregate || is_aggregate(e); }
+            // DISTINCT is GROUP BY every item (as for one table)
+-           if( distinct && ( any_aggregate || at_c<6>(at) ) ){ std::cout << "error: DISTINCT cannot be used with an aggregate or GROUP BY\n"; return; }
+-           if( any_aggregate || distinct || at_c<6>(at) ){
+-             aggregate_rows(items, distinct ? boost::optional<std::vector<qtl::expr>>(items) : at_c<6>(at),
++           if( distinct && ( any_aggregate || at_c<7>(at) ) ){ std::cout << "error: DISTINCT cannot be used with an aggregate or GROUP BY\n"; return; }
++           if( any_aggregate || distinct || at_c<7>(at) ){
++             aggregate_rows(items, distinct ? boost::optional<std::vector<qtl::expr>>(items) : at_c<7>(at),
+                             [&](auto f){ for( auto const &w : cur ){ if( whc && !holds(*whc,w) ){ continue; } f(w); } },
+                             [&](const qtl::expr &e,const wide_t &w){ qtl::expr c=e; return c.bind(names).eval({},qtl::intvec<lex::scalar>(w)); });
+              return;
+            }
+-         }else if( distinct || at_c<6>(at) ){ std::cout << "error: * cannot be used with " << (distinct ? "DISTINCT" : "GROUP BY") << "\n"; return; }
++         }else if( distinct || at_c<7>(at) ){ std::cout << "error: * cannot be used with " << (distinct ? "DISTINCT" : "GROUP BY") << "\n"; return; }
+          for( auto const &w : cur ){
+            if( whc && !holds(*whc,w) ){ continue; }
+            if( star ){
+@@ -892,7 +927,7 @@
+ 	    //	    std::cout <<  qtl::type_name<decltype(b)>() << "\n"; 
+ 	    while( b!=e ){
+ 
+-	     auto space = qtl::comment_skipper(); qtl::hint_origin = &*s.begin();
++	     auto space = qtl::comment_skipper(); qtl::hint_origin = &*s.begin(); qtl::hint_stmt_begin = &*b; qtl::hint_text_end = s.data()+s.size();
+ #if 0
+  static auto const sql_rule =expr_rule_t{}=
+    expr_rule;
+@@ -900,6 +935,7 @@
+ #else
+ 	     TRACE( std::cout << __LINE__ << '\n'; )
+ 	       auto p=phrase_parse( b,e, sql_rule,space/*,result*/ );
++       qtl::lint::report_unused_hints();
+ #endif
+        // std::cout << "type(result): " << qtl::type_name<decltype(result)>() << "\n";
+        //      std::cout << "at<0>" << boost::fusion::at_c<0>(result) << "\n";
+@@ -943,15 +979,17 @@
+ 	    //	    std::cout <<  qtl::type_name<decltype(b)>() << "\n"; 
+ 	    while( b!=e ){
+ 
+-	     auto space = qtl::comment_skipper(); qtl::hint_origin = &*s.begin();
++	     auto space = qtl::comment_skipper(); qtl::hint_origin = &*s.begin(); qtl::hint_stmt_begin = &*b; qtl::hint_text_end = s.data()+s.size();
+ #if 0
+       TRACE( std::cout << __LINE__ << '\n'; )
+ 		static auto const sql_rule =qtl::assignment_list;
+        //       /usr/local/include/boost/spirit/home/x3/nonterminal/rule.hpp:32:9: error: static_assert failed due to requirement '!is_same<decltype(get<expr_rule>(context)), unused_type>::value' "BOOST_SPIRIT_DEFINE undefined for this rule."
+        auto p=phrase_parse( b,e, sql_rule,space/*,result*/ );
++       qtl::lint::report_unused_hints();
+ #else
+       NOTRACE( std::cout << __LINE__ << '\n'; )
+        auto p=phrase_parse( b,e, qtl::sql_rule,space/*,result*/ );
++       qtl::lint::report_unused_hints();
+ #endif
+        // std::cout << "type(result): " << qtl::type_name<decltype(result)>() << "\n";
+        //      std::cout << "at<0>" << boost::fusion::at_c<0>(result) << "\n";
+--- exp2/qtl/lint.h	2026-12-28 12:34:34
++++ exp/qtl/lint.h (third copy)	2026-12-28 12:48:50
+@@ -200,4 +200,10 @@
+   ~summary_at_exit(){ if( std::getenv("QTL_LINT") ){ std::cerr << "lint totals: " << totals_checked << " operands checked, " << totals_unchecked << " not checkable (kind unknown), " << totals_findings << " findings\n"; } }
+ } summary_at_exit_instance;
+ 
++// A hint comment (/*+ ... */) that nothing read is a warning, as an unknown declaration word is (L7): it is probably a typo or in the wrong place. Called after each statement.
++inline void report_unused_hints(){
++  if( enabled ){ for( auto const &h : qtl::hints_seen ){ note("L8", "a hint nothing used: /*+" + h.second + "*/", ""); } }
++  qtl::hints_seen.clear();
++}
++
+ } // namespace qtl::lint

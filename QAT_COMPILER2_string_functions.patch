@@ -1,0 +1,239 @@
+--- a/qtl/tree.h
++++ b/qtl/tree.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <regex>
+ //#define _LIBCPP_BEGIN_NAMESPACE_STD namespace std{
+ //#define _LIBCPP_END_NAMESPACE_STD }
+ #include "out.h"
+@@ -551,6 +552,206 @@
+   return sign+d.m.substr(0,1)+(digits>1?"."+d.m.substr(1):"")+"e"+std::to_string(d.e);
+ }
+ 
++// ---- EXPERIMENT (scratch copy): LEFT(s, n) and SUBSTR(s, i, n), and what they do over a RANGE ----
++// A string is its bytes (no UTF-8 here). LEFT(s,n): the first n bytes. SUBSTR(s,i,n): n bytes from the i-th (1-based). Unknown when s is not a single value or i, n are not whole numbers
++// (i >= 1, n >= 0). Over a range [a,b] of byte order: LEFT never decreases, so the answer is [LEFT(a,n), LEFT(b,n)]. SUBSTR does not in general, but a range whose two ends share
++// a prefix p (k bytes) holds only strings p+t with t between the two suffixes, and then: a substring wholly inside p is that constant; one that starts inside or at the end of p
++// is the rest of p followed by LEFT(t, n-(k-start)), which never decreases in t; one that starts beyond p is not monotone, and the answer is the universal range. A range with an
++// unbounded end, or a null, is as in rounded(): the unbounded end stays for LEFT and SUBSTR answers the universal range.
++static std::string bytes_of(const lex::scalar &s){ return (std::string)(lex::string)s; }
++static operand_t string_operand(const std::string &s){ return operand_t(lex::scalar(s)); }
++static bool whole_number(const operand_t &x, long long lo, long long &out){
++  if( !x.is_point() ){ return false; }
++  const lex::number n=(lex::number)x.l().value(); if( !lex::is_canonical_number(n) || n.is_inf() ){ return false; }
++  const double d=(double)n; if( d!=std::floor(d) || d<lo || d>1e9 ){ return false; }
++  out=(long long)d; return true;
++}
++static operand_t substr_range(const operand_t &a, long long start0, long long len, bool left_only){
++  if( a.is_inf_point() || a.is_null() ){ return a; }
++  if( a.is_universal() || a.bipole() ){ return operand_t(); }
++  const bool low_open = a.unbounded() && a.l().value().empty(), high_open = a.unbounded() && a.u().value().empty();
++  if( low_open && high_open ){ return operand_t(); }
++  using b_t = boundary<lex::scalar>;
++  auto piece = [&](const std::string &s)->std::string{ return start0 >= (long long)s.size() ? std::string() : s.substr((std::size_t)start0, (std::size_t)len); };
++  if( left_only ){                                                     // LEFT: never decreases
++    if( low_open ){ return operand_t(b_t(), b_t(lex::scalar(piece(bytes_of(a.u().value()))), supre)); }
++    if( high_open ){ return operand_t(b_t(lex::scalar(piece(bytes_of(a.l().value()))), infi), b_t()); }
++    return operand_t(b_t(lex::scalar(piece(bytes_of(a.l().value()))), infi), b_t(lex::scalar(piece(bytes_of(a.u().value()))), supre));
++  }
++  if( low_open || high_open ){ return operand_t(); }
++  const std::string x = bytes_of(a.l().value()), y = bytes_of(a.u().value());
++  std::size_t k = 0; while( k < x.size() && k < y.size() && x[k] == y[k] ){ ++k; }
++  if( start0 + len <= (long long)k ){ return string_operand(x.substr((std::size_t)start0, (std::size_t)len)); }          // wholly inside the common prefix: a constant
++  if( start0 > (long long)k ){ return operand_t(); }                                                                      // beyond it: not monotone
++  const std::string head = x.substr((std::size_t)start0, k - (std::size_t)start0);                                         // the rest of the prefix
++  const long long m = len - ((long long)k - start0);
++  const std::string lo = head + x.substr(k, (std::size_t)m), hi = head + y.substr(k, (std::size_t)m);                      // LEFT of each suffix
++  return operand_t(b_t(lex::scalar(lo), infi), b_t(lex::scalar(hi), supre));
++}
++static operand_t left_substr(bool left_only, const std::vector<operand_t> &v){
++  long long i = 1, n = 0;
++  if( left_only ){ if( v.size()!=2 || !whole_number(v[1], 0, n) ){ return operand_t(nullptr); } }
++  else{ if( v.size()!=3 || !whole_number(v[1], 1, i) || !whole_number(v[2], 0, n) ){ return operand_t(nullptr); } }
++  if( v[0].is_point() ){
++    if( v[0].l().value().empty() ){ return string_operand(std::string()); }
++    return string_operand([&]{ const std::string s=bytes_of(v[0].l().value()); return (i-1) >= (long long)s.size() ? std::string() : s.substr((std::size_t)(i-1), (std::size_t)n); }());
++  }
++  return substr_range(v[0], i-1, n, left_only);
++}
++// ---- EXPERIMENT (scratch copy): string functions that define index keys ----
++// TRANSLATE(s, from, to): each byte of s that is in `from` is replaced by the byte at the same place in `to` (a simultaneous map, like tr; `a-z` is a range; both must expand to the same length).
++// REPLACE(s, regex, text): each leftmost-longest non-empty match of the regex (the engine's own, no captures) replaced by the literal text. SORTCHARS(s): the bytes sorted.
++// UNIQ(s): runs of the same byte squeezed to one. REVERSE(s). LENGTH(s): the number of bytes. CONCAT(a, b, ...). RIGHT(s, n): the last n bytes. All unknown when an argument is not one value.
++static bool str_arg(const operand_t &x, std::string &out){ if( !x.is_point() ){ return false; } out = x.l().value().empty() ? std::string() : bytes_of(x.l().value()); return true; }
++static std::string expand_ranges(const std::string &s){
++  std::string out; for( std::size_t i = 0; i < s.size(); ++i ){ if( i + 2 < s.size() && s[i+1] == '-' && (unsigned char)s[i] <= (unsigned char)s[i+2] ){ for( int c = (unsigned char)s[i]; c <= (unsigned char)s[i+2]; ++c ){ out += (char)c; } i += 2; } else{ out += s[i]; } }
++  return out;
++}
++static operand_t fn_translate(const std::vector<operand_t> &v){
++  std::string s, f, to; if( v.size() != 3 || !str_arg(v[0], s) || !str_arg(v[1], f) || !str_arg(v[2], to) ){ return operand_t(nullptr); }
++  f = expand_ranges(f); to = expand_ranges(to); if( f.size() != to.size() ){ return operand_t(nullptr); }
++  int map[256]; for( int i = 0; i < 256; ++i ){ map[i] = i; } for( std::size_t i = 0; i < f.size(); ++i ){ map[(unsigned char)f[i]] = (unsigned char)to[i]; }
++  for( auto &c : s ){ c = (char)map[(unsigned char)c]; } return string_operand(s);
++}
++static operand_t fn_replace(const std::vector<operand_t> &v){
++  std::string s, re, rep; if( v.size() != 3 || !str_arg(v[0], s) || !str_arg(v[1], re) || !str_arg(v[2], rep) ){ return operand_t(nullptr); }
++  try{
++    static std::map<std::string, qtl::nfa> cache; auto c = cache.find(re); if( c == cache.end() ){ c = cache.emplace(re, qtl::regex_to_nfa(re)).first; }
++    std::string out; std::size_t i = 0;
++    while( i < s.size() ){
++      std::size_t best = 0; for( std::size_t j = s.size(); j > i; --j ){ if( qtl::nfa_match(c->second, s.substr(i, j - i)) ){ best = j; break; } }
++      if( best > i ){ out += rep; i = best; } else{ out += s[i++]; }
++    }
++    return string_operand(out);
++  }catch( ... ){ return operand_t(nullptr); }
++}
++static operand_t fn_unary_string(int which, const std::vector<operand_t> &v){
++  std::string s; if( v.size() != 1 || !str_arg(v[0], s) ){ return operand_t(nullptr); }
++  if( which == 0 ){ std::sort(s.begin(), s.end()); return string_operand(s); }                                  // SORTCHARS
++  if( which == 1 ){ std::string o; for( char c : s ){ if( o.empty() || o.back() != c ){ o += c; } } return string_operand(o); }   // UNIQ
++  if( which == 2 ){ return string_operand(std::string(s.rbegin(), s.rend())); }                                 // REVERSE
++  return operand_t(lex::scalar(lex::number((double)s.size())));                                                 // LENGTH
++}
++static operand_t fn_concat(const std::vector<operand_t> &v){ std::string out, s; if( v.empty() ){ return operand_t(nullptr); } for( auto const &x : v ){ if( !str_arg(x, s) ){ return operand_t(nullptr); } out += s; } return string_operand(out); }
++static operand_t fn_right(const std::vector<operand_t> &v){
++  std::string s; long long n = 0; if( v.size() != 2 || !str_arg(v[0], s) || !whole_number(v[1], 0, n) ){ return operand_t(nullptr); }
++  return string_operand(n >= (long long)s.size() ? s : s.substr(s.size() - (std::size_t)n));
++}
++// ---- EXPERIMENT (scratch copy): SET-VALUED functions (generators) and regex substitution with captures ----
++// A generator returns a PACK (one value holding a list); an index definition that starts with `*` stores one row per component (the "unnest" of other databases).
++// CHARS(s): each byte. POSCHARS(s): "i:c" for the byte c at position i (1-based). NGRAMS(s,n): every n-byte substring in order. COMBOS(s,k): every k-combination of the bytes of s, in order (at most 5000).
++// BLANKS(s): s with each position in turn replaced by `_`. CONCAT(a, b, ...) with ONE pack argument gives the pack of the concatenations (a prefix attached to every component).
++// REGEX_REPLACE(s, pattern, format): ECMAScript regex (std::regex), every match replaced by the format with $1..$9 for the groups, backreferences \1 allowed in the pattern.
++// REGEX_ALL(s, pattern, n): a pack of group n (0 = the whole match) of every non-overlapping match, e.g. REGEX_ALL(w,'(?=(...))',1) is the overlapping 3-grams. Unknown for a bad pattern or no match.
++static operand_t make_pack_of(const std::vector<std::string> &items){
++  if( items.empty() ){ return operand_t(nullptr); }
++  std::vector<lex::scalar> parts; for( auto const &x : items ){ parts.push_back(lex::scalar(x)); }
++  lex::vector<lex::scalar> framed(parts); return operand_t(lex::scalar(std::string(framed.view_())));
++}
++static bool pack_items(const operand_t &x, std::vector<std::string> &out){                   // an EXACT pack (decoded and re-encoded bytes are the same), as UNPACK requires
++  try{
++    if( !x.is_point() || x.l().value().empty() ){ return false; }
++    const std::string content = (std::string)(lex::string)x.l().value(); if( content.empty() ){ return false; }
++    auto read = lex::vector<lex::scalar>(lex::raw(content)); std::vector<lex::scalar> parts;
++    for( auto it = read.begin(); it != read.end(); ++it ){ parts.push_back(lex::scalar(lex::string(*it))); }
++    if( parts.empty() ){ return false; }
++    lex::vector<lex::scalar> again(parts); if( std::string(again.view_()) != content ){ return false; }
++    for( auto const &p : parts ){ out.push_back((std::string)(lex::string)p); } return true;
++  }catch( ... ){ return false; }
++}
++static operand_t fn_generator(int which, const std::vector<operand_t> &v){
++  std::string s; long long k = 0;
++  if( v.empty() || !str_arg(v[0], s) || s.empty() ){ return operand_t(nullptr); }
++  std::vector<std::string> out;
++  switch( which ){
++    case 0: for( char c : s ){ out.push_back(std::string(1, c)); } break;                                                          // CHARS
++    case 1: for( std::size_t i = 0; i < s.size(); ++i ){ out.push_back(std::to_string(i + 1) + ":" + s[i]); } break;               // POSCHARS
++    case 2: if( v.size() != 2 || !whole_number(v[1], 1, k) || (std::size_t)k > s.size() ){ return operand_t(nullptr); }          // NGRAMS
++            for( std::size_t i = 0; i + (std::size_t)k <= s.size(); ++i ){ out.push_back(s.substr(i, (std::size_t)k)); } break;
++    case 3: { if( v.size() != 2 || !whole_number(v[1], 1, k) || (std::size_t)k > s.size() ){ return operand_t(nullptr); }        // COMBOS
++              std::vector<std::size_t> idx((std::size_t)k); for( std::size_t i = 0; i < idx.size(); ++i ){ idx[i] = i; }
++              while( true ){
++                std::string c; for( auto i : idx ){ c += s[i]; } out.push_back(c); if( out.size() > 5000 ){ return operand_t(nullptr); }
++                std::size_t p = idx.size(); while( p > 0 && idx[p-1] == s.size() - idx.size() + p - 1 ){ --p; } if( p == 0 ){ break; }
++                ++idx[p-1]; for( std::size_t q = p; q < idx.size(); ++q ){ idx[q] = idx[q-1] + 1; }
++              } break; }
++    default: for( std::size_t i = 0; i < s.size(); ++i ){ std::string c = s; c[i] = '_'; out.push_back(c); } break;               // BLANKS
++  }
++  return make_pack_of(out);
++}
++static operand_t fn_concat_all(const std::vector<operand_t> &v){                                                                  // CONCAT, broadcasting over ONE pack argument
++  if( v.empty() ){ return operand_t(nullptr); }
++  std::vector<std::string> pieces(v.size()); int pack_at = -1; std::vector<std::string> items;
++  for( std::size_t i = 0; i < v.size(); ++i ){
++    std::vector<std::string> it;
++    if( pack_items(v[i], it) ){ if( pack_at >= 0 ){ return operand_t(nullptr); } pack_at = (int)i; items = it; }
++    else if( !str_arg(v[i], pieces[i]) ){ return operand_t(nullptr); }
++  }
++  if( pack_at < 0 ){ std::string out; for( auto const &p : pieces ){ out += p; } return string_operand(out); }
++  std::vector<std::string> res;
++  for( auto const &it : items ){ std::string out; for( std::size_t i = 0; i < v.size(); ++i ){ out += (int)i == pack_at ? it : pieces[i]; } res.push_back(out); }
++  return make_pack_of(res);
++}
++// The engine's OWN regex (re_and/re_interval.h: JavaScript ES2018 over bytes, with POSIX classes; look-ahead, look-behind and back-references) with the spans of the groups, for
++// REGEX_REPLACE and REGEX_ALL. An optional LAST argument names the dialect: "ecmascript" (the default, the one MATCH and SEARCH use), "basic", "extended", "grep", "egrep", "awk".
++// Matches are leftmost-FIRST (as JavaScript), not leftmost-longest. The replacement format: $1..$9 a group, $& the whole match, $$ a dollar sign; an unset group is empty.
++static const qtl::nfa &engine_nfa(const std::string &pat, const std::string &dialect){
++  static std::map<std::string, qtl::nfa> cache; const std::string key = dialect + std::string(1, '\0') + pat; auto c = cache.find(key);
++  if( c == cache.end() ){
++    std::regex_constants::syntax_option_type opt = std::regex::ECMAScript;
++    if( dialect == "basic" ){ opt = std::regex::basic; } else if( dialect == "extended" ){ opt = std::regex::extended; } else if( dialect == "grep" ){ opt = std::regex::grep; }
++    else if( dialect == "egrep" ){ opt = std::regex::egrep; } else if( dialect == "awk" ){ opt = std::regex::awk; } else if( !dialect.empty() && dialect != "ecmascript" ){ throw std::runtime_error("unknown regex dialect"); }
++    c = cache.emplace(key, qtl::regex_to_nfa(pat, opt)).first;
++  }
++  return c->second;
++}
++// the leftmost match starting at or after `from`: spans[0] is the whole match, spans[k] group k ((-1,-1) when unset)
++static bool engine_find(const qtl::nfa &n, const std::string &s, std::size_t from, std::vector<std::pair<long,long>> &spans){
++  for( std::size_t start = from; start <= s.size(); ++start ){
++    qtl::rx::backtracker b(s, n.c->groups); std::size_t end = 0;
++    if( b.match(*n.c->root, start, [&](std::size_t e){ end = e; return true; }) ){
++      spans = b.captured(); spans[0] = {(long)start, (long)end}; return true;
++    }
++  }
++  return false;
++}
++static bool split_dialect(const std::vector<operand_t> &v, std::size_t fixed, std::string &dialect){      // the optional last argument
++  dialect.clear(); if( v.size() == fixed ){ return true; } if( v.size() != fixed + 1 ){ return false; } return str_arg(v[fixed], dialect);
++}
++static operand_t fn_regex_replace(const std::vector<operand_t> &v){
++  std::string s, pat, fmt, dialect; if( v.size() < 3 || !str_arg(v[0], s) || !str_arg(v[1], pat) || !str_arg(v[2], fmt) || !split_dialect(v, 3, dialect) ){ return operand_t(nullptr); }
++  try{
++    const qtl::nfa &n = engine_nfa(pat, dialect); std::string out; std::size_t pos = 0; std::vector<std::pair<long,long>> sp;
++    while( pos <= s.size() && engine_find(n, s, pos, sp) ){
++      out += s.substr(pos, (std::size_t)sp[0].first - pos);
++      for( std::size_t i = 0; i < fmt.size(); ++i ){                                                          // expand the format
++        if( fmt[i] == '$' && i + 1 < fmt.size() ){
++          const char c = fmt[i+1];
++          if( c == '$' ){ out += '$'; ++i; }
++          else if( c == '&' ){ out += s.substr((std::size_t)sp[0].first, (std::size_t)(sp[0].second - sp[0].first)); ++i; }
++          else if( c >= '1' && c <= '9' ){ const std::size_t g = (std::size_t)(c - '0'); if( g < sp.size() && sp[g].first >= 0 ){ out += s.substr((std::size_t)sp[g].first, (std::size_t)(sp[g].second - sp[g].first)); } ++i; }
++          else{ out += '$'; }
++        }else{ out += fmt[i]; }
++      }
++      if( sp[0].second == sp[0].first ){ if( (std::size_t)sp[0].second < s.size() ){ out += s[(std::size_t)sp[0].second]; } pos = (std::size_t)sp[0].second + 1; }       // an empty match: step over one byte
++      else{ pos = (std::size_t)sp[0].second; }
++    }
++    if( pos <= s.size() ){ out += s.substr(pos); }
++    return string_operand(out);
++  }catch( ... ){ return operand_t(nullptr); }
++}
++static operand_t fn_regex_all(const std::vector<operand_t> &v){
++  std::string s, pat, dialect; long long g = 0; if( v.size() < 3 || !str_arg(v[0], s) || !str_arg(v[1], pat) || !whole_number(v[2], 0, g) || !split_dialect(v, 3, dialect) ){ return operand_t(nullptr); }
++  try{
++    const qtl::nfa &n = engine_nfa(pat, dialect); std::vector<std::string> out; std::size_t pos = 0; std::vector<std::pair<long,long>> sp;
++    while( pos <= s.size() && engine_find(n, s, pos, sp) ){
++      if( (std::size_t)g >= sp.size() ){ return operand_t(nullptr); }
++      if( sp[(std::size_t)g].first >= 0 ){ out.push_back(s.substr((std::size_t)sp[(std::size_t)g].first, (std::size_t)(sp[(std::size_t)g].second - sp[(std::size_t)g].first))); } else{ out.push_back(std::string()); }
++      pos = sp[0].second == sp[0].first ? (std::size_t)sp[0].second + 1 : (std::size_t)sp[0].second;
++    }
++    return make_pack_of(out);
++  }catch( ... ){ return operand_t(nullptr); }
++}
+ inline static const std::map<std::string,functab_entry>functab={
+        {"ABS",{[](const std::vector<operand_t> &v){
+           if( v.size()==0 ){
+@@ -629,6 +830,23 @@
+        // about 1e308 is the overflow code). Unknown when an argument is not a single number, and for a negative base with an
+        // exponent that is not a whole number (the result is not real). 0^0 is 1; 0 to a negative power is the projective
+        // infinity (as 1/0 is). Not range_exact: the function is not monotone in either argument over all of its domain.
++       {"LEFT",{[](const std::vector<operand_t> &v)->operand_t{ return left_substr(true,v); }, /*pure=*/true, /*range_exact=*/true}},
++       {"SUBSTR",{[](const std::vector<operand_t> &v)->operand_t{ return left_substr(false,v); }, /*pure=*/true, /*range_exact=*/true}},
++       {"CHARS",{[](const std::vector<operand_t> &v)->operand_t{ return fn_generator(0,v); }, /*pure=*/true}},
++       {"POSCHARS",{[](const std::vector<operand_t> &v)->operand_t{ return fn_generator(1,v); }, /*pure=*/true}},
++       {"NGRAMS",{[](const std::vector<operand_t> &v)->operand_t{ return fn_generator(2,v); }, /*pure=*/true}},
++       {"COMBOS",{[](const std::vector<operand_t> &v)->operand_t{ return fn_generator(3,v); }, /*pure=*/true}},
++       {"BLANKS",{[](const std::vector<operand_t> &v)->operand_t{ return fn_generator(4,v); }, /*pure=*/true}},
++       {"REGEX_REPLACE",{[](const std::vector<operand_t> &v)->operand_t{ return fn_regex_replace(v); }, /*pure=*/true}},
++       {"REGEX_ALL",{[](const std::vector<operand_t> &v)->operand_t{ return fn_regex_all(v); }, /*pure=*/true}},
++       {"TRANSLATE",{[](const std::vector<operand_t> &v)->operand_t{ return fn_translate(v); }, /*pure=*/true}},
++       {"REPLACE",{[](const std::vector<operand_t> &v)->operand_t{ return fn_replace(v); }, /*pure=*/true}},
++       {"SORTCHARS",{[](const std::vector<operand_t> &v)->operand_t{ return fn_unary_string(0,v); }, /*pure=*/true}},
++       {"UNIQ",{[](const std::vector<operand_t> &v)->operand_t{ return fn_unary_string(1,v); }, /*pure=*/true}},
++       {"REVERSE",{[](const std::vector<operand_t> &v)->operand_t{ return fn_unary_string(2,v); }, /*pure=*/true}},
++       {"LENGTH",{[](const std::vector<operand_t> &v)->operand_t{ return fn_unary_string(3,v); }, /*pure=*/true}},
++       {"CONCAT",{[](const std::vector<operand_t> &v)->operand_t{ return fn_concat_all(v); }, /*pure=*/true}},
++       {"RIGHT",{[](const std::vector<operand_t> &v)->operand_t{ return fn_right(v); }, /*pure=*/true}},
+        {"POWER",{[](const std::vector<operand_t> &v)->operand_t{
+           if( v.size()!=2 || !v[0].is_point() || !v[1].is_point() ){ return operand_t(nullptr); }
+           const lex::number na=(lex::number)v[0].l().value(), nb=(lex::number)v[1].l().value();
