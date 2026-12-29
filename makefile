@@ -160,6 +160,9 @@ build/soak: tools/soak/soak.cpp $(wildcard qtl/*.h)
 soak: build/soak
 	set -o pipefail; build/soak 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
 	set -o pipefail; build/soak --mixed 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
+	# a seed that has caught the failure the guard of range arithmetic prevents (DESIGN_NOTES section 65; most seeds do not: about one in 150), run with the guard on, then OFF as a control that must fail
+	set -o pipefail; build/soak --mixed 144 1 100 2>&1 | grep -a '^SOAK\|^soak: [0-9]\|^    '
+	SOAK_NO_GUARD=1 build/soak --mixed 144 1 100 > /dev/null 2>&1; test $$? -eq 1 && echo "soak: control OK: with the guard of range arithmetic OFF, the mixed soak fails on seed 144, as it must" || { echo "soak: CONTROL FAILED: the mixed soak did not fail with the guard off"; exit 1; }
 
 # harden: the store test and a short soak under AddressSanitizer + UBSan with the standard library's
 # checking on (bad iterators, out-of-range access, and a comparator that is not a strict weak ordering).
