@@ -348,6 +348,11 @@ namespace qtl{
     return basic_boundary<S>(v,-l);
   }
 #endif
+  // Arithmetic on a RANGE whose end is not a PLAIN number (lex::is_plain_number) answers the universal interval. Byte order is numeric order only among plain numbers, and the decoder reads any
+  // other bytes as some number (not a monotone one: `a` + 0 is `b`, `abc` + 0 is `aad`; and a few canonical strings convert to a double that disagrees with their byte order), so the range's image says nothing about the
+  // plain numbers inside it. Rows are points and are not
+  // affected. False only for the control in store.h section 45g.
+  inline bool use_canonical_range_guard=true;
   template<typename S=lex::number, typename L=sign, lim i=infi>
    basic_boundary<S,L,i> operator/(double a,const basic_boundary<S,L,i> &b){
      /**/NOTRACE( std::cout << __PRETTY_FUNCTION__ << "(" << a << ", " << b << ")" << std::endl; )
@@ -408,6 +413,12 @@ namespace qtl{
     // wrapped round to x<0 || x>=3 (store.h section 50). Arithmetic on such a range is
     // answered with the universal interval, which contains every possible result.
     bool unbounded()const{ return l().value().empty() || u().value().empty(); }
+    // a range (not a point, not unbounded) with an end that is not a plain number; see use_canonical_range_guard. Negation keeps an end's status (is_canonical_number reads a
+    // negative number through its positive form), so the guard in operator+ also covers operator-, and checking -r gives the same answer as checking r (store.h section 45f).
+    bool noncanonical_range()const{
+      if( !qtl::use_canonical_range_guard || unbounded() || is_point() ){ return false; }
+      return !lex::is_plain_number((lex::number)l().value()) || !lex::is_plain_number((lex::number)u().value());
+    }
     // The projective infinity as a value: the point whose value is the pole. (The universal
     // interval is the pole with both ends equal; the point differs in the end's sign.)
     // The projective infinity, as the result of arithmetic (1/0, inf*2). Its value is the empty
@@ -746,7 +757,7 @@ namespace qtl{
    basic_interval operator+(const basic_interval &b)const{
     NOTRACE( std::cout << __PRETTY_FUNCTION__ << "(" << *this << ", " << r << ")" << std::endl; )      
     { basic_interval sp; if( special_add(b,sp) ){ return sp; } }
-    if( unbounded() || b.unbounded() ){ return basic_interval(); }
+    if( unbounded() || b.unbounded() || noncanonical_range() || b.noncanonical_range() ){ return basic_interval(); }
     if( !bipole() && !b.bipole() ){
 	basic_interval ret={b_<supre>(l()+b.l()),
                           b_<infi> (u()+b.u())};
@@ -867,7 +878,7 @@ bool contains0()const{
    basic_interval operator o(const basic_interval &B)const{ \
      NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << *this << ", " << B << ")" << '\n'; ) \
      { basic_interval sp_; if( special(B,sp_) ){ return sp_; } } \
-     if( unbounded() || B.unbounded() ){ return basic_interval(); } \
+     if( unbounded() || B.unbounded() || noncanonical_range() || B.noncanonical_range() ){ return basic_interval(); } \
      d0; \
      if( a.bipole() || B.bipole() d1 ){				     \
        NOTRACE( std::cerr << ((sign)a.u()) << "<" << (sign)a.l() << " && " << (sign)b.u() << "<" <<  (sign)b.l() << '\n'; ) \

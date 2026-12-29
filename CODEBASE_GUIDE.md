@@ -372,7 +372,7 @@ reach the same row by more than one path.
 
 `search_vertex(lattice, path, expr, range_form)` walks the lattice. `re = e.range_form()` replaces every part
 that must not be judged over a range by unknown (only comparisons and MATCH may reject a range; `&&`, `||`
-and `~` pass verdicts through; arithmetic and functions are opaque), and a child is skipped when
+and `~` pass verdicts through; arithmetic and functions are opaque as verdicts, but `+ - *` over columns and constants are allowed as OPERANDS of a comparison: DESIGN_NOTES section 65), and a child is skipped when
 `re.admits(child path)` is F. At a leaf it computes a verdict over the leaf's path *narrowed by the values
 the leaf holds* (`narrowed_by_data`, using the block's per-column ranges):
 - **F** — the leaf cannot contain a match: it is not read (`leaves_skipped`).
