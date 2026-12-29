@@ -392,6 +392,8 @@ the leaf holds* (`narrowed_by_data`, using the block's per-column ranges):
 bytes, copies nothing, and checks `block::generation()` after every row it hands out, throwing
 `std::runtime_error` if the store was modified while the query was reading it. Do not insert or delete
 inside a loop over a query's results; collect first (as SQL `DELETE` does).
+A point bound on column 0 that matches at most `leaf_seek_max_run` (16) rows is SOUGHT (`use_leaf_seek`): binary search in the sorted part, the unsorted tail read whole, and no failures sampled, so a
+lookup by id does not split the leaf at the id (ascending ids used to build a chain one vertex per lookup). Ranges and wide points are read whole because their failures teach the splits (§54, §55): DESIGN_NOTES §66.
 
 `split_leaf` is *choose, then apply*: `for_each_split_candidate` / `choose_split` pick a column and boundary
 from the query's hints and the samples (nothing is changed); `split_at_path(lattice, path, column,

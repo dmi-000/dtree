@@ -63,6 +63,11 @@ struct traversal_stats {
   // leaves not read at all because the predicate cannot be T over the values the leaf holds
   inline static unsigned long leaves_skipped = 0;
   inline static unsigned long rows_accepted = 0;
+  // leaves of which only a run of the sorted part was read, found by binary search on a bound on column 0 in the predicate (search_leaf, tree.h use_leaf_seek); the rows of the sorted
+  // part that were not read (neither evaluated nor counted in leaf_rows_evaluated); and the rows of the unsorted tail, which are always read.
+  inline static unsigned long leaves_sought = 0;
+  inline static unsigned long leaf_rows_skipped = 0;
+  inline static unsigned long leaf_tail_rows_read = 0;
   // COUNT: leaves counted without reading their rows (store::count_sink), and the rows counted so
   inline static unsigned long leaves_counted = 0;
   inline static unsigned long rows_counted = 0;
@@ -76,12 +81,16 @@ struct traversal_stats {
     vertices_pruned = 0;
     leaf_rows_evaluated = 0;
     rows_yielded = 0;
+    leaves_sought = 0;
+    leaf_rows_skipped = 0;
+    leaf_tail_rows_read = 0;
   }
   static void print(std::ostream &os = std::cerr){
     os << "traversal_stats{vertices_visited=" << vertices_visited
        << ", vertices_pruned=" << vertices_pruned
        << ", leaf_rows_evaluated=" << leaf_rows_evaluated
        << ", rows_yielded=" << rows_yielded
+       << ", leaves_sought=" << leaves_sought << ", leaf_rows_skipped=" << leaf_rows_skipped << ", leaf_tail_rows_read=" << leaf_tail_rows_read
        << ", leaves_accepted=" << leaves_accepted << ", rows_accepted=" << rows_accepted << "}\n";
   }
 };
@@ -2362,22 +2371,48 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       const block &blk = v->leaf();
       const auto gen = blk.generation();
       sample<row> pass, fail;
-      for( auto it = blk.begin(), last = blk.end(); it != last; ){
-	row i = (*it).expand();
-	TRACE(std::cerr << "i = " << i << "\n"; );
-	//	TRACE(std::cerr << "path(),i) = " << (path(),i) << "\n"; );
-	++traversal_stats::leaf_rows_evaluated;
-	if( (path(),i).satisfies(e) == kleen::T ){
-	  ++traversal_stats::rows_yielded;
-	  pass.push_back(i);
-	  TRACE( std::cerr<< "co_yield i\n"; )
-	  co_yield i;
-	  if( blk.generation()!=gen ){ throw std::runtime_error("dtree: the store was modified while a query was reading it"); }
-	}else{
-	  fail.push_back(i);
-	  TRACE(std::cerr << "fail(" << i << ")" << '\n';)
+      // A leaf sorted on column 0 (its first sorted_rows() rows) need only be read where a bound on column 0 in the predicate can match: the run of the sorted part between lower(lo) and upper(hi), found by
+      // binary search, and the unsorted tail, which is read whole. The rows skipped cannot satisfy the predicate, so they are neither evaluated nor sampled (a leaf then rarely has enough failures to
+      // split: a point lookup no longer splits the lattice at every id).
+      std::size_t run_lo = 0, run_hi = blk.size(), tail_from = blk.size();
+      bool sought = false;
+      if( qtl::use_leaf_seek && e.has_value() && blk.sorted_rows() > 0 ){
+        const auto bd = e.value().column0_bounds();
+        // Only a POINT bound (lo == hi) is sought. A range must still be read whole: its failures are what split the leaf at the range's ends (section 54: a leaf inside the range is
+        // accepted whole only once those splits exist), and a range query does not build a chain, since its splits are two per query, not one per id.
+        if( bd.lo && bd.hi && *bd.lo == *bd.hi ){
+          const std::size_t lo = blk.lower(std::string_view(*bd.lo)), hi = std::max(lo, blk.upper(std::string_view(*bd.hi)));
+          // A point that matches many rows (a prefix such as one value of column 0 among forty) must still be read whole: its failures are what teach the index to split on that
+          // column (section 55). Only a point that matches a handful of rows (an id) is sought. The limit is a judgement, not a measurement: a key with a few more duplicates than
+          // this, looked up in key order, would still build the chain.
+          if( hi - lo <= qtl::leaf_seek_max_run ){
+            run_lo = lo; run_hi = hi; tail_from = blk.sorted_rows(); sought = true;
+            ++traversal_stats::leaves_sought;
+            traversal_stats::leaf_rows_skipped += blk.sorted_rows() - (hi - lo);
+            traversal_stats::leaf_tail_rows_read += blk.size() - blk.sorted_rows();
+          }
         }
-	++it;
+      }
+      const std::pair<std::size_t,std::size_t> ranges[2] = { {run_lo, run_hi}, {tail_from, blk.size()} };
+      for( int rg = 0; rg < 2; ++rg ){
+	const std::size_t from = ranges[rg].first, to = ranges[rg].second;
+	if( to <= from ){ continue; }
+	auto it = blk.cursor_at(from);
+	for( std::size_t idx = from; idx < to; ++idx, ++it ){
+	  row i = (*it).expand();
+	  TRACE(std::cerr << "i = " << i << "\n"; );
+	  ++traversal_stats::leaf_rows_evaluated;
+	  if( (path(),i).satisfies(e) == kleen::T ){
+	    ++traversal_stats::rows_yielded;
+	    pass.push_back(i);
+	    TRACE( std::cerr<< "co_yield i\n"; )
+	    co_yield i;
+	    if( blk.generation()!=gen ){ throw std::runtime_error("dtree: the store was modified while a query was reading it"); }
+	  }else{
+	    if( !(rg == 1 && sought) ){ fail.push_back(i); } // tail failures say nothing about where the sorted part should split
+	    TRACE(std::cerr << "fail(" << i << ")" << '\n';)
+	  }
+	}
       }
       // Phase2 C2b.2b: on leaf exhaustion, teach the store where to split
       // (mirrors upstream operator++'s trigger, upstream:2185-2189) -- fires
@@ -4235,6 +4270,76 @@ using namespace lex::literals;
       assert(last_eval[1][6] <= last_eval[0][6]);   // the control (it shares the others' splits) reads no more rows
       qtl::store::root.clear();
       std::cerr << "§45g sampled split candidates PASSED\n";
+    }
+
+    // §45h a leaf sorted on column 0 is searched by binary search where the predicate bounds column 0 (use_leaf_seek). Before, every point lookup read the whole leaf and split it at the id;
+    // looking up ids in ascending (or descending) order built a chain one vertex deep per lookup, and a later lookup walked all of it. Answers must not change (point, range, OR, != and a
+    // predicate with no bound on column 0, against a model, on a merged store and on one with an unsorted tail); what changes is rows read and vertices made. Control: the same lookups with
+    // the switch off must make far more vertices and read more rows (a test the switch cannot fail would prove nothing).
+    {
+      using qtl::op;
+      std::mt19937_64 g(53);
+      const int N = 6000;
+      auto c0 = qtl::expr(op::column, std::string("0"));
+      auto lit = [](const auto &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+      auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+      std::vector<qtl::row> rows;
+      for( int i=0; i<N; ++i ){ rows.push_back(qtl::row{lex::scalar(lex::number((double)i)), lex::scalar(lex::number((double)(i*7%1013)))}); }
+      auto adm = [](const qtl::expr &e, const qtl::row &r){
+        std::vector<qtl::interval> ivv; for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+        return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e).admits(qtl::intvec<lex::scalar>(ivv));
+      };
+      auto want_of = [&](const qtl::expr &e){ std::set<qtl::row> w; for( auto const &r : rows ){ if( adm(e, r) == qtl::kleen::T ){ w.insert(r); } } return w; };
+      std::vector<std::pair<std::string,qtl::expr>> forms;
+      auto eq = [&](double v){ return bin(op::equal_to, c0, lit(v)); };
+      forms.push_back({"id = 17", eq(17.0)});
+      forms.push_back({"id = 5999", eq(5999.0)});
+      forms.push_back({"id = 6000 (absent)", eq(6000.0)});
+      forms.push_back({"id = -1 (absent)", eq(-1.0)});
+      forms.push_back({"id >= 100 and id < 130", bin(op::logical_and, bin(op::greater_equal, c0, lit(100.0)), bin(op::less, c0, lit(130.0)))});
+      forms.push_back({"id = 3 or id = 4000", bin(op::logical_or, eq(3.0), eq(4000.0))});
+      forms.push_back({"id != 17", bin(op::not_equal_to, c0, lit(17.0))});
+      forms.push_back({"id = 17 or col1 = 5 (no bound on id)", bin(op::logical_or, eq(17.0), bin(op::equal_to, qtl::expr(op::column, std::string("1")), lit(5.0)))});
+      forms.push_back({"id = 17 and col1 = 119", bin(op::logical_and, eq(17.0), bin(op::equal_to, qtl::expr(op::column, std::string("1")), lit(119.0)))});
+      int f45h = 0; unsigned long verts[2][3] = {{0,0,0},{0,0,0}}, evals[2][3] = {{0,0,0},{0,0,0}}, sought_on = 0;
+      for( int merged=0; merged<2; ++merged ){
+        for( int on=0; on<2; ++on ){
+          qtl::use_leaf_seek = on!=0;
+          qtl::store::root.clear();
+          qtl::test epl;
+          for( auto const &r : rows ){ epl[qtl::row()] = r; }
+          if( merged ){ for( auto &kv : *qtl::store::root.m ){ if( kv.second && kv.second->is_leaf() ){ kv.second->leaf().merge(); } } }
+          for( std::size_t k=0; k<forms.size(); ++k ){   // the forms first, on the unsplit leaf
+            const auto want = want_of(forms[k].second);
+            std::set<qtl::row> got; for( auto r : epl.s[forms[k].second] ){ got.insert(r); }
+            if( got != want ){ ++f45h; std::cerr << "§45h FAIL merged " << merged << " seek " << on << " " << forms[k].first << ": want " << want.size() << " rows, got " << got.size() << "\n"; }
+          }
+          for( int order=0; order<3; ++order ){          // ascending, descending, random point lookups
+            std::vector<int> ids; for( int k=0; k<300; ++k ){ ids.push_back(10 + k*19); }
+            if( order==1 ){ std::reverse(ids.begin(), ids.end()); } else if( order==2 ){ std::shuffle(ids.begin(), ids.end(), g); }
+            qtl::traversal_stats::reset();
+            for( int id : ids ){
+              std::set<qtl::row> got; for( auto r : epl.s[eq((double)id)] ){ got.insert(r); }
+              if( got != std::set<qtl::row>{rows[id]} ){ ++f45h; std::cerr << "§45h FAIL merged " << merged << " seek " << on << " lookup of " << id << "\n"; }
+            }
+            if( merged ){ verts[on][order] += qtl::traversal_stats::vertices_visited; evals[on][order] += qtl::traversal_stats::leaf_rows_evaluated; if( on ){ sought_on += qtl::traversal_stats::leaves_sought; } }
+          }
+          for( std::size_t k=0; k<forms.size(); ++k ){   // and again on the lattice the lookups made
+            const auto want = want_of(forms[k].second);
+            std::set<qtl::row> got; for( auto r : epl.s[forms[k].second] ){ got.insert(r); }
+            if( got != want ){ ++f45h; std::cerr << "§45h FAIL (after lookups) merged " << merged << " seek " << on << " " << forms[k].first << ": want " << want.size() << " rows, got " << got.size() << "\n"; }
+          }
+        }
+      }
+      qtl::use_leaf_seek = true;
+      std::cerr << "§45h leaf seek (merged store, 300 point lookups: ascending, descending, random): vertices visited off " << verts[0][0] << "/" << verts[0][1] << "/" << verts[0][2]
+                << " on " << verts[1][0] << "/" << verts[1][1] << "/" << verts[1][2] << "; rows evaluated off " << evals[0][0] << "/" << evals[0][1] << "/" << evals[0][2]
+                << " on " << evals[1][0] << "/" << evals[1][1] << "/" << evals[1][2] << "; leaves sought " << sought_on << "\n";
+      assert(f45h == 0);
+      assert(sought_on > 0);
+      for( int order=0; order<3; ++order ){ assert(verts[1][order] * 4 < verts[0][order] && evals[1][order] * 4 < evals[0][order]); }  // the control must be far worse
+      qtl::store::root.clear();
+      std::cerr << "§45h leaf seek PASSED\n";
     }
 
     // §48 any byte sequence: stored, queried, split on, saved and loaded
