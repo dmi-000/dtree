@@ -1627,6 +1627,32 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
         if( f(i, bnd) ){ return; }
       }
     }
+    // No hinted split. A predicate such as price*qty > 49000 gives no hint (no column <op> constant), but a column it reads may still have a pure-fail end: the rows that PASSED all lie
+    // above some value of that column, so the rows below it can be cut off, and the range form (interval arithmetic) can then reject that piece whole. The candidate boundaries are the
+    // extremes of the sampled passing rows (a sample: the extremes are inside the true spread, so the cut leaves some passing rows below it and later searches refine it); partcount picks the
+    // cut that leaves every sampled pass on one side and the most sampled fails on the other. Only for a predicate whose range form can prune at all, and never for a pinned column.
+    if( !qtl::use_sampled_split_candidates || pass.empty() || !e.value().range_prunes() ){ return; }
+    struct cand{ std::size_t gain; int col; boundary_t bnd; };
+    std::vector<cand> found;
+    for( int i : e.value().columns_used() ){
+      if( i<(int)p.size() && p[i].is_point() ){ continue; }
+      const lex::scalar *lo = nullptr, *hi = nullptr;
+      for( auto const &r : pass ){
+        if( i>=(int)r.size() ){ continue; }
+        const auto &v = r[i];
+        if( !lo || v < *lo ){ lo = &v; }
+        if( !hi || *hi < v ){ hi = &v; }
+      }
+      if( !lo ){ continue; }
+      std::set<boundary_t, qtl::boundary_order<boundary_t>> B;
+      B.insert(boundary_t(*lo, infi)); B.insert(boundary_t(*hi, supre));
+      if( auto b = partcount(i, pass, fail, B); std::get<0>(b) > 0 ){
+        auto bnd = std::get<1>(b);
+        if( boundary_divides_range(p, i, bnd) ){ found.push_back({(std::size_t)std::get<0>(b), i, bnd}); }
+      }
+    }
+    std::stable_sort(found.begin(), found.end(), [](const cand &a, const cand &b){ return a.gain > b.gain; });
+    for( auto const &c : found ){ if( f(c.col, c.bnd) ){ return; } }
   }
   // the first candidate, if there is one
   static std::optional<std::pair<int,boundary_t>> choose_split(const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const sample<row> &pass, const sample<row> &fail){
@@ -4114,7 +4140,7 @@ using namespace lex::literals;
             }
           }
         }
-        qtl::use_arithmetic_ranges = false; qtl::use_canonical_range_guard = true;
+        qtl::use_arithmetic_ranges = true; qtl::use_canonical_range_guard = true;                // the defaults (tree.h, interval.h)
         if( cerr_was ){ std::cerr.rdbuf(cerr_was); std::string ln; unsigned long noise = 0; while( std::getline(captured, ln) ){ if( ln=="overflow" || ln.rfind("overflow ",0)==0 || ln.rfind("underflow",0)==0 ){ ++noise; } else{ std::cerr << ln << "\n"; } } std::cerr << "§45f phase " << phase << ": " << noise << " decoder overflow/underflow reports on junk values (not shown)\n"; }
         if( phase==2 ){ control_failures = f45f; } else{ assert(f45f == 0); }
       }
@@ -4147,6 +4173,68 @@ using namespace lex::literals;
       assert(eval_on < eval_off);         // and the range answer is used: fewer rows are evaluated with the switch on (vertices pruned is not the measure: one rejection higher up replaces several)
       assert(control_failures > 0);       // the comparison can see the failure the guard prevents
       std::cerr << "§45f arithmetic over ranges PASSED (numbers: exact; numbers with strings and junk: exact on the canonical rows; without the guard: " << control_failures << " disagreements)\n";
+    }
+
+    // §45g a predicate over TWO columns with no `column <op> constant` in it (price*qty > 40000) gives hints() nothing, so the store never split on either column and a search
+    // read every row each time, although the range form (45f) can reject a leaf once it holds only small prices. use_sampled_split_candidates: with no hinted split, cut a column the
+    // predicate reads at the nearest value the sampled passing rows reach (store.h for_each_split_candidate). A split anywhere is correct, so answers must not change; what must change
+    // is that rows evaluated fall. Each switch state runs on its own fresh store (numbers only). Controls: a predicate whose passes lie at BOTH ends of the column (it has no pure-fail end of its
+    // own, but it shares the store with the others, whose splits it benefits from, so only its ANSWERS are judged); a predicate whose passes are scattered (price*qty = 4000: only the tails
+    // can be trimmed, so a partial gain). The sixth pass is the one measured: the lattice is refined by each search of a leaf, so the first passes read almost everything.
+    {
+      using qtl::op;
+      std::mt19937_64 g(47);
+      std::vector<std::pair<double,double>> data;
+      for( int i=0; i<3000; ++i ){ data.push_back({(double)(1+g()%500), (double)(1+g()%100)}); }
+      auto c0 = qtl::expr(op::column, std::string("0")), c1 = qtl::expr(op::column, std::string("1"));
+      auto lit = [](const auto &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+      auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+      std::vector<std::pair<std::string,qtl::expr>> preds;
+      auto add = [&](const char *name, const qtl::expr &e){ preds.push_back({name, e}); };
+      add("price*qty > 40000",     bin(op::greater, bin(op::multiplies, c0, c1), lit(40000.0)));
+      add("price+qty > 560",       bin(op::greater, bin(op::plus, c0, c1), lit(560.0)));
+      add("price-qty > 400",       bin(op::greater, bin(op::minus, c0, c1), lit(400.0)));
+      add("price*qty < 400",       bin(op::less, bin(op::multiplies, c0, c1), lit(400.0)));
+      add("two forms and-ed",      bin(op::logical_and, bin(op::greater, bin(op::multiplies, c0, c1), lit(30000.0)), bin(op::less, bin(op::plus, c0, c1), lit(570.0))));
+      add("price*qty = 4000 (scattered)", bin(op::equal_to, bin(op::multiplies, c0, c1), lit(4000.0)));
+      auto d250 = bin(op::minus, c0, lit(250.0));
+      add("(price-250)^2 > 40000 (both ends: control)", bin(op::greater, bin(op::multiplies, d250, d250), lit(40000.0)));
+      auto adm = [](const qtl::expr &e, const qtl::row &r){
+        std::vector<qtl::interval> ivv; for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+        return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e).admits(qtl::intvec<lex::scalar>(ivv));
+      };
+      std::vector<qtl::row> rows;
+      for( std::size_t i=0; i<data.size(); ++i ){ rows.push_back(qtl::row{lex::string(qtl::interval(data[i].first).l().value().raw()), lex::string(qtl::interval(data[i].second).l().value().raw()), lex::scalar(lex::number((double)i))}); }
+      std::vector<std::set<qtl::row>> want(preds.size());
+      for( std::size_t k=0; k<preds.size(); ++k ){ for( auto const &r : rows ){ if( adm(preds[k].second, r) == qtl::kleen::T ){ want[k].insert(r); } } }
+      int f45g = 0; std::vector<unsigned long> last_eval[2]; unsigned long verts[2] = {0, 0};
+      for( int on=0; on<2; ++on ){
+        qtl::store::root.clear();
+        qtl::test epl;
+        for( auto const &r : rows ){ epl[qtl::row()] = r; }
+        qtl::use_sampled_split_candidates = on!=0;
+        last_eval[on].assign(preds.size(), 0);
+        for( int pass=0; pass<6; ++pass ){
+          for( std::size_t k=0; k<preds.size(); ++k ){
+            std::set<qtl::row> got;
+            qtl::traversal_stats::reset();
+            for( auto r : epl.s[preds[k].second] ){ got.insert(r); }
+            if( pass==5 ){ last_eval[on][k] = qtl::traversal_stats::leaf_rows_evaluated; verts[on] += qtl::traversal_stats::vertices_visited; }
+            if( got != want[k] ){ ++f45g; std::cerr << "§45g FAIL switch " << on << " pass " << pass << " " << preds[k].first << ": want " << want[k].size() << " rows, got " << got.size() << "\n"; }
+          }
+        }
+      }
+      qtl::use_sampled_split_candidates = true;
+      unsigned long mono_off = 0, mono_on = 0;
+      for( std::size_t k=0; k<5; ++k ){ mono_off += last_eval[0][k]; mono_on += last_eval[1][k]; }
+      std::cerr << "§45g sampled split candidates: rows evaluated in the sixth pass, off -> on:";
+      for( std::size_t k=0; k<preds.size(); ++k ){ std::cerr << " [" << preds[k].first << "] " << last_eval[0][k] << " -> " << last_eval[1][k]; }
+      std::cerr << "; vertices visited (all seven) " << verts[0] << " -> " << verts[1] << "\n";
+      assert(f45g == 0);
+      assert(mono_on * 4 < mono_off);          // the five monotone predicates read a quarter or less of the rows
+      assert(last_eval[1][6] <= last_eval[0][6]);   // the control (it shares the others' splits) reads no more rows
+      qtl::store::root.clear();
+      std::cerr << "§45g sampled split candidates PASSED\n";
     }
 
     // §48 any byte sequence: stored, queried, split on, saved and loaded
