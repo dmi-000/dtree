@@ -1072,6 +1072,22 @@ TABLE_CMP
      return std::string(std::string_view(number(v).raw()._this))==pos;
    }catch( ... ){ return false; }
  }
+ // A PLAIN number: canonical, and its bytes are what the encoder writes for the SHORTEST decimal that reads back as the same double. is_canonical_number accepts every byte string that
+ // reads back as itself, and some values have more than one such string, or are misread by the double conversion: `a98389ec` reads as 20.5154:4, converts to the double 2.05154, and
+ // sorts between 20.5154 and 20.5155. Arithmetic over a RANGE needs byte order to be value order, which holds among plain numbers. (Not plain either: a number with more digits than a
+ // double holds. Note lex::number(double) encodes the EXACT binary value, 9.8 as 9.8000000000000007..., so it is not the encoder of a typed 9.8; the shortest decimal is.)
+ inline bool is_plain_number(const number &x){
+   if( !is_canonical_number(x) ){ return false; }
+   const std::string raw(std::string_view(x.raw()._this));
+   if( raw=="\xff\xff" || raw=="\x01\x01" ){ return true; }                 // the overflow codes
+   const double d=(double)x;
+   if( !std::isfinite(d) ){ return false; }
+   char buf[64];
+   const auto r=std::to_chars(buf,buf+sizeof buf,d);
+   if( r.ec!=std::errc() ){ return false; }
+   const number again{std::string(buf,r.ptr)};
+   return std::string(std::string_view(again.raw()._this))==raw;
+ }
  enum class to_integer { floor, ceil, trunc, round };
  inline number integer_of(const number &x, to_integer how){
    if( x.is_inf() ){ return x; }

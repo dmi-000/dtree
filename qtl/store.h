@@ -4049,6 +4049,106 @@ using namespace lex::literals;
       std::cerr << "§47 filter composition test PASSED\n";
     }
 
+    // §45f (placed before §48, which clears the store itself: this block leaves a few thousand rows in view, and §45c and §45d, which evaluate every row in view, take minutes with them)
+    // §45f + - * over columns and constants are answered over a leaf's range by interval arithmetic (use_arithmetic_ranges; until 2026-12-29 they were opaque, so
+    // `col*2+1 > 995` pruned nothing though `col > 497` did). SPECIFICATION: arithmetic is defined on PLAIN numbers (lex::is_plain_number: the bytes the encoder writes for the value). On any other bytes (a string, junk, or bytes the double conversion misreads) the result is
+    // unspecified: such a row may or may not match a predicate that does arithmetic on it, and a search is free to treat it either way (the decoder reads any bytes as some
+    // number, and not a monotone one: `a`+0 is `b`, `abc`+0 is `aad`). What IS guaranteed is the answer for every row whose value is a plain number, whatever else the leaf
+    // holds; for that, range arithmetic answers "universal" when an end of the range is not plain (interval.h, use_canonical_range_guard), since byte order is numeric order only
+    // among plain numbers. Three phases, each with the switch on and off against the model that evaluates every row: (0) numbers only, exact; (1) numbers with strings and junk bytes
+    // in the same column, compared on the canonical rows only; (2) the same with the guard OFF, a control that must disagree somewhere (it did: rows were lost and rows were added).
+    // The hint for an affine comparison is checked directly (the cut is at (k - b)/a and flips when a < 0).
+    {
+      using qtl::op;
+      std::vector<std::string> junk{"a","abc","x","zz","~","","\x01x","\x81","\x82\x01","\xff","\xfe\xfe","\x03\xad\xfe\xfe\xfc\xff","\x7f"};
+      { std::mt19937_64 gj(46); for( int i=0; i<60; ++i ){ std::string t(1+gj()%5,'\0'); for( char &c : t ){ c=(char)(1+gj()%255); } junk.push_back(t); } }
+      unsigned long wanted = 0, eval_on = 0, eval_off = 0, pruned_on = 0, pruned_off = 0; int control_failures = 0;
+      for( int phase=0; phase<3; ++phase ){
+        qtl::store::root.clear();                      // the earlier sections' strings and junk bytes would be evaluated too (the number decoder reports "overflow" for each)
+        qtl::test epl;
+        std::mt19937_64 g(45);
+        std::vector<double> nums;
+        for( int k=-120; k<=120; ++k ){ nums.push_back(k/8.0); }                                  // the grid: exact ties with the constants below
+        for( int i=0; i<2000; ++i ){ nums.push_back(((double)(g()%60000)-30000)/1000.0); }          // enough rows to split, between the grid points
+        for( double d : {-1e6,-123456.5,123456.5,1e6,1e30,-1e30,1e-30,-1e-30,0.0} ){ nums.push_back(d); }
+        long id = 0;
+        for( double d : nums ){ epl[qtl::row()] = qtl::row{lex::string(qtl::interval(d).l().value().raw()), lex::scalar(lex::number((double)id++))}; }
+        if( phase>0 ){ for( auto const &t : junk ){ epl[qtl::row()] = qtl::row{lex::string(t), lex::scalar(lex::number((double)id++))}; } }
+        auto c0 = qtl::expr(op::column, std::string("0"));
+        auto lit = [](const auto &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+        auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+        auto fn  = [](const char *n, const qtl::expr &a){ return qtl::expr(qtl::operation(op::function, std::string(n)), {a}); };
+        auto lin = [&](double a, double b){ return bin(op::plus, bin(op::multiplies, c0, lit(a)), lit(b)); };       // col*a + b
+        std::vector<qtl::expr> preds;
+        for( double d : {0.0,1.0,-1.0,5.0,995.0,1e6,-3.5,1e30,12.5,-12.5} ){
+          preds.push_back(bin(op::greater, lin(2.0,1.0), lit(d)));                 // the motivating form: col*2+1 > 995
+          preds.push_back(bin(op::less_equal, lin(-2.0,0.0), lit(d)));             // a negative coefficient flips the cut
+          preds.push_back(bin(op::less, bin(op::plus, c0, lit(d)), lit(0.5)));      // col + d < 0.5
+          preds.push_back(bin(op::greater_equal, bin(op::minus, lit(d), c0), lit(2.0)));   // d - col >= 2
+          preds.push_back(bin(op::equal_to, bin(op::multiplies, bin(op::plus, c0, lit(1.0)), lit(3.0)), lit(d)));   // (col+1)*3 = d
+          preds.push_back(bin(op::less, bin(op::multiplies, c0, c0), lit(d)));      // col*col < d: not affine, still a sound superset
+        }
+        preds.push_back(bin(op::logical_and, bin(op::greater, lin(2.0,1.0), lit(-5.0)), bin(op::less, lin(3.0,-1.0), lit(8.0))));
+        preds.push_back(bin(op::logical_or, bin(op::less, lin(2.0,1.0), lit(-5.0)), bin(op::greater, lin(2.0,1.0), lit(5.0))));
+        preds.push_back(bin(op::less, bin(op::plus, fn("FLOOR", c0), lit(1.0)), lit(3.0)));                          // arithmetic of a range-exact call
+        auto adm = [](const qtl::expr &e, const qtl::row &r){
+          std::vector<qtl::interval> ivv;
+          for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+          return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e).admits(qtl::intvec<lex::scalar>(ivv));
+        };
+        auto canonical_row = [](const qtl::row &r){ return lex::is_plain_number((lex::number)(*r.begin())); };
+        qtl::use_canonical_range_guard = phase!=2;
+        std::stringstream captured; std::streambuf *cerr_was = phase>0 ? std::cerr.rdbuf(captured.rdbuf()) : nullptr;   // the number decoder reports "overflow" for every junk value it meets
+        int f45f = 0;
+        for( bool on : {true, false} ){
+          if( phase==2 && !on ){ continue; }
+          qtl::use_arithmetic_ranges = on;
+          for( int pass=0; pass<3; ++pass ){
+            for( auto const &e : preds ){
+              std::set<qtl::row> want, got;
+              for( auto r : epl.s[std::vector<lex::scalar>{}] ){ if( canonical_row(r) && adm(e, r) == qtl::kleen::T ){ want.insert(r); } }
+              qtl::traversal_stats::reset();
+              for( auto r : epl.s[e] ){ if( canonical_row(r) ){ got.insert(r); } }
+              if( phase==0 ){ (on ? pruned_on : pruned_off) += qtl::traversal_stats::vertices_pruned; (on ? eval_on : eval_off) += qtl::traversal_stats::leaf_rows_evaluated; if( on ){ wanted += want.size(); } }
+              if( got != want ){ ++f45f; if( phase<2 ){ std::cerr << "§45f FAIL phase " << phase << " switch " << on << " pass " << pass << " " << e.stringify() << ": want " << want.size() << " canonical rows, got " << got.size() << "\n"; } }
+            }
+          }
+        }
+        qtl::use_arithmetic_ranges = false; qtl::use_canonical_range_guard = true;
+        if( cerr_was ){ std::cerr.rdbuf(cerr_was); std::string ln; unsigned long noise = 0; while( std::getline(captured, ln) ){ if( ln=="overflow" || ln.rfind("overflow ",0)==0 || ln.rfind("underflow",0)==0 ){ ++noise; } else{ std::cerr << ln << "\n"; } } std::cerr << "§45f phase " << phase << ": " << noise << " decoder overflow/underflow reports on junk values (not shown)\n"; }
+        if( phase==2 ){ control_failures = f45f; } else{ assert(f45f == 0); }
+      }
+      { // negation keeps an end's canonical status in both directions, so the guard in operator+ also covers operator-
+        std::vector<std::string> xs = junk; for( double d : {-1e6,-5.5,-1.0,0.0,0.5,1.0,2.0,1e6,1e30,-1e30,1e-30} ){ xs.push_back(std::string(std::string_view(qtl::interval(d).l().value().raw()._this))); }
+        std::mt19937_64 gn(9); for( int i=0; i<2000; ++i ){ std::string q(1+gn()%5,'\0'); for( char &c : q ){ c=(char)(1+gn()%255); } xs.push_back(q); }
+        int fn_ = 0, seen = 0;
+        for( auto const &x : xs ){
+          const qtl::interval nx = -qtl::interval(lex::scalar(lex::string(x)));
+          if( nx.is_null() || !nx.is_point() ){ continue; }
+          ++seen; if( lex::is_plain_number(lex::number(lex::string(x))) != lex::is_plain_number((lex::number)nx.l().value()) ){ ++fn_; }
+        }
+        assert(seen > 1000 && fn_ == 0);
+      }
+      // the hint: col*2+1 > 995 cuts at 497 (above it); col*-2 > 10 is col < -5 (below -5); col + 3 = 7 cuts both sides of 4
+      {
+        int fh = 0;
+        auto c0 = qtl::expr(op::column, std::string("0"));
+        auto lit = [](const auto &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+        auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+        auto lin = [&](double a, double b){ return bin(op::plus, bin(op::multiplies, c0, lit(a)), lit(b)); };
+        auto has = [](const auto &h, double v, qtl::sign s){ auto it = h.find(0); return it != h.end() && it->second.count(qtl::boundary_t(lex::scalar{lex::number(v)}, s)) == 1; };
+        { auto h = bin(op::greater, lin(2.0,1.0), lit(995.0)).hints(); if( !has(h, 497.0, qtl::supre) ){ ++fh; std::cerr << "§45f FAIL hint of col*2+1 > 995\n"; } }
+        { auto h = bin(op::greater, lin(-2.0,0.0), lit(10.0)).hints(); if( !has(h, -5.0, qtl::infi) ){ ++fh; std::cerr << "§45f FAIL hint of col*-2 > 10 (the operator flips)\n"; } }
+        { auto h = bin(op::equal_to, bin(op::plus, c0, lit(3.0)), lit(7.0)).hints(); if( !has(h, 4.0, qtl::infi) || !has(h, 4.0, qtl::supre) ){ ++fh; std::cerr << "§45f FAIL hint of col + 3 = 7\n"; } }
+        assert(fh == 0);
+      }
+      std::cerr << "§45f measured (numbers only): " << wanted << " rows wanted; vertices pruned off " << pruned_off << " on " << pruned_on << "; leaf rows evaluated off " << eval_off << " on " << eval_on << "; control (guard off, mixed column): " << control_failures << " disagreements\n";
+      assert(wanted > 0);                 // the predicates select something
+      assert(eval_on < eval_off);         // and the range answer is used: fewer rows are evaluated with the switch on (vertices pruned is not the measure: one rejection higher up replaces several)
+      assert(control_failures > 0);       // the comparison can see the failure the guard prevents
+      std::cerr << "§45f arithmetic over ranges PASSED (numbers: exact; numbers with strings and junk: exact on the canonical rows; without the guard: " << control_failures << " disagreements)\n";
+    }
+
     // §48 any byte sequence: stored, queried, split on, saved and loaded
     {
       using std::string;

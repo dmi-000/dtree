@@ -30,6 +30,10 @@ namespace qtl{
   // the last column of OP_TABLE, see operators.h
   // switch for measuring: false makes every function call opaque to ranges and to split hints, as before store 45b
   inline bool use_function_ranges=true;
+  // Arithmetic (+ - *) over columns and constants may be answered over a leaf's range, by interval arithmetic; false keeps such a comparison unknown over a range (the behaviour
+  // before 2026-12-29). Arithmetic is defined on canonical numbers: on other bytes the result is unspecified, and a row holding them may or may not match (store.h section 45f);
+  // the answer for every canonical row is exact, because range arithmetic gives "universal" when an end of the range is not canonical (interval.h use_canonical_range_guard).
+  inline bool use_arithmetic_ranges=true;
   enum class range_capability{ prunes, transparent, opaque };
   constexpr range_capability capability(op o){
     switch( o ){
@@ -1367,6 +1371,16 @@ class optree:public BASE_T{
    }
    return true;
  }
+ // + - * of columns, constants, range-exact calls or such sums, differences and products. Interval arithmetic answers these over a range with a superset of the values
+ // (division is left out: a range holding 0 divides into two pieces; negate and pow are unproven, see operators.h).
+ static bool range_arith(const base_t &t){
+   if( !qtl::use_arithmetic_ranges || t.branches.size()!=2 ){ return false; }
+   if( t.o!=qtl::op::plus && t.o!=qtl::op::minus && t.o!=qtl::op::multiplies ){ return false; }
+   for( auto const &b:t.branches ){
+     if( !(b.o==qtl::op::column || !uses_column(b) || range_exact_call(b) || range_arith(b)) ){ return false; }
+   }
+   return true;
+ }
  static bool uses_column(const base_t &t){
    if( t.o==qtl::op::column ){ return true; }
    for( auto const &b:t.branches ){
@@ -1378,9 +1392,9 @@ class optree:public BASE_T{
    if( !uses_column(t) ){ return; } // constant: evaluate as usual
    switch( qtl::capability(t.o) ){
    case qtl::range_capability::prunes:{
-     bool plain=true; // every operand a column, a constant, or a range-exact function of those
+     bool plain=true; // every operand a column, a constant, a range-exact function of those, or + - * of such
      for( auto const &b:t.branches ){
-       plain = plain && (b.o==qtl::op::column || !uses_column(b) || range_exact_call(b));
+       plain = plain && (b.o==qtl::op::column || !uses_column(b) || range_exact_call(b) || range_arith(b));
      }
      // a MATCH pattern must be a constant
      if( t.o==qtl::op::match && uses_column(t.branches[1]) ){ plain=false; }
@@ -1401,6 +1415,38 @@ class optree:public BASE_T{
    #undef BASE_T
    using base_t::base_t;
  }; // end class optree::hints
+ // t as an affine function a*x+b of ONE column (col >= 0) or a constant (col < 0), in doubles. Used only to place split hints (a hint chooses where to split; a split anywhere is
+ // correct), so rounding cannot change an answer.
+ static bool affine_of(const base_t &t, long &col, double &a, double &b){
+   col=-1; a=0; b=0;
+   if( t.cachevalue ){
+     try{ if( !t.cachevalue->is_point() ){ return false; } const double d=(double)(lex::number)t.cachevalue->l().value(); if( !std::isfinite(d) ){ return false; } b=d; return true; }catch( ... ){ return false; }
+   }
+   switch( t.o ){
+   case qtl::op::column:{
+     if( !t.identifier || t.identifier->empty() ){ return false; }
+     for( char c : *t.identifier ){ if( c<'0' || c>'9' ){ return false; } }
+     col=(long)std::stoul(*t.identifier); a=1; return true;
+   }
+   case qtl::op::plus: case qtl::op::minus:{
+     if( t.branches.size()!=2 ){ return false; }
+     long c1,c2; double a1,b1,a2,b2;
+     if( !affine_of(t.branches[0],c1,a1,b1) || !affine_of(t.branches[1],c2,a2,b2) ){ return false; }
+     if( c1>=0 && c2>=0 && c1!=c2 ){ return false; }
+     const double s = t.o==qtl::op::plus ? 1 : -1;
+     col = c1>=0 ? c1 : c2; a=a1+s*a2; b=b1+s*b2; return true;
+   }
+   case qtl::op::multiplies:{
+     if( t.branches.size()!=2 ){ return false; }
+     long c1,c2; double a1,b1,a2,b2;
+     if( !affine_of(t.branches[0],c1,a1,b1) || !affine_of(t.branches[1],c2,a2,b2) ){ return false; }
+     if( c1>=0 && c2>=0 ){ return false; }                    // column times column: not affine
+     if( c1<0 ){ col=c2; a=b1*a2; b=b1*b2; } else{ col=c1; a=a1*b2; b=b1*b2; }
+     return true;
+   }
+   default: return false;
+   }
+ }
  hints hints()const{
    class hints ret;
    auto set=[&ret,this](sign s){
@@ -1453,9 +1499,27 @@ class optree:public BASE_T{
      }catch( ... ){ return false; }
      return true;
    };
+   // (a*x + b) <op> constant, an affine function of one column: the value that matters is x0 = (k - b)/a, so hint it (the operator flips when a < 0). Without this, price*2+1 > 995
+   // gave the splitter no cut at all, though price > 497 does.
+   auto affine_hint=[&]()->bool{
+     long c1,c2; double a1,b1,a2,b2;
+     if( !affine_of(this->branches[0],c1,a1,b1) || !affine_of(this->branches[1],c2,a2,b2) ){ return false; }
+     if( c1>=0 && c2>=0 && c1!=c2 ){ return false; }
+     const long col = c1>=0 ? c1 : c2; if( col<0 ){ return false; }
+     const double a=a1-a2, b=b1-b2;                            // a*x + b <op> 0
+     if( a==0 || !std::isfinite(a) || !std::isfinite(b) ){ return false; }
+     const double x0=-b/a; if( !std::isfinite(x0) || std::fabs(x0)>1e15 ){ return false; }
+     const lex::scalar v{lex::number(x0)};
+     const bool eq = this->o==qtl::op::equal_to || this->o==qtl::op::not_equal_to;
+     if( eq ){ ret[col].insert({v,sign(-1)}); ret[col].insert({v,sign(1)}); return true; }
+     const bool up = (this->o==qtl::op::greater || this->o==qtl::op::less_equal);       // boundary just above x0 for > and <=
+     const bool flip = a<0;
+     ret[col].insert({v, (up!=flip) ? sign(1) : sign(-1)});
+     return true;
+   };
    switch( this->o ){
    case qtl::op::equal_to: case qtl::op::not_equal_to: case qtl::op::less: case qtl::op::greater_equal:
-   case qtl::op::greater: case qtl::op::less_equal: if( this->branches.size()==2 ){ call_hint(); } break;
+   case qtl::op::greater: case qtl::op::less_equal: if( this->branches.size()==2 ){ call_hint(); affine_hint(); } break;
    default: break;
    }
    switch( this->o ){

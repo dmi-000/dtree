@@ -7,6 +7,8 @@
 //   transparent passes its children's range verdicts through (&&, ||, NOT)
 //   opaque      anything else: unknown over a range.  Interval evaluation of
 //               arithmetic and functions rejected ranges holding matching rows.
+//               (That was ranges running to infinity, fixed in interval.h. Arithmetic stays opaque as a VERDICT; as an OPERAND of a comparison,
+//               + - * over columns and constants prune: tree.h range_arith, DESIGN_NOTES section 65.)
 //               logical_not is kept opaque to be conservative; it could be transparent once
 //               §45 has a pruning case for it.
 #define multiplies_identity 1
