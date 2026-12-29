@@ -20,7 +20,10 @@ int main(int argc, char **argv){
   auto scalar_of = [&](std::size_t col, const std::string &x){ return schema[col] == 'n' ? lex::scalar(lex::number(std::stod(x))) : lex::scalar(x); };
   struct Def { std::string tag; qtl::expr e; }; std::vector<Def> defs;
   for( int a = 4; a < argc; ++a ){ std::string arg = argv[a]; const auto eq = arg.find('='); qtl::expr r; if( !parse_expr(arg.substr(eq + 1), r) ){ std::printf("BAD-DEFINITION %s\n", arg.c_str()); return 1; } defs.push_back({arg.substr(0, eq), r}); }
-  store s; store::root.clear(); const double t0 = now(); std::size_t nrows = 0, ndropped = 0;
+  store s; store::root.clear(); const double t0 = now();
+  // DESIGN_NOTES section 64: no split below this many rows (a run of row fetches by id may otherwise fragment the lattice)
+  if( const char *m = getenv("SPLIT_MIN_ROWS") ){ store::split_min_rows = std::strtoul(m, nullptr, 10); }
+  std::size_t nrows = 0, ndropped = 0;
   for( auto const &rec : recs ){
     std::vector<qtl::interval> cols; std::vector<lex::scalar> base;
     for( std::size_t c = 0; c < rec.size(); ++c ){ base.push_back(scalar_of(c, rec[c])); cols.push_back(qtl::interval(base.back())); }

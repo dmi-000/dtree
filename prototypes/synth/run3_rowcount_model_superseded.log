@@ -1,0 +1,106 @@
+table: 100,000 rows, 8 columns; 17 queries
+base store loaded in 0.22 s
+
+A. BASELINE on the store (only the base columns), answers checked against Python:
+query                                            rows  eval r1  eval r5   ms r1   ms r5  answers
+name = 'Smith'                                   8256        0        0    54.9    12.5  correct
+name > 'zy'                                         0        0        0     0.0     0.0  correct
+zip >= '941' and < '942' (prefix)                 948        0        0    40.4     0.8  correct
+LEFT(name,3) = 'Smi' (prefix fn)                 8267    63478    63478   101.5   109.3  correct
+price*2+1 > 995 (monotone)                        565   100000   100000   286.2   312.0  correct
+UPPER(name) = 'SMITH'                           11736   100000   100000   220.6   204.9  correct
+weekday(day) = 3                                14152   100000   100000   641.2   564.8  correct
+weekday(day) = 3 and cat = 'c2'                  1804    12543    12528   141.1    97.8  correct
+RIGHT(code,1) = 'X'                              4900   100000   100000   153.1   153.6  correct
+LENGTH(name) = 5                                26964   100000   100000   212.1   145.1  correct
+price*qty > 49000 (product, rare)                  29   100000   100000   213.0   211.2  correct
+price*qty = 4000 (product, equal)                  17   100000   100000   192.2   189.4  correct
+UPPER(name)='SMITH' and weekday=3                1700   100000   100000   758.4   878.5  correct
+RIGHT(code,1)='X' and cat='c2'                    579    12528    12528    38.7    33.2  correct
+LENGTH(name)=5 and cat='c2'                      3404    12528    12528    33.8    25.7  correct
+name='Smith' and cat='c2' (two bare columns)      989        3        3     1.4     1.1  correct
+price > qty (two columns; no `lhs op constant` form)  89788    99434    99434   147.1   168.9  correct
+
+A2. REWRITES BY THE SOLVER of expression queries onto bare columns, same store, same rounds (the alternative to a new column); queries it could not rewrite, with its reason:
+   not rewritten: UPPER(name) = 'SMITH'                    TRANSLATE(column(1),'a-z','A-Z'): declined (no solved form for TRANSLATE)
+   not rewritten: weekday(day) = 3                         (column(2) - 7*FLOOR(column(2)/7)): declined (no solved form for FLOOR)
+   not rewritten: weekday(day) = 3 and cat = 'c2'          (column(2) - 7*FLOOR(column(2)/7)): declined (no solved form for FLOOR)
+   not rewritten: RIGHT(code,1) = 'X'                      RIGHT(column(3),1): declined (no solved form for RIGHT)
+   not rewritten: LENGTH(name) = 5                         LENGTH(column(1)): declined (no solved form for LENGTH)
+   not rewritten: price*qty > 49000 (product, rare)        column(4)*column(5): declined (two columns)
+   not rewritten: price*qty = 4000 (product, equal)        column(4)*column(5): declined (two columns)
+   not rewritten: UPPER(name)='SMITH' and weekday=3        TRANSLATE(column(1),'a-z','A-Z'): declined (no solved form for TRANSLATE); (column(2) - 7*FLOOR(column(2)/7)): declined (no solved form for FLOOR)
+   not rewritten: RIGHT(code,1)='X' and cat='c2'           RIGHT(column(3),1): declined (no solved form for RIGHT)
+   not rewritten: LENGTH(name)=5 and cat='c2'              LENGTH(column(1)): declined (no solved form for LENGTH)
+   LEFT(name,3) = 'Smi' (prefix fn)         rewritten as: (column(1) >= 'Smi') AND (column(1) < 'Smj')
+                                            as written: eval r1 63478, r5 63478, ms r5 109.3  |  on bare columns: eval r1 0, r5 0, ms r5 14.7  correct
+   price*2+1 > 995 (monotone)               rewritten as: (column(4) > 497)
+                                            as written: eval r1 100000, r5 100000, ms r5 312.0  |  on bare columns: eval r1 0, r5 0, ms r5 1.2  correct
+
+B. CANDIDATE families mined from the queries' own expressions: 7 single, 4 composite (two equality conjuncts; two bare columns are never combined: the store's lattice splits on several columns itself)
+    single    (column(2) - 7*FLOOR(column(2)/7))
+    single    LEFT(column(1),3)
+    single    LENGTH(column(1))
+    single    RIGHT(column(3),1)
+    single    TRANSLATE(column(1),'a-z','A-Z')
+    single    column(4)*2+1
+    single    column(4)*column(5)
+    composite (column(2) - 7*FLOOR(column(2)/7)) + TRANSLATE(column(1),'a-z','A-Z')
+    composite (column(2) - 7*FLOOR(column(2)/7)) + column(7)
+    composite LENGTH(column(1)) + column(7)
+    composite RIGHT(column(3),1) + column(7)
+
+C. per query: baseline cost (max of rows evaluated and rows returned, warm; the cheaper of the query as written and its solver rewrite) against the cost of the best plan (ids returned by every lookup + rows read), with single families only and with composites too (suggest if baseline >= 4x the plan)
+   name = 'Smith'                                 no candidate family applies (bare columns only): baseline 8256
+   name > 'zy'                                    no candidate family applies (bare columns only): baseline 0
+   zip >= '941' and < '942' (prefix)              no candidate family applies (bare columns only): baseline 948
+   LEFT(name,3) = 'Smi' (prefix fn)               baseline    8267  best plan, singles only    8267  with composites    8267  -> decline
+   price*2+1 > 995 (monotone)                     baseline     565  best plan, singles only     565  with composites     565  -> decline
+   UPPER(name) = 'SMITH'                          baseline  100000  best plan, singles only   23472  with composites   23472  -> SUGGEST
+   weekday(day) = 3                               baseline  100000  best plan, singles only  100000  with composites  100000  -> decline
+   weekday(day) = 3 and cat = 'c2'                baseline   12528  best plan, singles only   12528  with composites   12528  -> decline
+   RIGHT(code,1) = 'X'                            baseline  100000  best plan, singles only    9800  with composites    9800  -> SUGGEST
+   LENGTH(name) = 5                               baseline  100000  best plan, singles only  100000  with composites  100000  -> decline
+   price*qty > 49000 (product, rare)              baseline  100000  best plan, singles only      58  with composites      58  -> SUGGEST
+   price*qty = 4000 (product, equal)              baseline  100000  best plan, singles only      34  with composites      34  -> SUGGEST
+   UPPER(name)='SMITH' and weekday=3              baseline  100000  best plan, singles only   23472  with composites    3400  -> SUGGEST
+   RIGHT(code,1)='X' and cat='c2'                 baseline   12528  best plan, singles only   12528  with composites    1158  -> SUGGEST
+   LENGTH(name)=5 and cat='c2'                    baseline   12528  best plan, singles only   12528  with composites   12528  -> decline
+   name='Smith' and cat='c2' (two bare columns)   no candidate family applies (bare columns only): baseline 989
+   price > qty (two columns; no `lhs op constant` form) UNEVALUATED: no `expression op constant` form for the miner
+
+D. CHOOSING a set under a budget of 3 index rows per table row (1 row per family); weighted saving = frequency x (baseline - plan cost)
+   saving of each family ALONE:
+         918336  TRANSLATE(column(1),'a-z','A-Z')
+         599724  column(4)*column(5)
+         386400  (column(2) - 7*FLOOR(column(2)/7)) + TRANSLATE(column(1),'a-z','A-Z')
+         270600  RIGHT(column(3),1)
+          34110  RIGHT(column(3),1) + column(7)
+              0  (column(2) - 7*FLOOR(column(2)/7))
+              0  LEFT(column(1),3)
+              0  LENGTH(column(1))
+              0  column(4)*2+1
+              0  (column(2) - 7*FLOOR(column(2)/7)) + column(7)
+              0  LENGTH(column(1)) + column(7)
+   pick 1: marginal saving    918336  TRANSLATE(column(1),'a-z','A-Z')
+   pick 2: marginal saving    599724  column(4)*column(5)
+   pick 3: marginal saving    270600  RIGHT(column(3),1)
+   total saving of the chosen set 1788660; the sum of the chosen families' stand-alone savings 1788660 (overstates when two families serve one query)
+
+E. INDEX ROWS built from the definitions: 300000 rows in 0.61 s (dropped as unknown: 0)
+query                                          predicted  actual base ms r5 index ms r5 index ms r1  plan / answers
+UPPER(name) = 'SMITH'                              23472   23472      204.9        11.0        31.6  F0  correct
+RIGHT(code,1) = 'X'                                 9800    9800      153.6         1.9        12.9  F2  correct
+price*qty > 49000 (product, rare)                     58      58      211.2         0.0        19.5  F1  correct
+price*qty = 4000 (product, equal)                     34      34      189.4         0.0        18.0  F1  correct
+UPPER(name)='SMITH' and weekday=3                  23472   23472      878.5        12.5        12.0  F0  correct
+
+F. THE SAME FAMILIES AS EXTRA COLUMNS of the table (columns 8..): loaded in 0.59 s
+query                                           eval r1  eval r5   ms r1   ms r5  base eval r5 base ms r5  answers
+UPPER(name) = 'SMITH'                                 0        0    76.8    14.8        100000      204.9  correct
+RIGHT(code,1) = 'X'                                   0        0    64.7     8.7        100000      153.6  correct
+price*qty > 49000 (product, rare)                     0        0    68.2     0.4        100000      211.2  correct
+price*qty = 4000 (product, equal)                     0        0    53.3     3.4        100000      189.4  correct
+UPPER(name)='SMITH' and weekday=3                 11736    11736    96.3    92.5        100000      878.5  correct
+
+HEADLINE: 17 queries; 16 evaluated, 1 UNEVALUATED; suggested families 3 (0 composite) serving 5 queries; declined 10; failures 0
