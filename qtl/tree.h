@@ -34,6 +34,9 @@ namespace qtl{
   // before 2026-12-29). Arithmetic is defined on canonical numbers: on other bytes the result is unspecified, and a row holding them may or may not match (store.h section 45f);
   // the answer for every canonical row is exact, because range arithmetic gives "universal" when an end of the range is not canonical (interval.h use_canonical_range_guard).
   inline bool use_arithmetic_ranges=true;
+  // A search that found no split from the expression's hints (no `column <op> constant`: price*qty > 49000) may split on a column the predicate reads, at the nearest value the SAMPLED rows that
+  // passed reach (store.h for_each_split_candidate), when the range form of the predicate can prune at all. A split anywhere is correct; false keeps only the hinted splits.
+  inline bool use_sampled_split_candidates=true;
   enum class range_capability{ prunes, transparent, opaque };
   constexpr range_capability capability(op o){
     switch( o ){
@@ -1388,17 +1391,42 @@ class optree:public BASE_T{
    }
    return false;
  }
+ // a comparison (or MATCH) whose every operand is a column, a constant, a range-exact function of those, or + - * of such: the range form keeps it
+ static bool range_plain(const base_t &t){
+   bool plain=true;
+   for( auto const &b:t.branches ){
+     plain = plain && (b.o==qtl::op::column || !uses_column(b) || range_exact_call(b) || range_arith(b));
+   }
+   // a MATCH pattern must be a constant
+   if( t.o==qtl::op::match && uses_column(t.branches[1]) ){ plain=false; }
+   return plain;
+ }
+ // whether range_form() keeps any comparison at all (false: the whole predicate is "unknown" over a range, so a split could never let a search skip anything)
+ static bool range_prunes_walk(const base_t &t){
+   if( !uses_column(t) ){ return false; }
+   switch( qtl::capability(t.o) ){
+   case qtl::range_capability::prunes: return range_plain(t);
+   case qtl::range_capability::transparent:{ for( auto const &b:t.branches ){ if( range_prunes_walk(b) ){ return true; } } return false; }
+   default: return false;
+   }
+ }
+ static void collect_columns(const base_t &t, std::set<int> &out){
+   if( t.o==qtl::op::column && t.identifier && !t.identifier->empty() ){
+     bool digits=true; for( char c : *t.identifier ){ if( c<'0' || c>'9' ){ digits=false; } }
+     if( digits ){ out.insert((int)std::stoul(*t.identifier)); }
+   }
+   for( auto const &b:t.branches ){ collect_columns(b,out); }
+ }
+ public:
+ bool range_prunes()const{ return range_prunes_walk(*this); }
+ // the columns the expression reads
+ std::set<int> columns_used()const{ std::set<int> out; collect_columns(*this,out); return out; }
+ private:
  static void to_range_form(base_t &t){
    if( !uses_column(t) ){ return; } // constant: evaluate as usual
    switch( qtl::capability(t.o) ){
    case qtl::range_capability::prunes:{
-     bool plain=true; // every operand a column, a constant, a range-exact function of those, or + - * of such
-     for( auto const &b:t.branches ){
-       plain = plain && (b.o==qtl::op::column || !uses_column(b) || range_exact_call(b) || range_arith(b));
-     }
-     // a MATCH pattern must be a constant
-     if( t.o==qtl::op::match && uses_column(t.branches[1]) ){ plain=false; }
-     if( plain ){ return; }
+     if( range_plain(t) ){ return; }
    };break;
    case qtl::range_capability::transparent:{
      for( auto &b:t.branches ){ to_range_form(b); }
