@@ -469,9 +469,10 @@ public:
       assert( _opt->data()==_this.data() );
     for( auto &c:*_opt ){
 #if 1
-      assert(c!='\0');
+      // Complementing every byte is an exact involution on ANY bytes, a NUL included (0 stays 0). It used to assert c!='\0', on the ground that a number's encoding has no NUL byte; but
+      // this is also reached for a string that is not a number (-(a string holding a NUL) from `1 - col`), where the assert aborted a debug build and a release build computed the same thing
+      // as now. Arithmetic on such bytes is unspecified (DESIGN_NOTES section 65), but it must not abort. Checked in store.h 45f (a NUL-holding string in the junk) and by the soak.
       c=0x100-c;
-      //assert(c!='\0');
 #else
 #endif
     }

@@ -49,6 +49,9 @@ Other checks, none of them part of `make check`:
 - `make soak` — random inserts, deletes (single and batch), save/reload, prefix handles and AND/OR range
   queries against a plain model, in Kleene logic; `--mixed` puts numbers and strings in one column.
   A round that makes no progress for 30 s is reported as `SOAK HANG` with its seed.
+  About a quarter of the atoms are arithmetic (`col*a + b <op> k`, `col1*col2`, `col1+col2`, `col1-col2`), computed by the model itself in doubles; a query with one is compared on the rows whose
+  operand columns hold plain numbers (arithmetic on other bytes is unspecified, DESIGN_NOTES §65). `--no-arith` restores the original query mix. `make soak` also runs the pinned seed 144 with the
+  guard of range arithmetic on, and with it OFF (`SOAK_NO_GUARD=1`) as a control that must fail: only about one seed in 150 detects that failure, so the default 20 seeds would miss it.
 - `make harden` — as above under ASan + UBSan with the standard library's checking (it found a comparator
   that was not a strict weak ordering, §56).
 - `tools/bench/` — `bench.py` (the 200,000-row benchmark; `IMPLS=c++O2` skips the slow unoptimised build),

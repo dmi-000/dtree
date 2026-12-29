@@ -4,6 +4,11 @@
 // is unknown). The whole-leaf shortcut is switched on and off at random, so both paths are checked.
 //   soak [first_seed] [seeds] [rounds]          default 1 20 200
 //   soak --mixed ...                            columns hold both numbers and strings
+//   soak --no-arith ...                         only `column <op> constant` atoms (the original query mix)
+//   SOAK_NO_GUARD=1 soak --mixed ...            a control: switches the guard of range arithmetic off, which must make the mixed soak fail
+// About a quarter of the atoms are ARITHMETIC (DESIGN_NOTES section 65): col*a + b <op> k, or col1*col2, col1+col2, col1-col2 <op> k. The model computes them itself, in doubles, from the
+// numbers the generator drew (not through the engine's number code). Arithmetic is defined on plain numbers only, so a query with an arithmetic atom is compared on the rows whose operand
+// columns all hold numbers of the pool (a string or junk operand is unspecified: such a row may or may not match); queries without one are compared on every row, as before.
 // A round that makes no progress for 30 s reports SOAK HANG and exits 2.
 // A failure prints the seed and the last operations; the same seed replays it.
 #include "qtl/store.h"
@@ -13,6 +18,7 @@
 #include <sys/time.h>
 #include <iostream>
 #include <random>
+#include <map>
 #include <set>
 #include <sstream>
 using namespace qtl;
@@ -25,11 +31,21 @@ static void on_stall(int){ char b[96]; int n = snprintf(b, sizeof b, "SOAK STALL
 static void arm(int seconds){ itimerval t{}; t.it_value.tv_sec = seconds; setitimer(ITIMER_PROF, &t, nullptr); alarm(seconds ? 600 : 0); }
 static Bytes enc(const lex::scalar &s){ return lex::string::_string(lex::string(s)); }
 
-struct Atom { int c; int op; Bytes k; lex::scalar kv; };   // column c <op> constant
+struct Atom { int c; int op; Bytes k; lex::scalar kv; int type = 0; int c2 = -1; double a = 1, b = 0, kd = 0; int form = 0; };   // type 0: column c <op> constant; 1: c*a + b <op> kd; 2: (c form c2) <op> kd, form 0 *, 1 +, 2 -
+static std::map<Bytes,double> POOL;                  // the encodings of the numbers the generator draws, and their values
 struct Node { int kind; Atom a; std::vector<Node> kids; };   // kind 0 atom, 1 AND, 2 OR
 static const char *OPS[] = {"<","<=",">",">=","==","!="};
 
+static bool pool_value(const Row &r, int c, double &x){ if( (int)r.size() <= c ){ return false; } auto it = POOL.find(r[c]); if( it == POOL.end() ){ return false; } x = it->second; return true; }
+static bool numeric_atom(const Atom &a){ return a.type != 0; }
 static int tri(const Atom &a, const Row &r){            // 0 F, 1 U, 2 T
+  if( a.type != 0 ){                                     // arithmetic, in doubles; a row without the column, or with a non-number in it, is unknown here
+    double x = 0, y = 0;
+    if( !pool_value(r, a.c, x) || (a.type==2 && !pool_value(r, a.c2, y)) ){ return 1; }
+    const double v = a.type==1 ? x*a.a + a.b : a.form==0 ? x*y : a.form==1 ? x+y : x-y;
+    const bool t = a.op==0 ? v<a.kd : a.op==1 ? v<=a.kd : a.op==2 ? v>a.kd : a.op==3 ? v>=a.kd : a.op==4 ? v==a.kd : v!=a.kd;
+    return t ? 2 : 0;
+  }
   if( (int)r.size() <= a.c ){ return 1; }
   int cmp = r[a.c].compare(a.k);                      // byte order of the encodings
   bool v = a.op==0 ? cmp<0 : a.op==1 ? cmp<=0 : a.op==2 ? cmp>0 : a.op==3 ? cmp>=0 : a.op==4 ? cmp==0 : cmp!=0;
@@ -41,9 +57,27 @@ static int eval(const Node &n, const Row &r){
   for( auto &k : n.kids ){ int x = eval(k,r); v = n.kind==1 ? std::min(v,x) : std::max(v,x); }
   return v;
 }
+// whether every arithmetic atom of the query has plain-number operands in this row (a row that lacks a column is plain: unknown in the model and in the engine)
+static bool plain_for(const Node &n, const Row &r){
+  if( n.kind==0 ){
+    if( !numeric_atom(n.a) ){ return true; }
+    auto ok = [&](int c){ return (int)r.size() <= c || POOL.count(r[c]); };
+    return ok(n.a.c) && (n.a.type!=2 || ok(n.a.c2));
+  }
+  for( auto &k : n.kids ){ if( !plain_for(k, r) ){ return false; } }
+  return true;
+}
+static bool has_arith(const Node &n){ if( n.kind==0 ){ return numeric_atom(n.a); } for( auto &k : n.kids ){ if( has_arith(k) ){ return true; } } return false; }
 static expr build(const Node &n){
   auto col = [](int i){ return expr(op::column, std::to_string(i)); };
   if( n.kind==0 ){
+    auto lit = [](double d){ return expr(op::lit, interval(lex::scalar(d))); };
+    if( n.a.type != 0 ){
+      expr lhs = n.a.type==1 ? expr(op::plus, {expr(op::multiplies, {col(n.a.c), lit(n.a.a)}), lit(n.a.b)})
+               : expr(n.a.form==0 ? op::multiplies : n.a.form==1 ? op::plus : op::minus, {col(n.a.c), col(n.a.c2)});
+      auto k = lit(n.a.kd);
+      switch( n.a.op ){ case 0: return lhs<k; case 1: return lhs<=k; case 2: return lhs>k; case 3: return lhs>=k; case 4: return lhs==k; default: return lhs!=k; }
+    }
     auto k = expr(op::lit, interval(n.a.kv));
     auto c = col(n.a.c);
     switch( n.a.op ){ case 0: return c<k; case 1: return c<=k; case 2: return c>k; case 3: return c>=k; case 4: return c==k; default: return c!=k; }
@@ -53,16 +87,22 @@ static expr build(const Node &n){
   return e;
 }
 static std::string show(const Node &n){
+  if( n.kind==0 && n.a.type==1 ){ std::ostringstream o; o << "(col" << n.a.c << "*" << n.a.a << "+" << n.a.b << ")" << OPS[n.a.op] << n.a.kd; return o.str(); }
+  if( n.kind==0 && n.a.type==2 ){ std::ostringstream o; o << "(col" << n.a.c << (n.a.form==0 ? "*" : n.a.form==1 ? "+" : "-") << "col" << n.a.c2 << ")" << OPS[n.a.op] << n.a.kd; return o.str(); }
   if( n.kind==0 ){ std::ostringstream o; o << "col" << n.a.c << OPS[n.a.op] << qtl::visible(n.a.k); return o.str(); }
   std::string s = "("; for( size_t i=0;i<n.kids.size();++i ){ if( i ){ s += n.kind==1 ? " AND " : " OR "; } s += show(n.kids[i]); } return s+")";
 }
 
 int main(int argc, char **argv){
-  bool mixed=false; std::vector<long> nums;
-  for( int i=1;i<argc;++i ){ if( std::string(argv[i])=="--mixed" ){ mixed=true; } else { nums.push_back(std::atol(argv[i])); } }
+  bool mixed=false, arith=true; std::vector<long> nums;
+  for( int i=1;i<argc;++i ){ if( std::string(argv[i])=="--mixed" ){ mixed=true; } else if( std::string(argv[i])=="--no-arith" ){ arith=false; } else { nums.push_back(std::atol(argv[i])); } }
   long first = nums.size()>0 ? nums[0] : 1, seeds = nums.size()>1 ? nums[1] : 20, rounds = nums.size()>2 ? nums[2] : 200;
   const double numv[] = {-5,-1,0,0.5,1,2,3,10,100,1e6};
   const char *strv[] = {"","a","ab","b","c","zz"};
+  for( double d : numv ){ POOL[enc(lex::scalar(d))] = d; }
+  const double AA[] = {-2,-1,0.5,1,2,3}, BB[] = {-5,0,1,10}, KK[] = {-100,-6,-1,0,0.5,1,5,10,30,100,1000,1e6,1e7,1e12,-1e6};
+  long arith_queries = 0;
+  if( std::getenv("SOAK_NO_GUARD") ){ qtl::use_canonical_range_guard = false; std::cerr << "soak: CONTROL: the non-plain-end guard of range arithmetic is OFF (interval.h); --mixed is expected to fail\n"; }
   auto value = [&](std::mt19937_64 &g, int c)->lex::scalar{
     bool number = mixed ? (g()%2==0) : (c!=1);        // column 1 holds text unless mixed
     if( number ){ return lex::scalar(numv[g()%10]); }
@@ -74,6 +114,7 @@ int main(int argc, char **argv){
   std::signal(SIGPROF, on_alarm);   // CPU time, not wall clock: a paused or starved process is not a hang
   for( long seed=first; seed<first+seeds; ++seed ){
     std::mt19937_64 g(seed);
+    std::mt19937_64 ga(seed * 7919 + 13);              // arithmetic choices come from their own stream, so the original query mix is unchanged for a given seed
     store s; store::root.clear();
     std::set<Row> model; std::vector<std::string> log;
     auto fail = [&](const std::string &why){
@@ -121,6 +162,12 @@ int main(int argc, char **argv){
           Node conj; conj.kind = 1; int na = 1 + g()%3;
           for( int a=0;a<na;++a ){
             Node at; at.kind=0; at.a.c = g()%3; at.a.op = g()%6; at.a.kv = value(g, at.a.c); at.a.k = enc(at.a.kv);
+            if( arith && ga()%4==0 ){                  // replace it with an arithmetic atom (over the numeric columns unless the columns are mixed)
+              const int cols[] = {0, 2, 1}; const int ncol = mixed ? 3 : 2;
+              at.a.type = 1 + (int)(ga()%2); at.a.c = cols[ga()%ncol]; at.a.op = (int)(ga()%6); at.a.kd = KK[ga()%15];
+              if( at.a.type==1 ){ at.a.a = AA[ga()%6]; at.a.b = BB[ga()%4]; }
+              else{ do{ at.a.c2 = cols[ga()%ncol]; }while( at.a.c2==at.a.c ); at.a.form = (int)(ga()%3); }
+            }
             conj.kids.push_back(at);
           }
           q.kids.push_back(conj);
@@ -139,8 +186,9 @@ int main(int argc, char **argv){
           for( size_t i=0;i<prefix.size();++i ){ if( r[i]!=enc(prefix[i]) ){ return false; } } return true; };
         if( !prefix.empty() ){ log.push_back("  restricted to a prefix of " + std::to_string(prefix.size()) + " column(s)"); }
         auto handle = prefix.empty() ? s[std::vector<lex::scalar>{}] : s[prefix];
-        for( auto r : handle[build(q)] ){ Row k; for( auto &c : r ){ k.push_back(enc(c)); } got.insert(k); }
-        for( auto &r : model ){ if( eval(q,r)==2 && has_prefix(r) ){ want.insert(r); } }
+        const bool arith_q = has_arith(q); if( arith_q ){ ++arith_queries; }
+        for( auto r : handle[build(q)] ){ Row k; for( auto &c : r ){ k.push_back(enc(c)); } if( !arith_q || plain_for(q,k) ){ got.insert(k); } }
+        for( auto &r : model ){ if( eval(q,r)==2 && has_prefix(r) && (!arith_q || plain_for(q,r)) ){ want.insert(r); } }
         ++queries; shortcut_leaves += traversal_stats::leaves_accepted;
         if( got != want ){ fail("got " + std::to_string(got.size()) + " rows, expected " + std::to_string(want.size())); break; }
       }
@@ -148,6 +196,6 @@ int main(int argc, char **argv){
     if( failures==0 && (seed-first)%10==9 ){ std::cerr << "seeds up to " << seed << " ok\n"; }
   }
   arm(0);
-  std::cerr << "soak: " << seeds << " seeds, " << queries << " queries, " << shortcut_leaves << " leaves accepted whole, " << failures << " failures\n";
+  std::cerr << "soak: " << seeds << " seeds, " << queries << " queries (" << arith_queries << " with arithmetic), " << shortcut_leaves << " leaves accepted whole, " << failures << " failures\n";
   return failures ? 1 : 0;
 }

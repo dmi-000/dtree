@@ -4086,7 +4086,7 @@ using namespace lex::literals;
     // The hint for an affine comparison is checked directly (the cut is at (k - b)/a and flips when a < 0).
     {
       using qtl::op;
-      std::vector<std::string> junk{"a","abc","x","zz","~","","\x01x","\x81","\x82\x01","\xff","\xfe\xfe","\x03\xad\xfe\xfe\xfc\xff","\x7f"};
+      std::vector<std::string> junk{"a","abc","x","zz","~","","\x01x","\x81","\x82\x01","\xff","\xfe\xfe","\x03\xad\xfe\xfe\xfc\xff","\x7f", std::string("a\0b",3), std::string("\0",1), std::string("\x82\0",2)};   // the last three hold a NUL byte: negating them used to assert
       { std::mt19937_64 gj(46); for( int i=0; i<60; ++i ){ std::string t(1+gj()%5,'\0'); for( char &c : t ){ c=(char)(1+gj()%255); } junk.push_back(t); } }
       unsigned long wanted = 0, eval_on = 0, eval_off = 0, pruned_on = 0, pruned_off = 0; int control_failures = 0;
       for( int phase=0; phase<3; ++phase ){
