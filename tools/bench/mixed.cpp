@@ -22,6 +22,8 @@ int main(int argc, char **argv){
   if( auto e = std::getenv("WASTE_FACTOR") ){ store::split_waste_factor = std::atof(e); }
   if( auto e = std::getenv("VERTEX_ROWS") ){ store::split_vertex_rows = std::atof(e); }
 #endif
+  if( auto e = std::getenv("SAMPLED_SPLIT") ){ qtl::use_sampled_split_candidates = std::atoi(e) != 0; }   // DESIGN_NOTES 65b (default on)
+  if( auto e = std::getenv("LEAF_SEEK") ){ qtl::use_leaf_seek = std::atoi(e) != 0; }                       // DESIGN_NOTES 66 (default on)
   std::mt19937_64 rng(seed);
   auto col = [](int i){ return expr(op::column, std::to_string(i)); };
   auto lit = [](long v){ return expr(op::lit, interval(lex::scalar((int)v))); };
@@ -57,6 +59,14 @@ int main(int argc, char **argv){
     {"c8 == v            (twentyPercent)",       [&](auto &g){ return col(8) == lit(v(g, 5)); }},
     {"c10 == v           (oddOnePercent)",       [&](auto &g){ return col(10) == lit(v(g, 100) * 2 + 1); }},
   };
+  // ARITH=1 appends kinds that compare arithmetic over TWO columns with a constant: hints() gives these no split, so only the sampled fallback (DESIGN_NOTES 65b) can cut for them.
+  if( std::getenv("ARITH") && std::atoi(std::getenv("ARITH")) ){
+    auto plus = [](const expr &a, const expr &b){ return expr(op::plus, {a, b}); };
+    auto times = [](const expr &a, const expr &b){ return expr(op::multiplies, {a, b}); };
+    kinds.push_back({"c1 + c6 > v        (two columns)", [&, plus](auto &g){ return plus(col(1), col(6)) > lit(N + 99 - 1 - v(g, N / 20)); }});
+    kinds.push_back({"c0 * c6 > v        (two columns)", [&, times](auto &g){ return times(col(0), col(6)) > lit((long)(N - 1) * 99 - v(g, (long)N * 5)); }});
+    kinds.push_back({"c0 + c1 < v        (two columns)", [&, plus](auto &g){ return plus(col(0), col(1)) < lit(v(g, N / 10) + 1); }});
+  }
 #ifdef HAVE_SPLIT_COUNTERS
   store::split_attempts = store::splits_made = store::split_rows = 0; store::split_seconds = 0;
   store::split_leaf_calls = 0; store::split_leaf_seconds = 0;

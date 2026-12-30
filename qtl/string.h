@@ -301,10 +301,12 @@ public:
   auto rf = [&]( auto& ctx ){ ++ret; };
   auto rz = [&]( auto &ctx ){ ret += 1-_attr(ctx).size(); };
   auto rs = [&]( auto &ctx ){ };
-  assert( parse(s.begin(), s.end(), 
+  // The parse does the work (its semantic actions count/decode), so it must not sit inside assert(): under NDEBUG the call vanished and every comparison was wrong.
+  const bool parsed = parse(s.begin(), s.end(), 
 	 -( raw[ repeat(3)[ byte_(0xff)] >> &(byte_(0xfd)|byte_(0xfe)|byte_(0xff)) ][rf] )
 	>> *( raw[repeat(1,64)[byte_('\0')]][rz] | raw[+(!byte_('\0')>>byte_)][rs] ) 
-  ));
+  );
+  assert( parsed ); (void)parsed;
 #endif
      return ret;
   };
@@ -382,10 +384,11 @@ public:
        NOTRACE( std::cout << "*opt=" << qtl::visible(*_opt) <<'\n' );
  };
   auto rs =  [&]( auto &ctx){ _opt->append(_attr(ctx).begin(),_attr(ctx).end());  };
-  assert( parse(s.begin(), s.end(), 
+  const bool parsed = parse(s.begin(), s.end(), 
 		-( raw[ repeat(3)[byte_(0xff)] >> &(byte_(0xfd)|byte_(0xfe)|byte_(0xff)) ][rf] )
 		>> *( raw[repeat(1,64)[byte_('\0')]][rz] | raw[+(!byte_('\0')>>byte_)][rs] ) 
-		 ));
+		 );
+  assert( parsed ); (void)parsed;
 #endif
   /**/NOTRACE( std::cout << "*opt=" << (void*)_opt->data() << ":" << _opt->capacity() << "/" << _opt->size() << "=" << qtl::visible(*_opt) <<std::endl; );
   /**/NOTRACE( std::cout <<(void*)this << '\n'; )
