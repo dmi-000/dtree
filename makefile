@@ -157,10 +157,15 @@ SOAK_ROUNDS ?= 100
 build/soak: tools/soak/soak.cpp $(wildcard qtl/*.h)
 	mkdir -p build
 	$(CXX) -std=c++20 -O1 -g -w $(BOOST_INC) -iquote . -o $@ $<
-soak: build/soak
+# A release build (NDEBUG): string.h once did its decoding inside assert(), so every comparison was wrong when asserts were compiled out (DESIGN_NOTES 66b). Nothing else built with NDEBUG.
+build/soak_release: tools/soak/soak.cpp $(wildcard qtl/*.h)
+	mkdir -p build
+	$(CXX) -std=c++20 -O2 -DNDEBUG -w $(BOOST_INC) -iquote . -o $@ $<
+soak: build/soak build/soak_release
 	set -o pipefail; build/soak 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
 	set -o pipefail; build/soak --mixed 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
 	# a seed that has caught the failure the guard of range arithmetic prevents (DESIGN_NOTES section 65; most seeds do not: about one in 150), run with the guard on, then OFF as a control that must fail
+	set -o pipefail; build/soak_release 1 3 50 2>&1 | grep -a '^SOAK\|^soak: [0-9]'
 	set -o pipefail; build/soak --mixed 144 1 100 2>&1 | grep -a '^SOAK\|^soak: [0-9]\|^    '
 	SOAK_NO_GUARD=1 build/soak --mixed 144 1 100 > /dev/null 2>&1; test $$? -eq 1 && echo "soak: control OK: with the guard of range arithmetic OFF, the mixed soak fails on seed 144, as it must" || { echo "soak: CONTROL FAILED: the mixed soak did not fail with the guard off"; exit 1; }
 
