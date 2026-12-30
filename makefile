@@ -168,6 +168,7 @@ soak: build/soak build/soak_release
 	set -o pipefail; build/soak_release 1 3 50 2>&1 | grep -a '^SOAK\|^soak: [0-9]'
 	set -o pipefail; build/soak --mixed 144 1 100 2>&1 | grep -a '^SOAK\|^soak: [0-9]\|^    '
 	SOAK_NO_GUARD=1 build/soak --mixed 144 1 100 > /dev/null 2>&1; test $$? -eq 1 && echo "soak: control OK: with the guard of range arithmetic OFF, the mixed soak fails on seed 144, as it must" || { echo "soak: CONTROL FAILED: the mixed soak did not fail with the guard off"; exit 1; }
+	python3 tools/soak/seek_control.py $(CXX)
 
 # harden: the store test and a short soak under AddressSanitizer + UBSan with the standard library's
 # checking on (bad iterators, out-of-range access, and a comparator that is not a strict weak ordering).

@@ -173,6 +173,9 @@ public:
   // a row without column 0 is below every key. key is the encoded bytes of the value.
   std::size_t lower(std::string_view key) const { return bound(key, false); }
   std::size_t upper(std::string_view key) const { return bound(key, true); }
+  // the same on column col, within rows [lo, hi) of the sorted part, which must all agree on columns 0 to col-1 (see bound_in)
+  std::size_t lower_in(std::size_t col, std::string_view key, std::size_t lo, std::size_t hi) const { return bound_in(col, key, false, lo, hi); }
+  std::size_t upper_in(std::size_t col, std::string_view key, std::size_t lo, std::size_t hi) const { return bound_in(col, key, true, lo, hi); }
   std::size_t lower(const lex::scalar &key) const { return lower(std::string_view(key._this._this)); }
   std::size_t upper(const lex::scalar &key) const { return upper(std::string_view(key._this._this)); }
   std::uint64_t generation() const { return generation_; }
@@ -429,17 +432,18 @@ private:
     }
     return (i != ie) - (j != je);
   }
-  // binary search in the sorted part on column 0
-  std::size_t bound(std::string_view key, bool upper) const {
-    std::size_t lo = 0, hi = sorted_;
+  // binary search in rows [lo, hi) of the sorted part on column col. Within a run of rows that agree on columns 0 to col-1 the rows are sorted on column col (the sorted part is ordered by
+  // the whole row), so a caller that has narrowed [lo, hi) to such a run may ask about the next column.
+  std::size_t bound_in(std::size_t col, std::string_view key, bool upper, std::size_t lo, std::size_t hi) const {
     while( lo < hi ){
       const std::size_t mid = lo + (hi - lo) / 2;
-      const auto c0 = row_at(mid).column_view(0);
-      const bool below = !c0 || (upper ? *c0 <= key : *c0 < key);
+      const auto cv = row_at(mid).column_view(col);
+      const bool below = !cv || (upper ? *cv <= key : *cv < key);
       if( below ){ lo = mid + 1; } else { hi = mid; }
     }
     return lo;
   }
+  std::size_t bound(std::string_view key, bool upper) const { return bound_in(0, key, upper, 0, sorted_); }
 public:
   // Sort the tail and merge it into the sorted part: afterwards every row is in the sorted part. Rewrites the
   // buffer (the one operation that does), and so changes generation().

@@ -52,6 +52,8 @@ Other checks, none of them part of `make check`:
   About a quarter of the atoms are arithmetic (`col*a + b <op> k`, `col1*col2`, `col1+col2`, `col1-col2`), computed by the model itself in doubles; a query with one is compared on the rows whose
   operand columns hold plain numbers (arithmetic on other bytes is unspecified, DESIGN_NOTES §65). `--no-arith` restores the original query mix. `make soak` also runs the pinned seed 144 with the
   guard of range arithmetic on, and with it OFF (`SOAK_NO_GUARD=1`) as a control that must fail: only about one seed in 150 detects that failure, so the default 20 seeds would miss it.
+  The soak also merges leaves (its own random stream; the older `what == 11` merge step was never reached) and adds lookups on the leading columns of stored rows, which are what the leaf seek answers
+  (DESIGN_NOTES §66d); `tools/soak/seek_control.py`, run by `make soak`, plants a fault in the seek in a temporary copy and requires the mixed soak to fail on it.
 - `make harden` — as above under ASan + UBSan with the standard library's checking (it found a comparator
   that was not a strict weak ordering, §56).
 - `tools/bench/` — `bench.py` (the 200,000-row benchmark; `IMPLS=c++O2` skips the slow unoptimised build),
@@ -392,7 +394,7 @@ the leaf holds* (`narrowed_by_data`, using the block's per-column ranges):
 bytes, copies nothing, and checks `block::generation()` after every row it hands out, throwing
 `std::runtime_error` if the store was modified while the query was reading it. Do not insert or delete
 inside a loop over a query's results; collect first (as SQL `DELETE` does).
-A point bound on column 0 that matches at most `leaf_seek_max_run` (16) rows is SOUGHT (`use_leaf_seek`): binary search in the sorted part, the unsorted tail read whole, and no failures sampled, so a
+A point bound on column 0, narrowed further by bounds on columns 1, 2, ... while the earlier ones are points (the sorted part is ordered by the whole row; `block::lower_in/upper_in`), that leaves at most `leaf_seek_max_run` (16) rows is SOUGHT (`use_leaf_seek`): binary search in the sorted part, the unsorted tail read whole, and no failures sampled, so a
 lookup by id does not split the leaf at the id (ascending ids used to build a chain one vertex per lookup). Ranges and wide points are read whole because their failures teach the splits (§54, §55): DESIGN_NOTES §66.
 
 `split_leaf` is *choose, then apply*: `for_each_split_candidate` / `choose_split` pick a column and boundary
