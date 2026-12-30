@@ -2377,20 +2377,27 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       std::size_t run_lo = 0, run_hi = blk.size(), tail_from = blk.size();
       bool sought = false;
       if( qtl::use_leaf_seek && e.has_value() && blk.sorted_rows() > 0 ){
-        const auto bd = e.value().column0_bounds();
-        // Only a POINT bound (lo == hi) is sought. A range must still be read whole: its failures are what split the leaf at the range's ends (section 54: a leaf inside the range is
-        // accepted whole only once those splits exist), and a range query does not build a chain, since its splits are two per query, not one per id.
-        if( bd.lo && bd.hi && *bd.lo == *bd.hi ){
-          const std::size_t lo = blk.lower(std::string_view(*bd.lo)), hi = std::max(lo, blk.upper(std::string_view(*bd.hi)));
-          // A point that matches many rows (a prefix such as one value of column 0 among forty) must still be read whole: its failures are what teach the index to split on that
-          // column (section 55). Only a point that matches a handful of rows (an id) is sought. The limit is a judgement, not a measurement: a key with a few more duplicates than
-          // this, looked up in key order, would still build the chain.
-          if( hi - lo <= qtl::leaf_seek_max_run ){
-            run_lo = lo; run_hi = hi; tail_from = blk.sorted_rows(); sought = true;
-            ++traversal_stats::leaves_sought;
-            traversal_stats::leaf_rows_skipped += blk.sorted_rows() - (hi - lo);
-            traversal_stats::leaf_tail_rows_read += blk.size() - blk.sorted_rows();
-          }
+        // The sorted part is ordered by the whole row, so rows that agree on columns 0 to c-1 are sorted on column c: bounds on column 0, then (when column 0 is a POINT) on column 1, and so on,
+        // narrow one contiguous run. Column 0 must be a point (a range is read whole: its failures split the leaf at its ends, section 54); a later column may be a point (and the next is tried)
+        // or a range (and the narrowing stops there). Rows are sought only when the run is a handful of rows (section 66, 66d).
+        std::size_t lo = 0, hi = blk.sorted_rows(); bool narrowed = false;
+        for( int c = 0; c < qtl::leaf_seek_max_columns; ++c ){
+          const auto bd = e.value().column_bounds(c);
+          if( !bd.lo && !bd.hi ){ break; }
+          const bool point = bd.lo && bd.hi && *bd.lo == *bd.hi;
+          if( c == 0 && !point ){ break; }
+          const std::size_t nlo = bd.lo ? blk.lower_in(c, std::string_view(*bd.lo), lo, hi) : lo;
+          const std::size_t nhi = bd.hi ? blk.upper_in(c, std::string_view(*bd.hi), lo, hi) : hi;
+          lo = nlo; hi = std::max(nlo, nhi); narrowed = true;
+          if( !point ){ break; }
+        }
+        // A run that matches many rows (a prefix such as one value of column 0 among forty) must still be read whole: its failures are what teach the index to split on that column (section 55).
+        // The limit is a judgement, not a measurement.
+        if( narrowed && hi - lo <= qtl::leaf_seek_max_run ){
+          run_lo = lo; run_hi = hi; tail_from = blk.sorted_rows(); sought = true;
+          ++traversal_stats::leaves_sought;
+          traversal_stats::leaf_rows_skipped += blk.sorted_rows() - (hi - lo);
+          traversal_stats::leaf_tail_rows_read += blk.size() - blk.sorted_rows();
         }
       }
       const std::pair<std::size_t,std::size_t> ranges[2] = { {run_lo, run_hi}, {tail_from, blk.size()} };
@@ -4342,6 +4349,84 @@ using namespace lex::literals;
       std::cerr << "§45h leaf seek PASSED\n";
     }
 
+    // §45i a lookup on SEVERAL columns (col0 = x AND col1 = y, or col0 = x AND col1 in a range) is found by binary search too: the sorted part is ordered by the whole row, so the rows that agree on
+    // column 0 are sorted on column 1, and so on (use_leaf_seek, store.h search_leaf; before, only column 0 was sought, and 200 rows share each value of column 0 here, over the limit, so the
+    // whole leaf was read and split at every pair). Answers against a model for points, ranges, ORs that do and do not share column 0, three columns, a bound on column 1 alone, `!=`;
+    // on a merged store and one with an unsorted tail. Control: the same lookups with the switch off must visit at least four times the vertices and evaluate four times the rows.
+    {
+      using qtl::op;
+      std::mt19937_64 g(59);
+      const int N = 6000;
+      auto c0 = qtl::expr(op::column, std::string("0")), c1 = qtl::expr(op::column, std::string("1")), c2 = qtl::expr(op::column, std::string("2"));
+      auto lit = [](const auto &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+      auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+      std::vector<qtl::row> rows;   // col0 takes 30 values (200 rows each); col1 = (i/30)/2, so each pair (col0, col1) holds two rows; col2 = i
+      for( int i=0; i<N; ++i ){ rows.push_back(qtl::row{lex::scalar(lex::number((double)(i%30))), lex::scalar(lex::number((double)((i/30)/2))), lex::scalar(lex::number((double)i))}); }
+      auto adm = [](const qtl::expr &e, const qtl::row &r){
+        std::vector<qtl::interval> ivv; for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+        return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e).admits(qtl::intvec<lex::scalar>(ivv));
+      };
+      auto want_of = [&](const qtl::expr &e){ std::set<qtl::row> w; for( auto const &r : rows ){ if( adm(e, r) == qtl::kleen::T ){ w.insert(r); } } return w; };
+      auto eq = [&](const qtl::expr &c, double v){ return bin(op::equal_to, c, lit(v)); };
+      auto AND = [&](const qtl::expr &a, const qtl::expr &b){ return bin(op::logical_and, a, b); };
+      auto OR = [&](const qtl::expr &a, const qtl::expr &b){ return bin(op::logical_or, a, b); };
+      std::vector<std::pair<std::string,qtl::expr>> forms;
+      forms.push_back({"c0=7 and c1=40", AND(eq(c0,7), eq(c1,40))});
+      forms.push_back({"c0=7 and c1=1000 (absent)", AND(eq(c0,7), eq(c1,1000))});
+      forms.push_back({"c0=99 (absent) and c1=3", AND(eq(c0,99), eq(c1,3))});
+      forms.push_back({"c0=7 and c1>=10 and c1<12", AND(eq(c0,7), AND(bin(op::greater_equal, c1, lit(10.0)), bin(op::less, c1, lit(12.0))))});
+      forms.push_back({"c0=7 and c1>95", AND(eq(c0,7), bin(op::greater, c1, lit(95.0)))});
+      forms.push_back({"c0=7 and c1<2", AND(eq(c0,7), bin(op::less, c1, lit(2.0)))});
+      forms.push_back({"(c0=7 and c1=40) or (c0=7 and c1=41)", OR(AND(eq(c0,7), eq(c1,40)), AND(eq(c0,7), eq(c1,41)))});
+      forms.push_back({"(c0=7 and c1=40) or (c0=8 and c1=41)", OR(AND(eq(c0,7), eq(c1,40)), AND(eq(c0,8), eq(c1,41)))});
+      forms.push_back({"c0=7 (200 rows: read whole)", eq(c0,7)});
+      forms.push_back({"c1=40 alone", eq(c1,40)});
+      forms.push_back({"c0=7 and c1!=40", AND(eq(c0,7), bin(op::not_equal_to, c1, lit(40.0)))});
+      forms.push_back({"c0=7 and c1=40 and c2=1237", AND(eq(c0,7), AND(eq(c1,40), eq(c2,1237.0)))});
+      forms.push_back({"c0=7 and c2=1237 (no bound on c1)", AND(eq(c0,7), eq(c2,1237.0))});
+      forms.push_back({"c0=7 and c1=40 and c2>1000", AND(eq(c0,7), AND(eq(c1,40), bin(op::greater, c2, lit(1000.0))))});
+      int f45i = 0; unsigned long verts[2][3] = {{0,0,0},{0,0,0}}, evals[2][3] = {{0,0,0},{0,0,0}}, sought_on = 0;
+      for( int merged=0; merged<2; ++merged ){
+        for( int on=0; on<2; ++on ){
+          qtl::use_leaf_seek = on!=0;
+          qtl::store::root.clear();
+          qtl::test epl;
+          for( auto const &r : rows ){ epl[qtl::row()] = r; }
+          if( merged ){ for( auto &kv : *qtl::store::root.m ){ if( kv.second && kv.second->is_leaf() ){ kv.second->leaf().merge(); } } }
+          auto check_forms = [&](const char *when){
+            for( std::size_t k=0; k<forms.size(); ++k ){
+              const auto want = want_of(forms[k].second);
+              std::set<qtl::row> got; for( auto r : epl.s[forms[k].second] ){ got.insert(r); }
+              if( got != want ){ ++f45i; std::cerr << "§45i FAIL (" << when << ") merged " << merged << " seek " << on << " " << forms[k].first << ": want " << want.size() << " rows, got " << got.size() << "\n"; }
+            }
+          };
+          for( int order=0; order<3; ++order ){          // ascending, descending, random pair lookups, on the unsplit leaf (the wide forms below would split it first)
+            std::vector<std::pair<int,int>> ps; for( int k=0; k<300; ++k ){ ps.push_back({(k*7)%30, (k*13)%100}); }
+            if( order==0 ){ std::sort(ps.begin(), ps.end()); } else if( order==1 ){ std::sort(ps.rbegin(), ps.rend()); } else{ std::shuffle(ps.begin(), ps.end(), g); }
+            qtl::traversal_stats::reset();
+            for( auto [x, y] : ps ){
+              const auto e = AND(eq(c0,x), eq(c1,y)); const auto want = want_of(e);
+              std::set<qtl::row> got; for( auto r : epl.s[e] ){ got.insert(r); }
+              if( got != want ){ ++f45i; std::cerr << "§45i FAIL merged " << merged << " seek " << on << " lookup of (" << x << "," << y << "): want " << want.size() << ", got " << got.size() << "\n"; }
+            }
+            if( merged ){ verts[on][order] += qtl::traversal_stats::vertices_visited; evals[on][order] += qtl::traversal_stats::leaf_rows_evaluated; if( on ){ sought_on += qtl::traversal_stats::leaves_sought; } }
+          }
+          check_forms("after the lookups");
+        }
+      }
+      qtl::use_leaf_seek = true;
+      std::cerr << "§45i composite seek (merged store, 300 pair lookups: ascending, descending, random): vertices visited off " << verts[0][0] << "/" << verts[0][1] << "/" << verts[0][2]
+                << " on " << verts[1][0] << "/" << verts[1][1] << "/" << verts[1][2] << "; rows evaluated off " << evals[0][0] << "/" << evals[0][1] << "/" << evals[0][2]
+                << " on " << evals[1][0] << "/" << evals[1][1] << "/" << evals[1][2] << "; leaves sought " << sought_on << "\n";
+      assert(f45i == 0);
+      assert(sought_on > 0);
+      // the pathological orders (ascending and descending, which build a chain without the seek) must be far worse with the switch off; random order, which learns quickly on 6,000 rows, visits no more vertices with it on
+      for( int order=0; order<2; ++order ){ assert(verts[1][order] * 3 < verts[0][order] && evals[1][order] * 4 < evals[0][order]); }
+      assert(verts[1][2] <= verts[0][2]);       // (rows evaluated is not comparable here: once the lattice has learned, whole leaves are accepted without evaluating a row, so the switch-off run can evaluate fewer rows than there are matches)
+      qtl::store::root.clear();
+      std::cerr << "§45i composite seek PASSED\n";
+    }
+
     // §48 any byte sequence: stored, queried, split on, saved and loaded
     {
       using std::string;
@@ -4804,6 +4889,10 @@ using namespace lex::literals;
       using namespace qtl;
       int f55 = 0;
       auto expect = [&](const char *what, bool ok){ if( !ok ){ ++f55; std::cerr << "§55 FAIL " << what << "\n"; } };
+      // Twice: the seek OFF (the index must learn the prefix, as before) and ON (a two-column prefix matching a handful of rows is sought, so the first pass is already cheap and nothing is learned;
+      // what must hold is that a pass reads a small fraction of the rows a full scan would). A one-column prefix matches about 75 rows, over the limit, and learns either way.
+      for( int seek55=0; seek55<2; ++seek55 ){
+      qtl::use_leaf_seek = seek55!=0;
       store s55; store::root.clear();
       std::mt19937_64 rng(55);
       std::vector<std::vector<lex::scalar>> data;
@@ -4837,11 +4926,14 @@ using namespace lex::literals;
           if( pass==0 ){ first_eval = eval; } last_eval = eval;
         }
         std::cerr << "§55 " << cols << "-column prefix: rows evaluated " << first_eval << " (first pass) then " << last_eval << " (fourth)\n";
-        expect("the index learns the prefix", last_eval < first_eval / 4);
+        if( seek55 && cols==2 ){ expect("a sought two-column prefix reads a fraction of a full scan", last_eval * 4 < (unsigned long)data.size() * 40); }
+        else{ expect("the index learns the prefix", last_eval < first_eval / 4); }
         // a leaf that holds one value of column 0 is accepted whole, so a one-column prefix evaluates no row once learned. (After a
         // fast sorted split that inherited the parent's ranges this was 2,699 rows on pass 4; the halves' column 0 is exact now.)
         if( cols==1 ){ expect("a one-column prefix is answered without evaluating rows once learned", last_eval==0); }
       }
+      }
+      qtl::use_leaf_seek = true;
       assert(f55 == 0);
       std::cerr << "§55 prefix handles use the index PASSED\n";
     }

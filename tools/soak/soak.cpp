@@ -110,10 +110,12 @@ int main(int argc, char **argv){
     return lex::scalar(std::string(strv[g()%6]));
   };
   long failures=0, queries=0, shortcut_leaves=0;
+  unsigned long lookup_queries=0, seeks=0;
   std::signal(SIGALRM, on_stall);
   std::signal(SIGPROF, on_alarm);   // CPU time, not wall clock: a paused or starved process is not a hang
   for( long seed=first; seed<first+seeds; ++seed ){
     std::mt19937_64 g(seed);
+    std::mt19937_64 gl(seed * 104729 + 7);              // merges of the leaves and point/range lookups (DESIGN_NOTES 66d) come from their own stream too
     std::mt19937_64 ga(seed * 7919 + 13);              // arithmetic choices come from their own stream, so the original query mix is unchanged for a given seed
     store s; store::root.clear();
     std::set<Row> model; std::vector<std::string> log;
@@ -124,6 +126,10 @@ int main(int argc, char **argv){
     const std::string file = "build/soak_" + std::to_string(seed) + ".tmp";
     for( long round=0; round<rounds && failures==0; ++round ){
       g_seed = seed; g_round = round; arm(30);
+      if( gl()%3==0 ){                                                  // merge every leaf's tail into its sorted part (the `what == 11` step further down is never reached: what is below 10)
+        for( auto &kv : *store::root.m ){ if( kv.second && kv.second->is_leaf() ){ kv.second->leaf().merge(); } }
+        log.push_back("merge leaves (second stream)");
+      }
       int ops = 1 + g()%12;
       for( int o=0;o<ops;++o ){
         int what = g()%10;
@@ -192,10 +198,34 @@ int main(int argc, char **argv){
         ++queries; shortcut_leaves += traversal_stats::leaves_accepted;
         if( got != want ){ fail("got " + std::to_string(got.size()) + " rows, expected " + std::to_string(want.size())); break; }
       }
+      // Lookups on the leading columns of stored rows: `col0 == v`, `col0 == v AND col1 == w` (and with a third column), the last column sometimes a range (< <= > >=), sometimes two such
+      // conjunctions joined by OR. These are what the leaf seek answers (store.h search_leaf, DESIGN_NOTES 66, 66d); the random atoms above hardly ever form one, and leaves had no sorted part.
+      for( int lk=0; lk<2 && failures==0 && !model.empty(); ++lk ){
+        if( gl()%2 ){ continue; }
+        auto mk = [&](){
+          auto it = model.begin(); std::advance(it, gl()%model.size());
+          Node conj; conj.kind = 1; size_t k = 1 + gl()%3; if( k > it->size() ){ k = it->size(); }
+          for( size_t i=0;i<k;++i ){
+            Node at; at.kind = 0; at.a.c = (int)i; at.a.op = 4; at.a.kv = lex::scalar(lex::raw((*it)[i])); at.a.k = (*it)[i];
+            if( i+1==k && gl()%3==0 ){ at.a.op = (int)(gl()%4); }
+            conj.kids.push_back(at);
+          }
+          return conj;
+        };
+        Node q; q.kind = 2; q.kids.push_back(mk()); if( gl()%4==0 ){ q.kids.push_back(mk()); }
+        store::whole_leaf_shortcut = gl()%4 != 0;
+        log.push_back("lookup " + show(q) + (store::whole_leaf_shortcut ? "" : "  [shortcut off]"));
+        traversal_stats::reset();
+        std::set<Row> got, want;
+        for( auto r : s[std::vector<lex::scalar>{}][build(q)] ){ Row k; for( auto &c : r ){ k.push_back(enc(c)); } got.insert(k); }
+        for( auto &r : model ){ if( eval(q,r)==2 ){ want.insert(r); } }
+        ++lookup_queries; seeks += traversal_stats::leaves_sought;
+        if( got != want ){ fail("lookup: got " + std::to_string(got.size()) + " rows, expected " + std::to_string(want.size())); break; }
+      }
     }
     if( failures==0 && (seed-first)%10==9 ){ std::cerr << "seeds up to " << seed << " ok\n"; }
   }
   arm(0);
-  std::cerr << "soak: " << seeds << " seeds, " << queries << " queries (" << arith_queries << " with arithmetic), " << shortcut_leaves << " leaves accepted whole, " << failures << " failures\n";
+  std::cerr << "soak: " << seeds << " seeds, " << queries << " queries (" << arith_queries << " with arithmetic), " << shortcut_leaves << " leaves accepted whole, " << lookup_queries << " lookups (" << seeks << " leaves sought), " << failures << " failures\n";
   return failures ? 1 : 0;
 }
