@@ -37,6 +37,10 @@ namespace qtl{
   // A search that found no split from the expression's hints (no `column <op> constant`: price*qty > 49000) may split on a column the predicate reads, at the nearest value the SAMPLED rows that
   // passed reach (store.h for_each_split_candidate), when the range form of the predicate can prune at all. A split anywhere is correct; false keeps only the hinted splits.
   inline bool use_sampled_split_candidates=true;
+  // A search of a leaf whose rows are sorted on column 0 (block.h) reads only the run of them that a bound on column 0 in the predicate can match, found by binary search, plus the unsorted tail
+  // (store.h search_leaf). false reads every row, as before.
+  inline bool use_leaf_seek=true;
+  inline std::size_t leaf_seek_max_run=16;  // a point lookup that matches more rows than this in a leaf is read whole (store.h search_leaf)
   enum class range_capability{ prunes, transparent, opaque };
   constexpr range_capability capability(op o){
     switch( o ){
@@ -1419,6 +1423,51 @@ class optree:public BASE_T{
  }
  public:
  bool range_prunes()const{ return range_prunes_walk(*this); }
+ // The bytes of the smallest and largest value column 0 can hold in a row that satisfies the predicate, as CLOSED bounds on the encoded bytes (a superset: `col0 > c` gives lo = c); an absent bound
+ // means none. Comparisons of column 0 with a constant, joined by AND (both bounds apply) and OR (a bound only if every branch has it); anything else bounds nothing, so the answer can only be
+ // wider than the truth. A row whose column 0 lies outside the bounds cannot satisfy the predicate, so a search may skip it.
+ struct col0_bounds_t{ std::optional<std::string> lo, hi; };
+ col0_bounds_t column0_bounds()const{ return col0_walk(*this); }
+ private:
+ static bool is_col0(const base_t &t){ return t.o==qtl::op::column && t.identifier && *t.identifier=="0"; }
+ static col0_bounds_t col0_walk(const base_t &t){
+   col0_bounds_t none;
+   auto bytes_of=[](const base_t &c)->std::optional<std::string>{
+     try{ if( !c.cachevalue || !c.cachevalue->is_point() ){ return std::nullopt; } return std::string(std::string_view(c.cachevalue->l().value()._this._this)); }catch( ... ){ return std::nullopt; }
+   };
+   switch( t.o ){
+   case qtl::op::equal_to: case qtl::op::less: case qtl::op::less_equal: case qtl::op::greater: case qtl::op::greater_equal:{
+     if( t.branches.size()!=2 ){ return none; }
+     const bool left=is_col0(t.branches[0]), right=is_col0(t.branches[1]);
+     if( left==right ){ return none; }
+     auto k=bytes_of(t.branches[left?1:0]); if( !k ){ return none; }
+     qtl::op o=t.o;                                                            // as `col0 <o> k`
+     if( right ){ o = o==qtl::op::less ? qtl::op::greater : o==qtl::op::less_equal ? qtl::op::greater_equal : o==qtl::op::greater ? qtl::op::less : o==qtl::op::greater_equal ? qtl::op::less_equal : o; }
+     col0_bounds_t r;
+     if( o==qtl::op::equal_to ){ r.lo=k; r.hi=k; }
+     else if( o==qtl::op::less || o==qtl::op::less_equal ){ r.hi=k; }
+     else{ r.lo=k; }
+     return r;
+   }
+   case qtl::op::logical_and:{
+     col0_bounds_t r;
+     for( auto const &b:t.branches ){ auto x=col0_walk(b); if( x.lo && (!r.lo || *r.lo<*x.lo) ){ r.lo=x.lo; } if( x.hi && (!r.hi || *x.hi<*r.hi) ){ r.hi=x.hi; } }
+     return r;
+   }
+   case qtl::op::logical_or:{
+     if( t.branches.empty() ){ return none; }
+     col0_bounds_t r=col0_walk(t.branches[0]);
+     for( std::size_t i=1;i<t.branches.size();++i ){
+       auto x=col0_walk(t.branches[i]);
+       if( !x.lo ){ r.lo.reset(); } else if( r.lo && *x.lo<*r.lo ){ r.lo=x.lo; }
+       if( !x.hi ){ r.hi.reset(); } else if( r.hi && *r.hi<*x.hi ){ r.hi=x.hi; }
+     }
+     return r;
+   }
+   default: return none;
+   }
+ }
+ public:
  // the columns the expression reads
  std::set<int> columns_used()const{ std::set<int> out; collect_columns(*this,out); return out; }
  private:
