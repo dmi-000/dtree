@@ -1,0 +1,4 @@
+# digest of the inputs (every query, insert, delete and merge of every seed, in order) of the pinned soak profile (no --explore); tools/soak/digest_check.py compares. Re-pin ONLY when the generator was changed on purpose, together
+# with the seed of the guard control (tools/soak/guard_control.py, makefile) and tools/bench/counters.baseline.json if they moved, and say why in the commit.
+plain 20 seeds x 100 rounds   213ca50a095fdad9
+mixed 20 seeds x 100 rounds   5a1a0901fc25baf8

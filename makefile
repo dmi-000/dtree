@@ -42,7 +42,9 @@ all: out.test.out string.test.out container.test.out number.test.out interval.te
 # logging the run. Corpus files are seeded/generated under $(FDIR)/%.in/
 # (see the $(FDIR)/%.in/aa rule below); store's corpus includes the
 # checked-in fuzz/store.in/cut seed.
-tests: out.test.log string.test.log container.test.log number.test.log interval.test.log expr.test.log sql.test.log store.test.log
+# store.test.log is NOT here (2026-12-30): store's main runs every section and then calls exit(0) (qtl/store.h, after section 60), so the stdin fuzz loop below it is never reached and replaying
+# a corpus through store.test.out only ran the sections a second time (the old store.test.log has 36 PASSED lines and none from the fuzz loop): about half of `make -B check`. DESIGN_NOTES 69.
+tests: out.test.log string.test.log container.test.log number.test.log interval.test.log expr.test.log sql.test.log
 
 # check: manifest-driven smoke test. tests-manifest lists "<name> <exit-code>"
 # pairs, one per line; each name must have a %.test.out rule (built via the
@@ -68,7 +70,7 @@ check: $(addsuffix .test.out,$(CHECK_NAMES))
 	  fi; \
 	done < tests-manifest; \
 	if [ $$fail -ne 0 ]; then echo "check: FAILED"; exit 1; fi
-	$(MAKE) tests
+	$(MAKE) $(addprefix -o ,$(addsuffix .test.out,$(CHECK_NAMES))) tests
 	@echo "check: PASSED"
 
 %.test.log: %.test.out $(FDIR)/%.in/aa
@@ -162,13 +164,21 @@ build/soak_release: tools/soak/soak.cpp $(wildcard qtl/*.h)
 	mkdir -p build
 	$(CXX) -std=c++20 -O2 -DNDEBUG -w $(BOOST_INC) -iquote . -o $@ $<
 soak: build/soak build/soak_release
-	set -o pipefail; build/soak 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
-	set -o pipefail; build/soak --mixed 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
+	# the PINNED profile: the same inputs every run (20 seeds, 100 rounds; the digest of the inputs is compared with tools/soak/digests.txt), so results, counters and the control seed below can be compared
+	python3 tools/soak/digest_check.py build/soak plain
+	python3 tools/soak/digest_check.py build/soak mixed
+	# the EXPLORE profile (--explore): other inputs, bulk loads, the optimization switches drawn per query (stream B of TEST_SUITE_DESIGN.md); the answers must still equal the model's. More seeds: make soak SOAK_SEEDS=200
+	set -o pipefail; build/soak --explore 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
+	set -o pipefail; build/soak --explore --mixed 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|^    '
 	# a seed that has caught the failure the guard of range arithmetic prevents (DESIGN_NOTES section 65; most seeds do not: about one in 150), run with the guard on, then OFF as a control that must fail
 	set -o pipefail; build/soak_release 1 3 50 2>&1 | grep -a '^SOAK\|^soak: [0-9]'
 	set -o pipefail; build/soak --mixed 144 1 100 2>&1 | grep -a '^SOAK\|^soak: [0-9]\|^    '
-	SOAK_NO_GUARD=1 build/soak --mixed 144 1 100 > /dev/null 2>&1; test $$? -eq 1 && echo "soak: control OK: with the guard of range arithmetic OFF, the mixed soak fails on seed 144, as it must" || { echo "soak: CONTROL FAILED: the mixed soak did not fail with the guard off"; exit 1; }
+	python3 tools/soak/guard_control.py build/soak 144
 	python3 tools/soak/seek_control.py $(CXX)
+
+# counters: the engine's traversal counters on the seeded mixed benchmark, compared EXACTLY with tools/bench/counters.baseline.json (TEST_SUITE_DESIGN.md 8.3; a difference is a change in what the engine does, not noise)
+counters:
+	python3 tools/bench/counters.py
 
 # harden: the store test and a short soak under AddressSanitizer + UBSan with the standard library's
 # checking on (bad iterators, out-of-range access, and a comparator that is not a strict weak ordering).

@@ -94,8 +94,8 @@ static std::string show(const Node &n){
 }
 
 int main(int argc, char **argv){
-  bool mixed=false, arith=true; std::vector<long> nums;
-  for( int i=1;i<argc;++i ){ if( std::string(argv[i])=="--mixed" ){ mixed=true; } else if( std::string(argv[i])=="--no-arith" ){ arith=false; } else { nums.push_back(std::atol(argv[i])); } }
+  bool mixed=false, arith=true, explore=false; std::vector<long> nums;
+  for( int i=1;i<argc;++i ){ if( std::string(argv[i])=="--mixed" ){ mixed=true; } else if( std::string(argv[i])=="--no-arith" ){ arith=false; } else if( std::string(argv[i])=="--explore" ){ explore=true; } else { nums.push_back(std::atol(argv[i])); } }
   long first = nums.size()>0 ? nums[0] : 1, seeds = nums.size()>1 ? nums[1] : 20, rounds = nums.size()>2 ? nums[2] : 200;
   const double numv[] = {-5,-1,0,0.5,1,2,3,10,100,1e6};
   const char *strv[] = {"","a","ab","b","c","zz"};
@@ -111,11 +111,22 @@ int main(int argc, char **argv){
   };
   long failures=0, queries=0, shortcut_leaves=0;
   unsigned long lookup_queries=0, seeks=0, prefiltered=0;
+  unsigned long long digest = 1469598103934665603ull;      // of the inputs of every seed (the log lines): equal digests mean the same inputs were generated (tools/soak/digests.txt)
+  std::set<unsigned> combos;                      // which of the 64 combinations of the switches in draw_switches the queries ran with
   std::signal(SIGALRM, on_stall);
   std::signal(SIGPROF, on_alarm);   // CPU time, not wall clock: a paused or starved process is not a hang
   for( long seed=first; seed<first+seeds; ++seed ){
     std::mt19937_64 g(seed);
     std::mt19937_64 gl(seed * 104729 + 7);              // merges of the leaves and point/range lookups (DESIGN_NOTES 66d) come from their own stream too
+    // The optimization switches, drawn per query from the second stream (DESIGN_NOTES 70, stream B4): the answers must equal the model's whatever combination is on, so every combination the soak visits is a
+    // differential test of the engine against its own slower paths. Each switch is on three times in four; a third of the queries run with all of them on (the default). `use_canonical_range_guard` is NOT here:
+    // switched off it is a deliberately unsound control (SOAK_NO_GUARD).
+    auto draw_switches = [&](){
+      const bool dflt = gl()%3==0; auto on = [&](){ return dflt || gl()%4!=0; };
+      qtl::use_leaf_seek = on(); qtl::use_tail_prefilter = on(); qtl::use_sampled_split_candidates = on(); qtl::use_arithmetic_ranges = on(); store::use_leaf_ranges = on(); store::split_on_read = dflt || gl()%8!=0;
+      const unsigned mask = (qtl::use_leaf_seek?1u:0) | (qtl::use_tail_prefilter?2u:0) | (qtl::use_sampled_split_candidates?4u:0) | (qtl::use_arithmetic_ranges?8u:0) | (store::use_leaf_ranges?16u:0) | (store::split_on_read?32u:0);
+      combos.insert(mask);
+    };
     std::mt19937_64 ga(seed * 7919 + 13);              // arithmetic choices come from their own stream, so the original query mix is unchanged for a given seed
     store s; store::root.clear();
     std::set<Row> model; std::vector<std::string> log;
@@ -124,6 +135,18 @@ int main(int argc, char **argv){
       for( size_t i = log.size()>12 ? log.size()-12 : 0; i<log.size(); ++i ){ std::cerr << "    " << log[i] << "\n"; }
     };
     const std::string file = "build/soak_" + std::to_string(seed) + ".tmp";
+    if( explore && gl()%3==0 ){       // (--explore only) a bulk load with few distinct leading values (from the second stream): leaves with runs of tens to hundreds of rows beside a sorted part, and later a tail (DESIGN_NOTES 66g)
+      const int nb = 300 + (int)(gl()%1200), lead = 2 + (int)(gl()%30);
+      std::vector<lex::scalar> heads; for( int h=0; h<lead; ++h ){ heads.push_back(value(gl, 0)); }
+      for( int i=0;i<nb;++i ){
+        std::vector<lex::scalar> v; v.push_back(heads[gl()%heads.size()]); const int w = 1 + (int)(gl()%3); for( int c=1;c<w;++c ){ v.push_back(value(gl,c)); }
+        row r; for( auto &x : v ){ r.push_back(x); }
+        Row key; for( auto &x : v ){ key.push_back(enc(x)); }
+        s[std::vector<lex::scalar>{}] = r; model.insert(key);
+      }
+      log.push_back("bulk load " + std::to_string(nb) + " rows, " + std::to_string(lead) + " leading values");
+      if( gl()%2 ){ for( auto &kv : *store::root.m ){ if( kv.second && kv.second->is_leaf() ){ kv.second->leaf().merge(); } } log.push_back("merge leaves after the bulk load"); }
+    }
     for( long round=0; round<rounds && failures==0; ++round ){
       g_seed = seed; g_round = round; arm(30);
       if( gl()%3==0 ){                                                  // merge every leaf's tail into its sorted part (the `what == 11` step further down is never reached: what is below 10)
@@ -179,6 +202,7 @@ int main(int argc, char **argv){
           q.kids.push_back(conj);
         }
         store::whole_leaf_shortcut = g()%4 != 0;
+        if( explore ){ draw_switches(); }
         log.push_back("query " + show(q) + (store::whole_leaf_shortcut ? "" : "  [shortcut off]"));
         traversal_stats::reset();
         std::set<Row> got, want;
@@ -200,7 +224,7 @@ int main(int argc, char **argv){
       }
       // Lookups on the leading columns of stored rows: `col0 == v`, `col0 == v AND col1 == w` (and with a third column), the last column sometimes a range (< <= > >=), sometimes two such
       // conjunctions joined by OR. These are what the leaf seek answers (store.h search_leaf, DESIGN_NOTES 66, 66d); the random atoms above hardly ever form one, and leaves had no sorted part.
-      for( int lk=0; lk<2 && failures==0 && !model.empty(); ++lk ){
+      for( int lk=0; lk<(explore ? 4 : 2) && failures==0 && !model.empty(); ++lk ){
         if( gl()%2 ){ continue; }
         auto mk = [&](){
           auto it = model.begin(); std::advance(it, gl()%model.size());
@@ -214,6 +238,7 @@ int main(int argc, char **argv){
         };
         Node q; q.kind = 2; q.kids.push_back(mk()); if( gl()%4==0 ){ q.kids.push_back(mk()); }
         store::whole_leaf_shortcut = gl()%4 != 0;
+        if( explore ){ draw_switches(); }
         log.push_back("lookup " + show(q) + (store::whole_leaf_shortcut ? "" : "  [shortcut off]"));
         traversal_stats::reset();
         std::set<Row> got, want;
@@ -223,9 +248,10 @@ int main(int argc, char **argv){
         if( got != want ){ fail("lookup: got " + std::to_string(got.size()) + " rows, expected " + std::to_string(want.size())); break; }
       }
     }
+    for( auto const &l : log ){ for( unsigned char ch : l ){ digest = (digest ^ ch) * 1099511628211ull; } digest = (digest ^ 0xff) * 1099511628211ull; }   // every query, insert, delete and merge of the seed, in order
     if( failures==0 && (seed-first)%10==9 ){ std::cerr << "seeds up to " << seed << " ok\n"; }
   }
   arm(0);
-  std::cerr << "soak: " << seeds << " seeds, " << queries << " queries (" << arith_queries << " with arithmetic), " << shortcut_leaves << " leaves accepted whole, " << lookup_queries << " lookups (" << seeks << " leaves sought, " << prefiltered << " tail rows rejected by their bytes), " << failures << " failures\n";
+  std::cerr << "soak: " << seeds << " seeds, " << queries << " queries (" << arith_queries << " with arithmetic), " << shortcut_leaves << " leaves accepted whole, " << lookup_queries << " lookups (" << seeks << " leaves sought, " << prefiltered << " tail rows rejected by their bytes), " << combos.size() << " of 64 switch combinations, " << failures << " failures, inputs digest " << std::hex << digest << std::dec << "\n";
   return failures ? 1 : 0;
 }
