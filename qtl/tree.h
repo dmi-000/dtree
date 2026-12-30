@@ -41,7 +41,7 @@ namespace qtl{
   // (store.h search_leaf). false reads every row, as before.
   inline bool use_leaf_seek=true;
   inline int leaf_seek_max_columns=8;  // columns tried when narrowing a run (store.h search_leaf)
-  inline std::size_t leaf_seek_max_run=16;  // a point lookup that matches more rows than this in a leaf is read whole (store.h search_leaf)
+  inline std::size_t leaf_seek_max_run=256;  // a lookup that matches more rows than this in a leaf is read whole (store.h search_leaf); 16 until 2026-12-30: DESIGN_NOTES 66e
   enum class range_capability{ prunes, transparent, opaque };
   constexpr range_capability capability(op o){
     switch( o ){

@@ -2379,7 +2379,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       if( qtl::use_leaf_seek && e.has_value() && blk.sorted_rows() > 0 ){
         // The sorted part is ordered by the whole row, so rows that agree on columns 0 to c-1 are sorted on column c: bounds on column 0, then (when column 0 is a POINT) on column 1, and so on,
         // narrow one contiguous run. Column 0 must be a point (a range is read whole: its failures split the leaf at its ends, section 54); a later column may be a point (and the next is tried)
-        // or a range (and the narrowing stops there). Rows are sought only when the run is a handful of rows (section 66, 66d).
+        // or a range (and the narrowing stops there). Rows are sought only when the run is at most leaf_seek_max_run rows (section 66, 66d, 66e).
         std::size_t lo = 0, hi = blk.sorted_rows(); bool narrowed = false;
         for( int c = 0; c < qtl::leaf_seek_max_columns; ++c ){
           const auto bd = e.value().column_bounds(c);
@@ -4379,7 +4379,7 @@ using namespace lex::literals;
       forms.push_back({"c0=7 and c1<2", AND(eq(c0,7), bin(op::less, c1, lit(2.0)))});
       forms.push_back({"(c0=7 and c1=40) or (c0=7 and c1=41)", OR(AND(eq(c0,7), eq(c1,40)), AND(eq(c0,7), eq(c1,41)))});
       forms.push_back({"(c0=7 and c1=40) or (c0=8 and c1=41)", OR(AND(eq(c0,7), eq(c1,40)), AND(eq(c0,8), eq(c1,41)))});
-      forms.push_back({"c0=7 (200 rows: read whole)", eq(c0,7)});
+      forms.push_back({"c0=7 (200 rows)", eq(c0,7)});
       forms.push_back({"c1=40 alone", eq(c1,40)});
       forms.push_back({"c0=7 and c1!=40", AND(eq(c0,7), bin(op::not_equal_to, c1, lit(40.0)))});
       forms.push_back({"c0=7 and c1=40 and c2=1237", AND(eq(c0,7), AND(eq(c1,40), eq(c2,1237.0)))});
@@ -4889,8 +4889,9 @@ using namespace lex::literals;
       using namespace qtl;
       int f55 = 0;
       auto expect = [&](const char *what, bool ok){ if( !ok ){ ++f55; std::cerr << "§55 FAIL " << what << "\n"; } };
-      // Twice: the seek OFF (the index must learn the prefix, as before) and ON (a two-column prefix matching a handful of rows is sought, so the first pass is already cheap and nothing is learned;
-      // what must hold is that a pass reads a small fraction of the rows a full scan would). A one-column prefix matches about 75 rows, over the limit, and learns either way.
+      // Twice: the seek OFF (the index must learn the prefix, as before) and ON (a prefix matching at most leaf_seek_max_run rows, 256 since 2026-12-30, is sought, so the first pass is already
+      // cheap and nothing is learned; what must hold is that a pass reads a small fraction of the rows a full scan would). The one-column prefix here matches about 75 rows: it learned
+      // down to no rows evaluated while the limit was 16 (DESIGN_NOTES 66e); with the seek ON it reads about 140 rows per lookup, the run and the unsorted tail.
       for( int seek55=0; seek55<2; ++seek55 ){
       qtl::use_leaf_seek = seek55!=0;
       store s55; store::root.clear();
@@ -4926,11 +4927,11 @@ using namespace lex::literals;
           if( pass==0 ){ first_eval = eval; } last_eval = eval;
         }
         std::cerr << "§55 " << cols << "-column prefix: rows evaluated " << first_eval << " (first pass) then " << last_eval << " (fourth)\n";
-        if( seek55 && cols==2 ){ expect("a sought two-column prefix reads a fraction of a full scan", last_eval * 4 < (unsigned long)data.size() * 40); }
+        if( seek55 ){ expect("a sought prefix reads a fraction of a full scan", last_eval * 4 < (unsigned long)data.size() * 40); }
         else{ expect("the index learns the prefix", last_eval < first_eval / 4); }
         // a leaf that holds one value of column 0 is accepted whole, so a one-column prefix evaluates no row once learned. (After a
         // fast sorted split that inherited the parent's ranges this was 2,699 rows on pass 4; the halves' column 0 is exact now.)
-        if( cols==1 ){ expect("a one-column prefix is answered without evaluating rows once learned", last_eval==0); }
+        if( cols==1 && !seek55 ){ expect("a one-column prefix is answered without evaluating rows once learned", last_eval==0); }
       }
       }
       qtl::use_leaf_seek = true;
