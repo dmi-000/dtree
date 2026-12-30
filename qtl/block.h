@@ -162,7 +162,7 @@ public:
   // tail, and sorted_rows() is not saved.
   inline static bool auto_merge = true;                      // off: only merge() merges
   static constexpr std::size_t merge_min_tail = 64;          // never merge a tail this short
-  static constexpr std::size_t merge_fraction = 4;           // merge when the tail passes a quarter of the sorted part
+  static constexpr std::size_t merge_fraction = 16;          // merge when the tail passes a sixteenth of the sorted part (a quarter until 2026-12-29: DESIGN_NOTES 66c)
   std::size_t sorted_rows() const { return sorted_; }
   std::size_t tail_rows() const { return n_ - sorted_; }
   // row i as a cursor; i < size()

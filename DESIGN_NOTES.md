@@ -2253,3 +2253,19 @@ Not measured: more than 100,000 rows, other row shapes, a workload that changes,
 
 ### 67. A release build (NDEBUG) returned every row for every predicate: string.h decoded inside assert() (2026-12-29)
 Found while building the benchmark above with `-DNDEBUG`: every kind returned all 10,000 rows with the same checksum. `string.h` ran its decoding parse (`parse(s.begin(), s.end(), ...)` with semantic actions that count and decode) INSIDE `assert(...)` in two places (the count of the encoded form and `std_()`), so with asserts compiled out the parse never ran and every comparison of strings and numbers was wrong. Present on the baseline 1f5e626 too; nothing in the repo builds with NDEBUG (make, bench.py -O2, soak), so nothing noticed. Found by compiling copies of the headers with every `assert(` in one file replaced by an evaluating macro: only string.h cured it. Fix: `const bool parsed = parse(...); assert(parsed); (void)parsed;` in both places. Control: `make soak` now also builds `build/soak_release` (-O2 -DNDEBUG) and runs 3 seeds; on the unfixed string.h it fails on its first query (1 failure), on the fixed one 0 failures in 318 queries; the 20-seed plain and mixed soaks and the mixed benchmark (checksums equal to the asserts-on build) agree under NDEBUG. **Not examined:** the other 100 or so asserts with a call inside them were not read one by one; the soak under NDEBUG is the evidence that none of them matters to a query, not a proof, and the store test itself relies on assert so cannot be run under NDEBUG.
+
+### 66c. The tail limit goes from a quarter to a sixteenth of the sorted part (2026-12-29)
+The leaf seek (section 66) reads the unsorted tail whole on every lookup, so the tail's length is the remaining cost: with a tail of 13,153 of 100,000 rows each lookup took about 6 ms. `block::merge_fraction` (merge when the tail passes sorted/fraction, and is over 64 rows) was 4. Measured on a scratch copy with the fraction and a square-root rule as variables (`tail^2 > sorted * f`), one unsplit leaf (the worst case: before any query has split it), clang++ -O2, one run each, shared machine, 200 random point lookups at the end:
+| rows, random insert order | rule | bulk load | tail left | lookup |
+|---|---|---|---|---|
+| 10,000 | quarter | 6 ms | 677 | 321 us |
+| 10,000 | sixteenth | 5 ms | 117 | 71 us |
+| 100,000 | quarter | 59 ms | 13,153 | 6.2 ms |
+| 100,000 | sixteenth | 69 ms | 977 | 0.42 ms |
+| 100,000 | sixtyfourth | 121 ms | 862 | 0.45 ms |
+| 100,000 | square root, f=4 | 170 ms | 128 | 0.09 ms |
+| 1,000,000 | quarter | 0.62 s | 191,161 | 95 ms |
+| 1,000,000 | sixteenth | 0.76 s | 8,559 | 4.5 ms |
+| 1,000,000 | square root, f=4 | 4.4 s | 1,983 | 1.0 ms |
+Ascending insert order at 100,000 rows gave the same shape (quarter 65 ms and 6.6 ms; sixteenth 58 ms and 0.47 ms). **Change: 16.** Bulk load costs 0 to 23% more, the lookup is 14 to 21 times faster. The square-root rule looks up faster still but its bulk load grows about as n^1.5 (7 times slower at a million rows), so it was not taken. The tail is still read whole, so lookup cost still grows with the tail; only a sorted or hashed tail would remove that (not tried).
+**Not measured:** the insert cost with the duplicate check of section 62 (eager mode), leaves after queries have split them (small leaves make the rule matter less), a store read back from a file, an insert-heavy workload that interleaves lookups, g++.

@@ -430,7 +430,7 @@ into itself (a `static_assert` checks the vtable); memory comes from `operator n
 - **Order**: the first `sorted_rows()` rows are sorted (column by column on the encoded bytes, a row that
   begins a longer one first), the rest is a tail in arrival order. `lower(key)` / `upper(key)` binary-search
   column 0 of the sorted part; `row_at(i)`, `column(i, c)`, `cursor_at(i)` give random access; `merge()` sorts
-  the tail into the sorted part and `insert` calls it when the tail passes a quarter of the sorted part
+  the tail into the sorted part and `insert` calls it when the tail passes a sixteenth of the sorted part (a quarter until 2026-12-29, DESIGN_NOTES section 66c)
   (`block::auto_merge`). The order is not saved; a loaded leaf starts with everything in the tail.
 - **No column prefixes.** Prefix compression was measured and not done: prefixes from a leaf's range would save
   0.7% of value bytes (`PREFIX_COMPRESSION_PLAN.md`, `tools/bench/BASELINE.md`).
