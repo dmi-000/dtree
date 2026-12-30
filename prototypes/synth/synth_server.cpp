@@ -1,6 +1,8 @@
 // Server for the synthetic-column advisor experiment (scratch engine = upstream blockport4 + the string functions of prototypes/trees/bp4_tree.patch).
 //   synth_server table  CSV SCHEMA [X=EXPR ...]   the table's rows in a store, one row per record; X=EXPR appends a derived COLUMN (column 8, 9, ...) to every row
 //   synth_server index  CSV SCHEMA TAG=EXPR ...   index rows (TAG, key, id), one family per TAG, key = the expression's value over the record (number or string)
+//   A family may have TWO keys, TAG=EXPR1##EXPR2: rows (TAG, key1, key2, id), the keys as real columns (not a text key joined by a separator), so that the engine's sorted leaf can seek on key1 and then key2
+//   (DESIGN_NOTES 66d) and key2 may be asked with a range.   Command  T <tag> <op1> <const1> ## <op2> <const2>   (index: rows with key1 op1 const1 and key2 op2 const2)
 // SCHEMA is a string of n/s per column.   Commands:  Q <expression>  (table)   R <tag> <op> <constant>  (index: rows of the family whose key satisfies `key op constant`)
 // Reply: OK <rows> <ms> <leaf_rows_evaluated> <vertices_visited>, then one id per line. K <tag>: the number of rows of the family.
 #include "qtl/expr.h"
@@ -8,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <optional>
 #include <iostream>
 #include <sstream>
 using namespace qtl;
@@ -18,8 +21,10 @@ int main(int argc, char **argv){
   const std::string mode = argv[1], schema = argv[3];
   std::vector<std::vector<std::string>> recs; { std::ifstream in(argv[2]); std::string line; while( std::getline(in, line) ){ std::vector<std::string> f; std::stringstream ss(line); std::string x; while( std::getline(ss, x, ',') ){ f.push_back(x); } recs.push_back(f); } }
   auto scalar_of = [&](std::size_t col, const std::string &x){ return schema[col] == 'n' ? lex::scalar(lex::number(std::stod(x))) : lex::scalar(x); };
-  struct Def { std::string tag; qtl::expr e; }; std::vector<Def> defs;
-  for( int a = 4; a < argc; ++a ){ std::string arg = argv[a]; const auto eq = arg.find('='); qtl::expr r; if( !parse_expr(arg.substr(eq + 1), r) ){ std::printf("BAD-DEFINITION %s\n", arg.c_str()); return 1; } defs.push_back({arg.substr(0, eq), r}); }
+  struct Def { std::string tag; qtl::expr e; std::optional<qtl::expr> e2; }; std::vector<Def> defs;
+  for( int a = 4; a < argc; ++a ){ std::string arg = argv[a]; const auto eq = arg.find('='); std::string body = arg.substr(eq + 1), body2; const auto hh = body.find("##"); if( hh != std::string::npos ){ body2 = body.substr(hh + 2); body = body.substr(0, hh); }
+    qtl::expr r, r2; if( !parse_expr(body, r) || (hh != std::string::npos && !parse_expr(body2, r2)) ){ std::printf("BAD-DEFINITION %s\n", arg.c_str()); return 1; }
+    defs.push_back({arg.substr(0, eq), r, hh != std::string::npos ? std::optional<qtl::expr>(r2) : std::nullopt}); }
   store s; store::root.clear(); const double t0 = now();
   // DESIGN_NOTES section 64: no split below this many rows (a run of row fetches by id may otherwise fragment the lattice)
   if( const char *m = getenv("SPLIT_MIN_ROWS") ){ store::split_min_rows = std::strtoul(m, nullptr, 10); }
@@ -33,6 +38,8 @@ int main(int argc, char **argv){
       s[std::vector<lex::scalar>{}] = row(row_v); ++nrows;
     }else{
       for( auto &d : defs ){ qtl::interval r = d.e.eval({}, qtl::intvec<lex::scalar>(cols)); if( r.is_null() || !r.is_point() ){ ++ndropped; continue; }
+        if( d.e2 ){ qtl::interval r2 = d.e2->eval({}, qtl::intvec<lex::scalar>(cols)); if( r2.is_null() || !r2.is_point() ){ ++ndropped; continue; }
+          s[std::vector<lex::scalar>{}] = row(std::vector<lex::scalar>{lex::scalar(d.tag), r.l().value(), r2.l().value(), base[0]}); ++nrows; continue; }
         s[std::vector<lex::scalar>{}] = row(std::vector<lex::scalar>{lex::scalar(d.tag), r.l().value(), base[0]}); ++nrows; }
     }
   }
@@ -42,6 +49,13 @@ int main(int argc, char **argv){
     if( line.size() < 3 ){ continue; }
     const char kind = line[0]; qtl::expr e; std::size_t idcol = 0;
     if( kind == 'Q' ){ if( !parse_expr(line.substr(2), e) ){ std::printf("BAD-EXPRESSION\n"); std::fflush(stdout); continue; } }
+    else if( kind == 'T' ){                                    // T <tag> <op1> <const1> ## <op2> <const2>
+      std::stringstream ss(line.substr(2)); std::string tag, op1, rest; ss >> tag >> op1; std::getline(ss, rest); idcol = 3;
+      const auto hh = rest.find("##"); if( hh == std::string::npos ){ std::printf("BAD-EXPRESSION\n"); std::fflush(stdout); continue; }
+      std::stringstream s2(rest.substr(hh + 2)); std::string op2, rest2; s2 >> op2; std::getline(s2, rest2);
+      qtl::expr q; if( !parse_expr("column(0) = '" + tag + "' and column(1) " + op1 + " " + rest.substr(0, hh) + " and column(2) " + op2 + " " + rest2, q) ){ std::printf("BAD-EXPRESSION\n"); std::fflush(stdout); continue; }
+      e = q;
+    }
     else if( kind == 'R' || kind == 'K' ){
       std::stringstream ss(line.substr(2)); std::string tag, op, rest; ss >> tag >> op; std::getline(ss, rest); idcol = 2;
       qtl::expr tagq; parse_expr("column(0) = '" + tag + "'", tagq);
