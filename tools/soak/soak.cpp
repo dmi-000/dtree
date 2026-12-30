@@ -110,7 +110,7 @@ int main(int argc, char **argv){
     return lex::scalar(std::string(strv[g()%6]));
   };
   long failures=0, queries=0, shortcut_leaves=0;
-  unsigned long lookup_queries=0, seeks=0;
+  unsigned long lookup_queries=0, seeks=0, prefiltered=0;
   std::signal(SIGALRM, on_stall);
   std::signal(SIGPROF, on_alarm);   // CPU time, not wall clock: a paused or starved process is not a hang
   for( long seed=first; seed<first+seeds; ++seed ){
@@ -219,13 +219,13 @@ int main(int argc, char **argv){
         std::set<Row> got, want;
         for( auto r : s[std::vector<lex::scalar>{}][build(q)] ){ Row k; for( auto &c : r ){ k.push_back(enc(c)); } got.insert(k); }
         for( auto &r : model ){ if( eval(q,r)==2 ){ want.insert(r); } }
-        ++lookup_queries; seeks += traversal_stats::leaves_sought;
+        ++lookup_queries; seeks += traversal_stats::leaves_sought; prefiltered += traversal_stats::tail_prefiltered;
         if( got != want ){ fail("lookup: got " + std::to_string(got.size()) + " rows, expected " + std::to_string(want.size())); break; }
       }
     }
     if( failures==0 && (seed-first)%10==9 ){ std::cerr << "seeds up to " << seed << " ok\n"; }
   }
   arm(0);
-  std::cerr << "soak: " << seeds << " seeds, " << queries << " queries (" << arith_queries << " with arithmetic), " << shortcut_leaves << " leaves accepted whole, " << lookup_queries << " lookups (" << seeks << " leaves sought), " << failures << " failures\n";
+  std::cerr << "soak: " << seeds << " seeds, " << queries << " queries (" << arith_queries << " with arithmetic), " << shortcut_leaves << " leaves accepted whole, " << lookup_queries << " lookups (" << seeks << " leaves sought, " << prefiltered << " tail rows rejected by their bytes), " << failures << " failures\n";
   return failures ? 1 : 0;
 }

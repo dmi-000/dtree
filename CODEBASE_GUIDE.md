@@ -395,7 +395,7 @@ bytes, copies nothing, and checks `block::generation()` after every row it hands
 `std::runtime_error` if the store was modified while the query was reading it. Do not insert or delete
 inside a loop over a query's results; collect first (as SQL `DELETE` does).
 A point bound on column 0, narrowed further by bounds on columns 1, 2, ... while the earlier ones are points (the sorted part is ordered by the whole row; `block::lower_in/upper_in`), that leaves at most `leaf_seek_max_run` (256) rows is SOUGHT (`use_leaf_seek`): binary search in the sorted part, the unsorted tail read whole, and no failures sampled, so a
-lookup by id does not split the leaf at the id (ascending ids used to build a chain one vertex per lookup). Ranges and wide points are read whole because their failures teach the splits (§54, §55): DESIGN_NOTES §66.
+lookup by id does not split the leaf at the id (ascending ids used to build a chain one vertex per lookup). Ranges and wide points are read whole because their failures teach the splits (§54, §55): DESIGN_NOTES §66; the unsorted tail of a sought leaf is filtered by the column bytes before any row is expanded (`use_tail_prefilter`, §66f).
 
 `split_leaf` is *choose, then apply*: `for_each_split_candidate` / `choose_split` pick a column and boundary
 from the query's hints and the samples (nothing is changed); `split_at_path(lattice, path, column,

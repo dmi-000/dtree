@@ -66,6 +66,7 @@ struct traversal_stats {
   // leaves of which only a run of the sorted part was read, found by binary search on a bound on column 0 in the predicate (search_leaf, tree.h use_leaf_seek); the rows of the sorted
   // part that were not read (neither evaluated nor counted in leaf_rows_evaluated); and the rows of the unsorted tail, which are always read.
   inline static unsigned long leaves_sought = 0;
+  inline static unsigned long tail_prefiltered = 0;   // tail rows of a sought leaf rejected by their column bytes, without being expanded or evaluated
   inline static unsigned long leaf_rows_skipped = 0;
   inline static unsigned long leaf_tail_rows_read = 0;
   // COUNT: leaves counted without reading their rows (store::count_sink), and the rows counted so
@@ -82,6 +83,7 @@ struct traversal_stats {
     leaf_rows_evaluated = 0;
     rows_yielded = 0;
     leaves_sought = 0;
+    tail_prefiltered = 0;
     leaf_rows_skipped = 0;
     leaf_tail_rows_read = 0;
   }
@@ -90,7 +92,7 @@ struct traversal_stats {
        << ", vertices_pruned=" << vertices_pruned
        << ", leaf_rows_evaluated=" << leaf_rows_evaluated
        << ", rows_yielded=" << rows_yielded
-       << ", leaves_sought=" << leaves_sought << ", leaf_rows_skipped=" << leaf_rows_skipped << ", leaf_tail_rows_read=" << leaf_tail_rows_read
+       << ", tail_prefiltered=" << tail_prefiltered << ", leaves_sought=" << leaves_sought << ", leaf_rows_skipped=" << leaf_rows_skipped << ", leaf_tail_rows_read=" << leaf_tail_rows_read
        << ", leaves_accepted=" << leaves_accepted << ", rows_accepted=" << rows_accepted << "}\n";
   }
 };
@@ -2376,6 +2378,8 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       // split: a point lookup no longer splits the lattice at every id).
       std::size_t run_lo = 0, run_hi = blk.size(), tail_from = blk.size();
       bool sought = false;
+      struct col_bound{ int c; std::optional<std::string> lo, hi; };
+      std::vector<col_bound> tail_bounds;   // of a sought leaf: the bounds of every column the predicate bounds (necessary for any row that can pass)
       if( qtl::use_leaf_seek && e.has_value() && blk.sorted_rows() > 0 ){
         // The sorted part is ordered by the whole row, so rows that agree on columns 0 to c-1 are sorted on column c: bounds on column 0, then (when column 0 is a POINT) on column 1, and so on,
         // narrow one contiguous run. Column 0 must be a point (a range is read whole: its failures split the leaf at its ends, section 54); a later column may be a point (and the next is tried)
@@ -2395,6 +2399,9 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
         // The limit is a judgement, not a measurement.
         if( narrowed && hi - lo <= qtl::leaf_seek_max_run ){
           run_lo = lo; run_hi = hi; tail_from = blk.sorted_rows(); sought = true;
+          if( qtl::use_tail_prefilter && blk.tail_rows() > 0 ){
+            for( int c = 0; c < qtl::leaf_seek_max_columns; ++c ){ auto bd = e.value().column_bounds(c); if( bd.lo || bd.hi ){ tail_bounds.push_back({c, std::move(bd.lo), std::move(bd.hi)}); } }
+          }
           ++traversal_stats::leaves_sought;
           traversal_stats::leaf_rows_skipped += blk.sorted_rows() - (hi - lo);
           traversal_stats::leaf_tail_rows_read += blk.size() - blk.sorted_rows();
@@ -2406,6 +2413,14 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
 	if( to <= from ){ continue; }
 	auto it = blk.cursor_at(from);
 	for( std::size_t idx = from; idx < to; ++idx, ++it ){
+	  if( rg == 1 && !tail_bounds.empty() ){          // a tail row whose column lies outside the bounds cannot satisfy the predicate (a row without the column cannot either): no expansion, no evaluation
+	    const row_cursor rc = *it; bool maybe = true;
+	    for( auto const &b : tail_bounds ){
+	      const auto cv = rc.column_view((std::size_t)b.c);
+	      if( !cv || (b.lo && *cv < std::string_view(*b.lo)) || (b.hi && std::string_view(*b.hi) < *cv) ){ maybe = false; break; }
+	    }
+	    if( !maybe ){ ++traversal_stats::tail_prefiltered; continue; }
+	  }
 	  row i = (*it).expand();
 	  TRACE(std::cerr << "i = " << i << "\n"; );
 	  ++traversal_stats::leaf_rows_evaluated;
@@ -4425,6 +4440,54 @@ using namespace lex::literals;
       assert(verts[1][2] <= verts[0][2]);       // (rows evaluated is not comparable here: once the lattice has learned, whole leaves are accepted without evaluating a row, so the switch-off run can evaluate fewer rows than there are matches)
       qtl::store::root.clear();
       std::cerr << "§45i composite seek PASSED\n";
+    }
+
+    // §45j the unsorted tail of a sought leaf: a row whose column bytes lie outside the bounds the predicate puts on that column is rejected before it is expanded or evaluated
+    // (use_tail_prefilter; before, every lookup evaluated every tail row, about 0.5 us each, which was then as costly as the lookup). Answers against a model, tail present, prefilter on and
+    // off, for id lookups, pair lookups, ranges on the second column and an OR (the hull of bounds); control: with the switch off the rows evaluated must be far higher.
+    {
+      using qtl::op;
+      const int N = 6000;
+      auto c0 = qtl::expr(op::column, std::string("0")), c1 = qtl::expr(op::column, std::string("1"));
+      auto lit = [](const auto &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+      auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+      std::vector<qtl::row> rows;
+      for( int i=0; i<N; ++i ){ rows.push_back(qtl::row{lex::scalar(lex::number((double)(i%60))), lex::scalar(lex::number((double)(i/60))), lex::scalar(lex::number((double)i))}); }
+      auto adm = [](const qtl::expr &e, const qtl::row &r){
+        std::vector<qtl::interval> ivv; for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+        return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e).admits(qtl::intvec<lex::scalar>(ivv));
+      };
+      auto want_of = [&](const qtl::expr &e){ std::set<qtl::row> w; for( auto const &r : rows ){ if( adm(e, r) == qtl::kleen::T ){ w.insert(r); } } return w; };
+      auto eq = [&](const qtl::expr &c, double v){ return bin(op::equal_to, c, lit(v)); };
+      auto AND = [&](const qtl::expr &a, const qtl::expr &b){ return bin(op::logical_and, a, b); };
+      auto OR = [&](const qtl::expr &a, const qtl::expr &b){ return bin(op::logical_or, a, b); };
+      std::vector<qtl::expr> qs;
+      for( int k=0; k<150; ++k ){ qs.push_back(AND(eq(c0, (k*7)%60), eq(c1, (k*13)%100))); }                              // pairs (about 1 row each)
+      for( int k=0; k<30; ++k ){ qs.push_back(AND(eq(c0, k), AND(bin(op::greater_equal, c1, lit((double)(k%50))), bin(op::less, c1, lit((double)(k%50+2)))))); }   // a range on column 1
+      for( int k=0; k<30; ++k ){ qs.push_back(OR(AND(eq(c0, k), eq(c1, 3)), AND(eq(c0, k), eq(c1, 40)))); }               // the hull of two points on column 1
+      int f45j = 0; unsigned long evals[2] = {0, 0}, skipped = 0;
+      for( int on=0; on<2; ++on ){
+        qtl::use_tail_prefilter = on!=0;
+        qtl::store::root.clear();
+        qtl::test epl;
+        for( auto const &r : rows ){ epl[qtl::row()] = r; }
+        std::size_t tail = 0; for( auto &kv : *qtl::store::root.m ){ if( kv.second && kv.second->is_leaf() ){ tail += kv.second->leaf().tail_rows(); } }
+        if( tail < 64 ){ ++f45j; std::cerr << "§45j FAIL the test needs an unsorted tail (has " << tail << " rows)\n"; }
+        qtl::traversal_stats::reset();
+        for( auto const &q : qs ){
+          const auto want = want_of(q);
+          std::set<qtl::row> got; for( auto r : epl.s[q] ){ got.insert(r); }
+          if( got != want ){ ++f45j; std::cerr << "§45j FAIL prefilter " << on << ": want " << want.size() << " rows, got " << got.size() << "\n"; }
+        }
+        evals[on] = qtl::traversal_stats::leaf_rows_evaluated; if( on ){ skipped = qtl::traversal_stats::tail_prefiltered; }
+      }
+      qtl::use_tail_prefilter = true;
+      std::cerr << "§45j tail prefilter (" << qs.size() << " lookups, tail present): rows evaluated off " << evals[0] << " on " << evals[1] << "; tail rows rejected by their bytes " << skipped << "\n";
+      assert(f45j == 0);
+      assert(skipped > 0);
+      assert(evals[1] * 10 < evals[0]);
+      qtl::store::root.clear();
+      std::cerr << "§45j tail prefilter PASSED\n";
     }
 
     // §48 any byte sequence: stored, queried, split on, saved and loaded
