@@ -16,29 +16,51 @@ manifest = [l.split() for l in open("tests-manifest") if l.strip()]
 # name -> (build command tail, run args, expected exit code)
 JOBS = {}
 for name, code in manifest:
-    if name == "re_interval": JOBS[name] = (["re_and/re_interval_test.cpp"], [], int(code))
-    else: JOBS[name] = (["-DTEST_H=\"qtl/%s.h\"" % name, "test.cpp"], [], int(code))
-JOBS["soak"] = (["tools/soak/soak.cpp"], ["1", "20", "100"], 0)
-JOBS["soak_mixed"] = (["tools/soak/soak.cpp"], ["--mixed", "1", "20", "100"], 0)
+    if name == "re_interval": JOBS[name] = (["re_and/re_interval_test.cpp"], [], int(code), name, {})
+    else: JOBS[name] = (["-DTEST_H=\"qtl/%s.h\"" % name, "test.cpp"], [], int(code), name, {})
+JOBS["soak"] = (["tools/soak/soak.cpp"], ["1", "20", "100"], 0, "soak", {})
+JOBS["soak_mixed"] = (["tools/soak/soak.cpp"], ["--mixed", "1", "20", "100"], 0, "soak", {})     # the same program, one more flag: built once
+# Tests that read their inputs from stdin (string, number, interval, expr, container, sql, out) do nothing under /dev/null, which is how `make check` phase 1 runs them: their real test is phase 2, a shuffled
+# corpus (fuzz/<name>.in/*) piped in. Each gets a second unit `<name>:corpus`, the corpus in sorted order (not shuffled, so a run is repeatable). The corpus files are made by `make tests` (the first `make check` makes them).
+for _n in ("out", "string", "container", "number", "interval", "expr", "sql"):
+    if _n in JOBS and os.path.isdir("fuzz/%s.in" % _n):
+        _j = JOBS[_n]; JOBS[_n + ":corpus"] = (_j[0], _j[1], _j[2], _j[3], dict(_j[4], _STDIN="fuzz/%s.in" % _n))
+def stdin_for(env, name):
+    """(stdin object, env without the private _STDIN key): the concatenated corpus files, in sorted order, for a corpus unit."""
+    env = dict(env); sd = env.pop("_STDIN", None)
+    if not sd: return subprocess.DEVNULL, env
+    path = os.path.join(OUT, "stdin_" + name.replace(":", "_")); os.makedirs(OUT, exist_ok=True)
+    with open(path, "wb") as f:
+        for fn in sorted(glob.glob(os.path.join(ROOT, sd, "*"))): f.write(open(fn, "rb").read())
+    return open(path, "rb"), env
+def add_store_sections():
+    """If the instrumented store binary exists and lists its sections (DTREE_LIST_SECTIONS), add one job per section: `store:<id>` runs the same binary with DTREE_SECTIONS=<id> (the store test is then judged section by section)."""
+    b = os.path.join(BIN, "store")
+    if not os.path.exists(b): return
+    r = subprocess.run([b], env=dict(os.environ, DTREE_LIST_SECTIONS="1", LLVM_PROFILE_FILE="/dev/null"), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    for sid in [l.strip() for l in r.stdout.splitlines() if l.strip()]: JOBS["store:" + sid] = (JOBS["store"][0], [], 0, "store", {"DTREE_SECTIONS": sid})
+    del JOBS["store"]
+add_store_sections()
 def tool(n): return subprocess.check_output(["xcrun", "--find", n], text=True).strip() if shutil.which("xcrun") else shutil.which(n)
 def names(rest): return rest or list(JOBS)
 def build(ns):
     os.makedirs(BIN, exist_ok=True)
     for n in ns:
-        out = os.path.join(BIN, n)
+        out = os.path.join(BIN, JOBS[n][3])
         if os.path.exists(out): continue
         tail = JOBS[n][0]; cmd = [CXX] + FLAGS + [t.strip('"') if t.startswith('-DTEST_H') is False else t for t in tail] + ["-o", out]
         print("build", n, flush=True); subprocess.run(cmd, check=True)
 def run(ns):
     os.makedirs(PROF, exist_ok=True); procs = []
     for n in ns:
-        raw = os.path.join(PROF, n + ".profraw"); data = os.path.join(PROF, n + ".profdata")
+        fn = n.replace(":", "_"); raw = os.path.join(PROF, fn + ".profraw"); data = os.path.join(PROF, fn + ".profdata")
         if os.path.exists(data): continue
-        env = dict(os.environ, LLVM_PROFILE_FILE=raw, ASAN_OPTIONS="detect_leaks=0")
+        env = dict(os.environ, LLVM_PROFILE_FILE=raw, ASAN_OPTIONS="detect_leaks=0", **JOBS[n][4])
         cwd = ROOT
         if n.startswith("soak"):                      # the soak saves to build/soak_<seed>.tmp: one directory per job, or two soaks running together overwrite each other's files
             cwd = os.path.join(OUT, "cwd_" + n); os.makedirs(os.path.join(cwd, "build"), exist_ok=True)
-        p = subprocess.Popen([os.path.join(BIN, n)] + JOBS[n][1], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, cwd=cwd)
+        sin, env = stdin_for(env, n)
+        p = subprocess.Popen([os.path.join(BIN, JOBS[n][3])] + JOBS[n][1], stdin=sin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, cwd=cwd)
         procs.append((n, p, raw, data))
         if len(procs) >= int(os.environ.get("JOBS", "4")): fin(procs.pop(0))
     for x in procs: fin(x)
@@ -49,9 +71,9 @@ def fin(x):
 def export(ns):
     os.makedirs(LCOV, exist_ok=True)
     for n in ns:
-        o = os.path.join(LCOV, n + ".lcov")
+        fn = n.replace(":", "_"); o = os.path.join(LCOV, fn + ".lcov")
         if os.path.exists(o): continue
-        r = subprocess.run([tool("llvm-cov"), "export", "-format=lcov", "-instr-profile=" + os.path.join(PROF, n + ".profdata"), os.path.join(BIN, n), "-ignore-filename-regex=(boost|/Applications/|/opt/homebrew/|test\\.cpp|tools/|_test\\.cpp)"], capture_output=True, text=True, check=True)
+        r = subprocess.run([tool("llvm-cov"), "export", "-format=lcov", "-instr-profile=" + os.path.join(PROF, fn + ".profdata"), os.path.join(BIN, JOBS[n][3]), "-ignore-filename-regex=(boost|/Applications/|/opt/homebrew/|test\\.cpp|tools/|_test\\.cpp)"], capture_output=True, text=True, check=True)
         open(o, "w").write(r.stdout); print("export", n, flush=True)
 NAMES = collections.defaultdict(set)       # (file, line) -> mangled names of the functions that start there
 def parse(path):
@@ -70,7 +92,7 @@ def ranges(ls):
         else: out.append([x, x])
     return ", ".join(str(a) if a == b else "%d-%d" % (a, b) for a, b in out)
 def report(ns):
-    data = {n: parse(os.path.join(LCOV, n + ".lcov")) for n in ns if os.path.exists(os.path.join(LCOV, n + ".lcov"))}
+    data = {n: parse(os.path.join(LCOV, n.replace(":", "_") + ".lcov")) for n in ns if os.path.exists(os.path.join(LCOV, n.replace(":", "_") + ".lcov"))}
     ns = list(data)
     alllines = set(); allfuncs = set()
     for n in ns: alllines |= set(data[n][0]); allfuncs |= set(data[n][1])

@@ -40,6 +40,10 @@ A failing unit gets `n = 1` for the next gates, and every unit whose covered set
 ### 4.5 Rolling seeds
 The soak's seeds are a window that moves each gate (20 seeds per gate, seeds `20g .. 20g+19`) except the pinned ones: at the same cost per gate the suite has sampled `20 * gates` different seeds after a while. A sampled count is a lower bound (DESIGN principle): the ledger states the number of seeds run in total, not "0 failures" without it.
 
+## 3a. Addendum 2026-12-30: stdin-driven units and pilot results
+
+A unit is a binary plus a stdin source. string, number, interval, expr, container, sql and out read stdin; under /dev/null they run nothing, so their unit is `<name>:corpus` (sorted corpus files on stdin, `coverage.py stdin_for`). The pilot confirms it: `string:corpus` kills `string_complement`, `string` does not. Corpora are tiny (69-450 B); growing them is stream B work. Three of eight planted faults are caught by one unit only (affine_hint_flip: store:45f; plain_number_wrong: store:45g; interval_guard_off: pinned soak seed 144), so those units are not candidates for sporadic demotion until a second guard exists; a defaults test (switch values asserted) is the cheap one for the interval guard. Pilot faults are clustered where work was done; zero kills means "not distinguished", not "redundant".
+
 ## 5. Redundancy and missed coverage
 ### 5.1 When a unit is redundant
 By coverage alone: its covered lines are a subset of the union of the others'. That is necessary and NOT sufficient: a unit can check other values on the same lines. So redundancy is decided by planted faults: a unit is dropped (or demoted to the sporadic tier with a large `n`) only if every fault it kills is also killed by a retained unit. The mutation set is small and curated per layer (number encoding, interval operations, string comparison, store routing, the seek; the soak controls are the existing examples): about 5 to 10 faults per layer, each a script that plants it in a temporary copy (as `seek_control.py` does). The result is a unit-by-fault kill matrix, kept in the repo, which is also the record of how strong each test is.
@@ -72,9 +76,43 @@ A randomized or data-driven unit must prove that it reached what it exists to te
 - **Reproducibility** of a failing sporadic run needs the gate number and seeds logged: the planner prints both.
 - **Maintenance:** the registry and ledger are more machinery to keep correct; a planner bug that skips a unit it should run is silent. Mitigation: dry-run comparison, a control (a planted fault in a covered line must make the planner select a unit that kills it).
 
-## 8. Decisions for the owner
+## 8. Three streams (owner's principles, 2026-12-30)
+The owner's statement: new code is tested thoroughly before it is pushed; old, well-tested code need not be retested every time, but new code may call old code in new ways or hand it new values; reliable code can still hide bugs, so there must be ongoing tests with different inputs probing other conditions and untested corners, without requiring the gates to do all of that every time; and old and new code are compared for PERFORMANCE on consistent input. That makes three streams with different rules, and sections 4 to 6 above are the first of them; the decisions are in section 9.
+
+### 8.1 Stream A, the gate: new code thoroughly, old code by cache and sample
+- **A change is not only its own lines.** The impact tier (4.1) selects units by the lines they reach; the owner's point adds the BOUNDARY: (1) the CALLERS of a changed function (units that reach a call site of it) run, since its results changed; (2) the CALLEES it now calls in a new way (new argument values, a new order of calls) are exercised through the changed code, not by their own old tests, which feed them the old values. So a change to `qtl/` carries (a) a unit that reaches each changed function (diff coverage, 5.4), (b) a **reach counter with a floor** for the new path (5.3), (c) a **differential oracle**: the old behaviour kept behind a switch and compared on the same random workload, answers identical, counters different (done by hand this session for the leaf seek, the tail prefilter, the sampled splits and the arithmetic ranges; made a rule here), and (d) a **planted-fault control** that the new unit kills (`seek_control.py` is the pattern).
+- **Old code that a change does not touch** is skipped by the results cache and visited by the sporadic tier (4.2, 4.3); its `n` follows its record.
+- The gate's cost is therefore proportional to the size and reach of the change, not to the size of the suite.
+
+### 8.2 Stream B, exploration: different inputs, untested corners, outside the gate
+Runs in the background and between gates, never blocks a push, and its findings enter stream A as pinned units.
+- **B1 rolling seeds:** the soak (and any seeded unit) runs further seeds than the gate does, a larger window each time (hundreds of seeds, more rounds), with the cumulative number of seeds and of distinct generated conditions logged. A sampled count is a lower bound; the ledger says how many.
+- **B2 wider generators:** vary what the gate holds fixed: leaf sizes, value pools, number of columns, strings with NUL, junk bytes, infinities, short rows, duplicate rows, bulk loads with few or many distinct leading values, tails of every length, merge timing, save and reload. The parameter space is stated and each run draws from it; the run records which cells it visited.
+- **B3 targets from the coverage report:** every unreached line or function (REPORT.md) is a target; a generator or a unit is written until it reaches it (or the code is declared dead and removed). The ratchet (5.4) keeps the list from growing.
+- **B4 differential modes:** every optimization switch pair (seek, tail prefilter, sampled splits, arithmetic ranges, leaf ranges, whole-leaf shortcut, count shortcut) is run on the same random workload with the switch on and off; answers must be equal. This covers combinations of switches the gate never tries together.
+- **B5 other builds:** the same randomized units under ASan and UBSan, the release build (`NDEBUG`), another compiler (g++), another optimization level; each is a different failure class.
+- **B6 quality of the tests themselves:** the planted-fault pilot is rerun now and then and its kill matrix compared; a fault that nothing kills is a task.
+- **B7 triage:** a failure found here is minimized (smallest seed, rounds, rows), reproduced with the logged seed, fixed, and added to the pinned corpus (stream A) with the fault that exposed it.
+Resource rule: B runs while the machine is idle or on a schedule; it is allowed to be slow and to be killed; it does not share a machine with a timing measurement of stream C.
+
+### 8.3 Stream C, performance: old against new, on the same input
+- **Fixed inputs.** `tools/bench/` (mixed benchmark with seed and checksums, composite lookup, seek cutoff, the 200,000-row benchmark, the unique-id and tail probes). The inputs are generated from seeds, their checksums are recorded, and the answers must equal the old version's before any time is compared.
+- **Deterministic first.** The engine's counters (`traversal_stats`: vertices visited, rows evaluated, leaves, leaves sought, tail rows rejected, lattice size) are exact and noise-free: they are GATED, with the accepted value kept per benchmark (for example the 19-kind mixed benchmark: 4,133 leaves, 8,265 vertices). A change that moves them must say so. Times are measured in CPU time or instructions retired (wall-clock was off by 2 times on this machine, AGENTS.md) and are ADVISORY.
+- **Paired A/B.** Old and new binaries are built from the baseline commit and the change, run alternately on the same input several times, and compared as ratios with their spread; the baseline commit is the last one that passed the full gate. A difference counts only beyond the spread of the pairs.
+- **A ledger of baselines** (per benchmark, input hash, compiler, machine): `tools/bench/BASELINE.md` holds the human-readable numbers; a machine-readable file next to it holds what the planner compares against. It is updated when a change is accepted, with the reason.
+- **When it runs:** on a change to code the benchmark reaches (the impact tier, using the same coverage map), and in the sporadic tier otherwise; the full set before a push that changes the engine.
+- **Known limit:** the benchmarks are the ones we wrote (and the lookups, joins, sorted probes and the SQL layer have fewer than the point lookups); a regression in a shape nothing measures is invisible. Stream B3 applies to benchmarks too: list the code paths no benchmark reaches.
+
+Note (owner, 2026-12-30): CPU time also depends on whether the process ran on a fast or a slow core (and on niced background load), so a time is a weak signal even as CPU time. Only exact counters (leaves, vertices, rows evaluated, sought, prefiltered) may gate; times are advisory and, to compare old and new, must be paired A/B runs, interleaved, repeated, reported as a ratio with its spread, never as one number against a stored baseline.
+
+### 8.4 What this changes in the build order (section 6)
+Add after step 4: (4b) the differential-oracle rule and the reach floors in the gate; (4c) the benchmark ledger with the counter gates and the paired A/B runner; (5b) stream B as a scheduled job (the soak with larger windows and the generator parameter space; the switch-pair modes) with its own log and the pinned corpus it feeds.
+
+## 9. Decisions for the owner
 1. Is "the more reliable, the larger n" the intended reading, and how large a share of a gate may the sporadic tier cost?
 2. May the usual gate run the store sections once, under the sanitizers, and plain only sporadically?
 3. Skip units by the results cache (5 to 7 above), or run every unit every gate and use selection only to reorder and to add extra seeds?
 4. Is a full run before each push to the shared remote acceptable (it keeps one full gate per push, as now)?
 5. The dead store fuzz loop: revive, or remove?
+6. Stream B: where and when does it run (this machine, idle hours, a schedule), and how long may a run take?
+7. Stream C: which counters are gated exactly, and how much CPU-time difference counts as a regression (I suggest the spread of the paired runs, and at least 10 percent)?

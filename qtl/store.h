@@ -3137,6 +3137,13 @@ TRACE( std::cerr << pl.m.base.size() << " root:" << qtl::store::root << "\n"; );
 
 
 #ifndef FUZZING
+// Which sections of this test run (DESIGN_NOTES 70). DTREE_SECTIONS=45i,55 runs only those; unset runs every section, as before; DTREE_LIST_SECTIONS=1 prints the id of each section in order and runs none.
+static bool dtree_section(const char *id){
+  if( std::getenv("DTREE_LIST_SECTIONS") ){ std::cout << id << "\n"; return false; }
+  const char *e = std::getenv("DTREE_SECTIONS"); if( !e || !*e ){ return true; }
+  const std::string want = std::string(",") + e + ",", have = std::string(",") + id + ",";
+  return want.find(have) != std::string::npos;
+}
 int main( int argc, char *argv[] ){ 
 std::ifstream in;
  std::streambuf *cinbuf;
@@ -3244,6 +3251,7 @@ using namespace lex::literals;
     // §37 JOIN validation: store T1×T2 cross product, query with column(0)==column(2)
     // T1 = {("A","1"),("B","2"),("C","3")}, T2 = {("A","x"),("B","y"),("C","z")}
     // Expected: 3 matching rows where T1.key == T2.key
+    if( dtree_section("37") )
     {
       qtl::test jpl;
       std::vector<qtl::row> t1 = {{"A"_s,"1"_s}, {"B"_s,"2"_s}, {"C"_s,"3"_s}};
@@ -3275,6 +3283,7 @@ using namespace lex::literals;
     }
 
     // §38 SEARCH/MATCH: regex operators using re_interval NFA engine
+    if( dtree_section("38") )
     {
       qtl::test rpl;
       rpl[qtl::row()] = qtl::row{"apple"_s};
@@ -3323,6 +3332,7 @@ using namespace lex::literals;
     // mutable cachevalue slot) with two different "row" column vectors,
     // mirroring how a single predicate instance is reused across rows
     // during store traversal.
+    if( dtree_section("38b") )
     {
       auto fexpr = qtl::expr(qtl::operation(qtl::op::function, std::string("NUMERIC_TO_STRING")),
                               { qtl::expr(qtl::op::column, std::string("0")) });
@@ -3349,6 +3359,7 @@ using namespace lex::literals;
     // to point values), so store results must equal the linear scan exactly.
     // (Fixed by F2: Xmatch now passes ±ε openness flags to
     // nfa_intersects_interval; the assert below is unconditional.)
+    if( dtree_section("39") )
     {
       int f2_failures = 0;
 
@@ -3443,6 +3454,7 @@ using namespace lex::literals;
     // std::terminate). Covers: root throw mid-stream, nested-child throw,
     // child throwing before its first yield (sync completion), and a root
     // throwing before any yield (rethrow from begin()).
+    if( dtree_section("40") )
     {
       struct f1_err {};
       { // direct: root yields once then throws; rethrown from operator++
@@ -3499,6 +3511,7 @@ using namespace lex::literals;
     // Queries go through cpl.s (store) with an admits()-oracle: the backing
     // store is shared across qtl::test instances, so the model/store
     // comparison wrapper would report the other blocks' rows as divergence.
+    if( dtree_section("41") )
     {
       qtl::test cpl;
       for( std::string k : {"a","b","c","d","e"} ){
@@ -3548,6 +3561,7 @@ using namespace lex::literals;
     // (b) the WARN macro/sink mechanism itself: swap in an ostringstream
     //     and invoke WARN(...) directly -- both the counter and the
     //     stream-redirection must work, independent of any store logic.
+    if( dtree_section("42") )
     {
       unsigned long before = qtl::warn_count;
       qtl::warn_stream = nullptr;
@@ -3588,6 +3602,7 @@ using namespace lex::literals;
     // around a constant literal-only subexpression vs. a column-dependent
     // one and evaluate the *same* expr node repeatedly (mirroring §38b's
     // "same mutable slot reused across rows" pattern).
+    if( dtree_section("43") )
     {
       // COUNT_CALLS(1+1): the arg subtree is lit+lit -- no column, no
       // unresolved name -- so the whole function-call node is a
@@ -3650,6 +3665,7 @@ using namespace lex::literals;
     // itself genuinely satisfy the predicate (checked via the same
     // admits()-based per-row oracle §41 uses) -- true regardless of which
     // §-block a row came from.
+    if( dtree_section("44") )
     {
       qtl::test dpl;
       std::vector<std::string> keys44;
@@ -3717,6 +3733,7 @@ using namespace lex::literals;
     // must return exactly those rows. Covers operators that must not prune
     // (arithmetic, functions: interval evaluation of them rejected ranges
     // holding matching rows) as well as those that may.
+    if( dtree_section("45") )
     {
       using qtl::op;
       qtl::test epl;
@@ -3840,6 +3857,7 @@ using namespace lex::literals;
     // range_exact). The column here holds numbers AND strings and arbitrary bytes, which share the byte space; a
     // leaf's range then spans both, and the answer over it must still hold every number's row. Compared with the
     // answer from evaluating each row; a control (a range answer one end too narrow) makes this fail.
+    if( dtree_section("45b") )
     {
       using qtl::op;
       qtl::test epl;
@@ -3893,6 +3911,7 @@ using namespace lex::literals;
     // compared with a constant pack is an ordinary scalar comparison, and does prune. Mixed numbers and strings, packs of one to
     // three components, rows of different widths. (Control, done by hand: mark PACK range_exact and answer a range with the pack of
     // the range's lower ends; this test then fails. See DESIGN_NOTES §52.)
+    if( dtree_section("45c") )
     {
       using qtl::op;
       qtl::test epl;
@@ -3957,13 +3976,19 @@ using namespace lex::literals;
     // not a leaf is counted whole (count_sink, block::distinct_rows). Rows are stored twice and three times (insert does not refuse a row
     // that is there), rows have one to three columns, the store is split by the queries between passes, a handle with a prefix is counted
     // too. Compared with counting the loop's rows (shortcut off) and with a model. Non-vacuous: leaves are counted whole, and not read.
+    if( dtree_section("45d") )
     for( int dup=0; dup<2; ++dup ){      // dup 0: every row stored once; 1: rows stored two and three times
       using qtl::op;
+      qtl::store::root.clear();      // this section's counts must not depend on the rows of the sections before it (the store is one static map): with the rows of 45c in view no leaf could be counted whole
       qtl::test epl;
       std::mt19937_64 g(45);
       std::vector<qtl::row> distinct;
+      std::set<qtl::row> drawn;
       for( int k=0; k<700; ++k ){
         qtl::row r; const int w=1+g()%3; for( int j=0;j<w;++j ){ r.push_back(lex::scalar((int)(g()%31))); }
+        // dup 0 means every row stored ONCE: a random draw that repeats an earlier row is skipped (2026-12-30; before, equal rows were stored again, a leaf holding a row twice cannot say how many different
+        // rows it has, and whether ANY leaf was counted whole below depended on how the sections before this one had split the store: run alone, none was)
+        if( !dup && !drawn.insert(r).second ){ continue; }
         for( int c=dup ? 1+g()%3 : 1; c>0; --c ){ epl[qtl::row()] = r; }                      // 1 to 3 copies when dup
         distinct.push_back(r);
       }
@@ -4038,6 +4063,7 @@ using namespace lex::literals;
 
     // §45e parts (the boundaries of a split) converts to its serialised form. The conversion called itself until 2026-12-27
     // (-Winfinite-recursion pointed at it): `ret = *this` converted back through the same operator and the stack ran out.
+    if( dtree_section("45e") )
     {
       qtl::parts p;
       for( int v : {3,1,2,2} ){ p.insert(qtl::boundary_t(lex::scalar(v), qtl::infi)); p.insert(qtl::boundary_t(lex::scalar(v), qtl::supre)); }
@@ -4052,6 +4078,7 @@ using namespace lex::literals;
     // §46 a handle's prefix restricts it: queries (and so SQL FROM, and SQL
     // DELETE, which deletes what a query returns) must not see other prefixes.
     // Also checks insert and delete after adaptive splits.
+    if( dtree_section("46") )
     {
       qtl::store s46;
       auto row = [](std::initializer_list<std::string> v){
@@ -4121,6 +4148,7 @@ using namespace lex::literals;
     }
 
     // §47 a second filter narrows the first
+    if( dtree_section("47") )
     {
       qtl::store s47;
       const std::vector<lex::scalar> t{lex::scalar(std::string("t47"))};
@@ -4141,6 +4169,7 @@ using namespace lex::literals;
     // among plain numbers. Three phases, each with the switch on and off against the model that evaluates every row: (0) numbers only, exact; (1) numbers with strings and junk bytes
     // in the same column, compared on the canonical rows only; (2) the same with the guard OFF, a control that must disagree somewhere (it did: rows were lost and rows were added).
     // The hint for an affine comparison is checked directly (the cut is at (k - b)/a and flips when a < 0).
+    if( dtree_section("45f") )
     {
       using qtl::op;
       std::vector<std::string> junk{"a","abc","x","zz","~","","\x01x","\x81","\x82\x01","\xff","\xfe\xfe","\x03\xad\xfe\xfe\xfc\xff","\x7f", std::string("a\0b",3), std::string("\0",1), std::string("\x82\0",2)};   // the last three hold a NUL byte: negating them used to assert
@@ -4238,6 +4267,7 @@ using namespace lex::literals;
     // is that rows evaluated fall. Each switch state runs on its own fresh store (numbers only). Controls: a predicate whose passes lie at BOTH ends of the column (it has no pure-fail end of its
     // own, but it shares the store with the others, whose splits it benefits from, so only its ANSWERS are judged); a predicate whose passes are scattered (price*qty = 4000: only the tails
     // can be trimmed, so a partial gain). The sixth pass is the one measured: the lattice is refined by each search of a leaf, so the first passes read almost everything.
+    if( dtree_section("45g") )
     {
       using qtl::op;
       std::mt19937_64 g(47);
@@ -4298,6 +4328,7 @@ using namespace lex::literals;
     // looking up ids in ascending (or descending) order built a chain one vertex deep per lookup, and a later lookup walked all of it. Answers must not change (point, range, OR, != and a
     // predicate with no bound on column 0, against a model, on a merged store and on one with an unsorted tail); what changes is rows read and vertices made. Control: the same lookups with
     // the switch off must make far more vertices and read more rows (a test the switch cannot fail would prove nothing).
+    if( dtree_section("45h") )
     {
       using qtl::op;
       std::mt19937_64 g(53);
@@ -4368,6 +4399,7 @@ using namespace lex::literals;
     // column 0 are sorted on column 1, and so on (use_leaf_seek, store.h search_leaf; before, only column 0 was sought, and 200 rows share each value of column 0 here, over the limit, so the
     // whole leaf was read and split at every pair). Answers against a model for points, ranges, ORs that do and do not share column 0, three columns, a bound on column 1 alone, `!=`;
     // on a merged store and one with an unsorted tail. Control: the same lookups with the switch off must visit at least four times the vertices and evaluate four times the rows.
+    if( dtree_section("45i") )
     {
       using qtl::op;
       std::mt19937_64 g(59);
@@ -4445,6 +4477,7 @@ using namespace lex::literals;
     // §45j the unsorted tail of a sought leaf: a row whose column bytes lie outside the bounds the predicate puts on that column is rejected before it is expanded or evaluated
     // (use_tail_prefilter; before, every lookup evaluated every tail row, about 0.5 us each, which was then as costly as the lookup). Answers against a model, tail present, prefilter on and
     // off, for id lookups, pair lookups, ranges on the second column and an OR (the hull of bounds); control: with the switch off the rows evaluated must be far higher.
+    if( dtree_section("45j") )
     {
       using qtl::op;
       const int N = 6000;
@@ -4491,6 +4524,7 @@ using namespace lex::literals;
     }
 
     // §48 any byte sequence: stored, queried, split on, saved and loaded
+    if( dtree_section("48") )
     {
       using std::string;
       qtl::store s48;
@@ -4547,6 +4581,7 @@ using namespace lex::literals;
     // and later range queries must still find every row. Reported by another user
     // of the library: wrong answers, then a stack overflow. Compared with a plain
     // scan; a column a row lacks makes a predicate unknown, which never matches.
+    if( dtree_section("49") )
     {
       using Key = std::string;
       using Row = std::vector<Key>;
@@ -4641,6 +4676,7 @@ using namespace lex::literals;
     // x<0 || x>=3, so such a leaf could be rejected (or accepted whole) wrongly. For every box,
     // every integer point inside must agree with the verdict: F means no point satisfies the
     // predicate, T means every point does. Boxes: bounded, (-inf,b), [a,+inf), everything.
+    if( dtree_section("50") )
     {
       using namespace qtl;
       using bt = interval::b_t;
@@ -4696,6 +4732,7 @@ using namespace lex::literals;
     // §51 arithmetic with the point at infinity (spec 5.2, rules stated by the owner 2026-12-22):
     // inf+inf, inf-inf, inf*0 and inf/inf are the universal range; inf with anything else is
     // inf; x/inf is 0; x/0 is inf unless x contains 0, then universal.
+    if( dtree_section("51") )
     {
       using namespace qtl;
       using bt = interval::b_t;
@@ -4747,6 +4784,7 @@ using namespace lex::literals;
     // col0 < 1 OR col0 > 1 with col0 > 1.5 crashed. Rows hold order-preserving byte keys (null is
     // the empty string, text is "\x40"+text, a number is "\x20" and the double's bytes with the sign
     // bit flipped, trailing zeros dropped). Each case is compared with a plain scan, Kleene logic.
+    if( dtree_section("52") )
     {
       using namespace qtl;
       auto kn = [](double d){ uint64_t u; std::memcpy(&u,&d,8); u ^= 0x8000000000000000ULL; std::string k(1,'\x20');
@@ -4846,6 +4884,7 @@ using namespace lex::literals;
     // infinity. A stored empty value (a column value, a literal) must keep string order: the least
     // string, equal to itself. The infinity that arithmetic produces compares by position (owner,
     // 2026-12-22): on the left of a comparison it is the lowest value, on the right the highest.
+    if( dtree_section("53") )
     {
       using namespace qtl;
       const std::string v[3] = {"", "a", "b"};
@@ -4885,6 +4924,7 @@ using namespace lex::literals;
     // reads. (a) the shortcut fires and saves the row evaluation; (b) rows too short for the
     // predicate's column are not returned just because the leaf's range looks like a match;
     // (c) predicates it must not trust (a function, MATCH, division) get no shortcut.
+    if( dtree_section("54") )
     {
       using namespace qtl;
       auto col = [](int i){ return expr(op::column, std::to_string(i)); };
@@ -4948,6 +4988,7 @@ using namespace lex::literals;
     // §55 a prefix handle tells the search about its prefix: the index prunes and splits on the prefix
     // columns, where it used to read every row of the store and filter afterwards. The answers are the
     // same; the rows evaluated fall once the index has learned the prefix columns.
+    if( dtree_section("55") )
     {
       using namespace qtl;
       int f55 = 0;
@@ -5007,6 +5048,7 @@ using namespace lex::literals;
     // and everything is below it), and an empty string in a query produces a pole: libc++'s hardened mode
     // aborted in section 49 and with libstdc++ the behaviour is undefined. boundary_order is a total order;
     // every triple of awkward boundaries must obey irreflexivity, asymmetry and transitivity.
+    if( dtree_section("56") )
     {
       using namespace qtl;
       std::vector<boundary_t> bs;
@@ -5044,6 +5086,7 @@ using namespace lex::literals;
     // however many queries it answers; a boundary can be CHOSEN while reading and APPLIED later to the leaf
     // holding a given row, and applying one that does not divide the leaf does nothing; and modifying the
     // store while a query reads it is an error, not stale memory.
+    if( dtree_section("57") )
     {
       using namespace qtl;
       static_assert(!std::is_polymorphic_v<block> && !std::is_polymorphic_v<vertex>, "a block must have no vtable");
@@ -5123,6 +5166,7 @@ using namespace lex::literals;
     // §58 deleting many rows in one call: the same rows go as when they are deleted one at a time, with the
     // index refined (so they are spread over several leaves) and duplicates in the list, and what is left
     // answers queries like a plain scan. Deleting one at a time rewrote a leaf per row (quadratic).
+    if( dtree_section("58") )
     {
       using namespace qtl;
       int f58 = 0;
@@ -5165,6 +5209,7 @@ using namespace lex::literals;
     // of the values it holds in every column, and a query narrows the leaf's path by it: a leaf with no
     // lower bound whose smallest value is 0 answers "x >= 0" whole, and a leaf that holds no value below 100
     // is not read for "x < 50". The ranges follow inserts and deletes.
+    if( dtree_section("59") )
     {
       using namespace qtl;
       int f59 = 0;
@@ -5225,6 +5270,7 @@ using namespace lex::literals;
     // (block::split_sorted_column0), and the halves inherit the leaf's summary ranges, which are then too wide,
     // never wrong. Every query must still agree with a plain scan, over several passes (each pass splits more), after
     // deletes and after inserts that make a tail again; and the leaves must really have been split that way.
+    if( dtree_section("60") )
     {
       using namespace qtl;
       int f60 = 0;
