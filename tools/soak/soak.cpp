@@ -99,13 +99,23 @@ int main(int argc, char **argv){
   long first = nums.size()>0 ? nums[0] : 1, seeds = nums.size()>1 ? nums[1] : 20, rounds = nums.size()>2 ? nums[2] : 200;
   const double numv[] = {-5,-1,0,0.5,1,2,3,10,100,1e6};
   const char *strv[] = {"","a","ab","b","c","zz"};
-  for( double d : numv ){ POOL[enc(lex::scalar(d))] = d; }
+  // The number pool. The pinned profile draws from the first ten values only (its inputs, and so its digest, must not change). The explore profile also draws
+  // values at the exponents where the number encoder was wrong until 2026-12-30 (DESIGN_NOTES 71: -6176 -2501 -1925 -937 -827 -62 -9 10 27 43 134 777 1333,
+  // every digit string but "1") and at their neighbours, so that a fault in the encoder's choice of exponent group, or in order across groups, fails here.
+  std::vector<double> pool(numv, numv+10);
+  if( explore ){
+    // Values the MODEL can judge: it does arithmetic in doubles, the engine exactly, so a value that `+ 1` absorbs (|x| < 1.1e-16: 1 - 2e-62 is 1.0 in a double,
+    // not below 1) would make the model, not the engine, wrong (seed 10 of --explore --mixed did exactly that with 2e-62). Exponents beyond a double (777, 1333,
+    // -937, -1925, -2501) cannot be drawn; the encoder's own test (number.h exponent_group_tests) covers every exponent.
+    for( double d : {2e10, 4294967296e1, 6.5e-9, 85321966571.0, 8.8e11, 5e9, 1e10, 9.9e9, 3e27, 1e27, 2.9e27, 5e43, 7e134, 9e-9, 2e-9} ){ pool.push_back(d); }
+  }
+  for( double d : pool ){ POOL[enc(lex::scalar(d))] = d; }
   const double AA[] = {-2,-1,0.5,1,2,3}, BB[] = {-5,0,1,10}, KK[] = {-100,-6,-1,0,0.5,1,5,10,30,100,1000,1e6,1e7,1e12,-1e6};
   long arith_queries = 0;
   if( std::getenv("SOAK_NO_GUARD") ){ qtl::use_canonical_range_guard = false; std::cerr << "soak: CONTROL: the non-plain-end guard of range arithmetic is OFF (interval.h); --mixed is expected to fail\n"; }
   auto value = [&](std::mt19937_64 &g, int c)->lex::scalar{
     bool number = mixed ? (g()%2==0) : (c!=1);        // column 1 holds text unless mixed
-    if( number ){ return lex::scalar(numv[g()%10]); }
+    if( number ){ return lex::scalar(pool[g()%pool.size()]); }          // pinned: pool.size()==10, the same draw as before
     if( g()%9==0 ){ return lex::scalar(std::string("a\0b",3)); }
     return lex::scalar(std::string(strv[g()%6]));
   };
