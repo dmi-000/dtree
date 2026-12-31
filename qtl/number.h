@@ -690,8 +690,10 @@ TABLE_CMP
 	auto ret=std::strncmp(l.data(),r.data(),std::min(l.size(),r.size()));
 	return ret==0?l.size()-r.size():ret;
       }
-      if( l.data() ){ return -1; }
-      if( r.data() ){ return 1; }
+      // A side with no digits is a schema row: it marks where its exponent BEGINS, so every number of that exponent (a side with digits) is above it.
+      // The signs were the other way until 2026-12-30: 13 exponents then filed their numbers under the previous exponent (exponent_group_tests).
+      if( l.data() ){ return 1; }
+      if( r.data() ){ return -1; }
       return 0;
     }
     int cmp(const p&p)const{
@@ -1161,6 +1163,40 @@ void o(double d){
 // Values above the supported exponents are one overflow code per sign (ff ff and
 // 01 01), which is also what the IEEE infinities mean here. The projective
 // infinity of ranges is a different thing.
+// Every exponent group (found by Chris's Claude, 2026-12-30): the encoder chooses an exponent's row of number::schema by upper_bound over rows, and
+// the row of an exponent that carries no digits (p::strcmp with a null side) must sort BELOW every number of that exponent. It sorted above, so the
+// number was filed under the previous exponent: 2e10 was stored as the bytes of 2e11, and 6.5e-9 as 1.41e-9 (13 exponents: -6176, -2501, -1925, -937, -827,
+// -62, -9, 10, 27, 43, 134, 777, 1333, for every digit string but "1"). No test looked at more than a few exponents, and the soak draws values at a few.
+// Here: for EVERY exponent from -6176 to 6144 and several digit strings, the number read back from its stored bytes alone has the digits and the exponent
+// it was made from, and the bytes of the numbers of neighbouring exponents are in value order.
+static void exponent_group_tests(){
+  int failures=0, checked=0, cur=0; std::set<int> bad_exponents;
+  auto expect=[&](const std::string &what,bool ok){ ++checked; if( !ok ){ bad_exponents.insert(cur); if( ++failures<=10 ){ std::cerr << "exponent group test FAIL: " << what << "\n"; } } };
+  auto bytes=[](const lex::number &n){ return (std::string)n.raw(); };
+  auto make=[](const std::string &digits,int e){ return digits.substr(0,1)+(digits.size()>1?"."+digits.substr(1):"")+"e"+std::to_string(e); };
+  const std::string digit_sets[]={"1","2","5","9","12","99","123456789","1234567890123456789012345678901234"};
+  for( int e=-6176; e<=6144; ++e ){
+    cur=e;
+    for( auto const &d : digit_sets ){
+      const std::string t=make(d,e);
+      const lex::number n(t);
+      const std::string b=bytes(n);
+      const lex::number back{lex::raw(b)};
+      expect( "round trip of "+t, (lex::number::sem)back==lex::number::sem(t) );
+    }
+    // the smallest and largest numbers of exponent e against those of e+1 (positive: bytes in value order)
+    if( e<6144 ){
+      const std::string top=bytes(lex::number(make("9999999999999999999999999999999999",e))), low=bytes(lex::number(make("1",e+1)));
+      expect( "9.99..e"+std::to_string(e)+" sorts below 1e"+std::to_string(e+1), top<low );
+    }
+    const std::string a=bytes(lex::number(make("1",e))), b2=bytes(lex::number(make("2",e))), c=bytes(lex::number(make("12",e)));
+    expect( "1e"+std::to_string(e)+" < 1.2e"+std::to_string(e)+" < 2e"+std::to_string(e), a<c && c<b2 );
+  }
+  if( failures ){
+    std::cerr << failures << " exponent group failure(s) of " << checked << " checks, at " << bad_exponents.size() << " exponent(s):"; for( int e : bad_exponents ){ std::cerr << " " << e; } std::cerr << "\n"; exit(1);
+  }
+  std::cerr << "exponent group tests PASSED (" << checked << " checks, every exponent -6176 to 6144)\n";
+}
 static void overflow_tests(){
   int failures=0;
   auto bytes=[](const lex::number &n){ return (std::string)n.raw(); };
@@ -1336,6 +1372,7 @@ static void number_scalar_comparison_tests(){
 }
 int main(int argc, char *argv[]){
   byte_string_tests();
+  exponent_group_tests();
   overflow_tests();
   rounding_tests();
   number_scalar_comparison_tests();
