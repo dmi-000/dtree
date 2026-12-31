@@ -20,6 +20,7 @@ for name, code in manifest:
     else: JOBS[name] = (["-DTEST_H=\"qtl/%s.h\"" % name, "test.cpp"], [], int(code), name, {})
 JOBS["soak"] = (["tools/soak/soak.cpp"], ["1", "20", "100"], 0, "soak", {})
 JOBS["soak_mixed"] = (["tools/soak/soak.cpp"], ["--mixed", "1", "20", "100"], 0, "soak", {})     # the same program, one more flag: built once
+JOBS["soak_mixed_144"] = (["tools/soak/soak.cpp"], ["--mixed", "144", "1", "100"], 0, "soak", {})     # the pinned control seed of the guard of range arithmetic (make soak, guard_control.py): the only seed that fails with the guard off
 # Tests that read their inputs from stdin (string, number, interval, expr, container, sql, out) do nothing under /dev/null, which is how `make check` phase 1 runs them: their real test is phase 2, a shuffled
 # corpus (fuzz/<name>.in/*) piped in. Each gets a second unit `<name>:corpus`, the corpus in sorted order (not shuffled, so a run is repeatable). The corpus files are made by `make tests` (the first `make check` makes them).
 for _n in ("out", "string", "container", "number", "interval", "expr", "sql"):
@@ -127,7 +128,29 @@ def report(ns):
     out.append(", ".join(redundant) if redundant else "none")
     out.append("\n(Redundant in COVERAGE only: a test with no unique line can still catch faults the others miss, because it checks different values on the same lines. See DESIGN_NOTES 70 for the mutation check.)")
     open(os.path.join(OUT, "REPORT.md"), "w").write("\n".join(out) + "\n"); print("\n".join(out[:4]))
+STAMP = os.path.join(OUT, "STAMP.json")
+def source_files():
+    fs = sorted(glob.glob("qtl/*.h") + glob.glob("qtl/*.hpp") + glob.glob("re_and/*.h") + ["test.cpp", "tools/soak/soak.cpp", "tests-manifest"])
+    return [f for f in fs if os.path.exists(f)]
+def current_stamp():
+    """{file: git blob id}; `-w` also stores each blob in the object database, so tools/gates/plan.py can diff the version the coverage was measured on against the working tree even when that version was never committed."""
+    return {f: subprocess.check_output(["git", "hash-object", "-w", f], text=True).strip() for f in source_files()}
+def check_stamp():
+    """The profiles, binaries and exports in out/ are a cache keyed by the sources they were made from. If a source has changed since, using them would report coverage of code that no longer exists: drop them (DESIGN_NOTES 70)."""
+    import json
+    now = current_stamp()
+    if os.path.exists(STAMP):
+        old = json.load(open(STAMP))
+        if old != now:
+            changed = sorted(f for f in set(old) | set(now) if old.get(f) != now.get(f))
+            print("coverage: sources changed since the cached results were made (%s%s): discarding bin/, prof/, lcov/" % (", ".join(changed[:5]), " ..." if len(changed) > 5 else ""), flush=True)
+            for d in (BIN, PROF, LCOV): shutil.rmtree(d, ignore_errors=True)
+    elif any(os.path.isdir(d) and os.listdir(d) for d in (BIN, PROF, LCOV)):
+        print("coverage: cached results with no stamp (made before stamps existed): discarding bin/, prof/, lcov/", flush=True)
+        for d in (BIN, PROF, LCOV): shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(OUT, exist_ok=True); json.dump(now, open(STAMP, "w"), indent=1)
 if __name__ == "__main__":
     if len(sys.argv) < 2: sys.exit(__doc__)
     step, rest = sys.argv[1], sys.argv[2:]; ns = names(rest)
+    if step in ("build", "run", "export"): check_stamp()
     {"build": build, "run": run, "export": export, "report": report}[step](ns)

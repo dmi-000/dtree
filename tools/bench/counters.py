@@ -8,13 +8,23 @@ Determinism is itself checked: the workload is run twice and the two outputs mus
 import json, os, re, subprocess, sys, tempfile
 ROOT = os.getcwd(); BASE = os.path.join(ROOT, "tools/bench/counters.baseline.json")
 CXX = os.environ.get("CXX", "clang++"); INC = ["-isystem", "/opt/homebrew/include"] if os.path.isdir("/opt/homebrew/include") else []
-WORKLOADS = {"mixed_19kinds_10000x10_seed1": (["10000", "10", "1", "1"], {"ARITH": "1"})}
+# name: (program, arguments, environment). `mixed` prints four counters per query kind; `all` (counters_all.cpp) prints all thirteen for a few queries that mixed
+# does not have (composite seek, tail prefilter, COUNT, nested arithmetic): the random mutants rand8_1, rand8_8, rand8_9 survived every test until it existed.
+WORKLOADS = {"mixed_19kinds_10000x10_seed1": ("mixed", ["10000", "10", "1", "1"], {"ARITH": "1"}),
+             "all_counters_10queries_6000x4_seed1": ("all", ["6000", "4", "1"], {})}
+SOURCES = {"mixed": "tools/bench/mixed.cpp", "all": "tools/bench/counters_all.cpp"}
 def build(d):
-    exe = os.path.join(d, "mixed"); subprocess.run([CXX, "-std=c++20", "-O1", "-w"] + INC + ["-iquote", ".", "tools/bench/mixed.cpp", "-o", exe], check=True, cwd=ROOT); return exe
+    exes = {}
+    for k in sorted({w[0] for w in WORKLOADS.values()}):
+        exes[k] = os.path.join(d, k); subprocess.run([CXX, "-std=c++20", "-O1", "-w"] + INC + ["-iquote", ".", SOURCES[k], "-o", exes[k]], check=True, cwd=ROOT)
+    return exes
 LINE = re.compile(r"^\s*(\d+)\s.*?visited (\d+) pruned (\d+) evaluated (\d+) yielded (\d+)\s+checksum (\w+)")
+ALLLINE = re.compile(r"^C (\d+) .*? \| (.*)$")
 def run(exe, args, env):
     r = subprocess.run([exe] + args, capture_output=True, text=True, env=dict(os.environ, **env), cwd=ROOT, check=True); out = {}
     for l in r.stdout.splitlines():
+        m = ALLLINE.match(l)
+        if m: out["query%02d" % int(m.group(1))] = {k: (v if k == "checksum" else int(v)) for k, v in (x.split("=") for x in m.group(2).split())}; continue
         m = LINE.match(l)
         if m: out["kind%02d" % int(m.group(1))] = {"visited": int(m.group(2)), "pruned": int(m.group(3)), "evaluated": int(m.group(4)), "yielded": int(m.group(5)), "checksum": m.group(6)}
         m = re.search(r"leaves (\d+), vertices (\d+)", l)
@@ -24,8 +34,8 @@ def run(exe, args, env):
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe = build(d); res = {}
-        for name, (args, env) in WORKLOADS.items():
-            a = run(exe, args, env); b = run(exe, args, env)
+        for name, (prog, args, env) in WORKLOADS.items():
+            a = run(exe[prog], args, env); b = run(exe[prog], args, env)
             if a != b: sys.exit("counters: %s is NOT deterministic (two runs differ); the gate cannot compare it" % name)
             res[name] = a
     if "--update" in sys.argv:

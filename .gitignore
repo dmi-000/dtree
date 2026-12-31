@@ -11,6 +11,7 @@ compiles/
 # apply to already-tracked paths, so no negation pattern is needed/possible
 # here -- git can't un-ignore a file inside a wholesale-ignored directory).
 fuzz/
+!/tools/fuzz/
 *.d
 *.test.log
 *.test.in
