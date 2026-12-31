@@ -1160,9 +1160,26 @@ void o(double d){
  c[sizeof(double)]='\0';
  std::cout << c << '\n';
 }
-// Values above the supported exponents are one overflow code per sign (ff ff and
-// 01 01), which is also what the IEEE infinities mean here. The projective
-// infinity of ranges is a different thing.
+// is_plain_number (DESIGN_NOTES 65): canonical AND the bytes of the shortest decimal that reads back as the same double. Arithmetic over ranges
+// is exact only among plain numbers, so a wrong answer here prunes rows wrongly. Planted fault `plain_number_wrong` (the final comparison inverted)
+// was caught by one store section only; this checks the predicate itself, in both directions, with no store.
+static void plain_number_tests(){
+  int failures=0;
+  auto expect=[&](const char *what,bool ok){ if( !ok ){ ++failures; std::cerr << "plain number test FAIL: " << what << "\n"; } };
+  for( const char *s : {"0","1","-1","9.8","0.1","0.3","1e10","123456789","20.5154","-20.5154","1e300","1e-300","3.14159","1.0000000000000002","inf","-inf"} ){
+    const lex::number n{std::string(s)};
+    expect( (std::string("plain: ")+s).c_str(), lex::is_plain_number(n) );
+  }
+  // canonical, yet not what the encoder writes for the shortest decimal of the double they read as
+  for( const char *s : {"12345678901234567890123","1.00000000000000000001","0.1000000000000000055511151231257827","9007199254740993","123456789012345678","99999999999999999"} ){
+    const lex::number n{std::string(s)};
+    expect( (std::string("canonical: ")+s).c_str(), lex::is_canonical_number(n) );
+    expect( (std::string("not plain: ")+s).c_str(), !lex::is_plain_number(n) );
+  }
+  // bytes only garbage produces: not canonical, so not plain
+  expect( "garbage bytes are not plain", !lex::is_plain_number(lex::number{lex::raw(std::string("a98389ec"))}) );
+  if( failures ){ std::cerr << failures << " plain number test failure(s)\n"; exit(1); }
+}
 // Every exponent group (found by Chris's Claude, 2026-12-30): the encoder chooses an exponent's row of number::schema by upper_bound over rows, and
 // the row of an exponent that carries no digits (p::strcmp with a null side) must sort BELOW every number of that exponent. It sorted above, so the
 // number was filed under the previous exponent: 2e10 was stored as the bytes of 2e11, and 6.5e-9 as 1.41e-9 (13 exponents: -6176, -2501, -1925, -937, -827,
@@ -1197,6 +1214,9 @@ static void exponent_group_tests(){
   }
   std::cerr << "exponent group tests PASSED (" << checked << " checks, every exponent -6176 to 6144)\n";
 }
+// Values above the supported exponents are one overflow code per sign (ff ff and
+// 01 01), which is also what the IEEE infinities mean here. The projective
+// infinity of ranges is a different thing.
 static void overflow_tests(){
   int failures=0;
   auto bytes=[](const lex::number &n){ return (std::string)n.raw(); };
@@ -1374,6 +1394,7 @@ int main(int argc, char *argv[]){
   byte_string_tests();
   exponent_group_tests();
   overflow_tests();
+  plain_number_tests();
   rounding_tests();
   number_scalar_comparison_tests();
 if( argc==1 || argv[1][0] == '<' ){

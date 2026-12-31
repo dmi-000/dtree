@@ -10,6 +10,9 @@
 #include <iostream>
 #include <random>
 using namespace qtl;
+static void shuffle_portable(std::vector<int> &v, std::mt19937_64 &g){      // std::shuffle gives a different order with libc++ and libstdc++: the counter gate's baseline must not depend on the standard library
+  for( std::size_t i = v.size(); i > 1; --i ){ std::swap(v[i - 1], v[(std::size_t)(g() % i)]); }
+}
 static double now(){ return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 int main(int argc, char **argv){
   const int N = argc > 1 ? std::atoi(argv[1]) : 10000, R = argc > 2 ? std::atoi(argv[2]) : 20;
@@ -30,7 +33,7 @@ int main(int argc, char **argv){
   // the table: c0 unique2 (0..N-1 in order), c1 unique1 (a permutation), c2 two, c3 four, c4 ten, c5 twenty, c6 onePercent, c7 tenPercent,
   // c8 twentyPercent, c9 fiftyPercent, c10 oddOnePercent (as in the Wisconsin benchmark, from unique1)
   std::vector<int> perm(N); for( int i = 0; i < N; ++i ){ perm[i] = i; }
-  std::shuffle(perm.begin(), perm.end(), rng);
+  shuffle_portable(perm, rng);
   store s; store::root.clear();
   double t_load = now();
   for( int i = 0; i < N; ++i ){

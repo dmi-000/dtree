@@ -1166,6 +1166,17 @@ using namespace std::string_literals;
     if( ok ){ sa << a.eval(); sb << b.eval(); ok=sa.str()==sb.str(); }
     if( !ok ){ ++failures; std::cerr << "syntax test FAIL: \"" << c.in << "\" is not \"" << c.same_as << "\"\n"; }
   }
+  // a chained comparison is ONE interval whose ends keep their operators (random mutant rand7_5, `cl == op::less` -> `!=`, survived every test until this):
+  // the lower bound is open for < and closed for <=, and so is the upper. 1 and 3 are the encoded strings \x82 and \x86.
+  struct { const char *in, *want; } chains[]={
+    {"1 < x::x < 3",   "( \"\\x82\"_s < x::x < \"\\x86\"_s )"},   {"1 <= x::x < 3",  "( \"\\x82\"_s <= x::x < \"\\x86\"_s )"},
+    {"1 < x::x <= 3",  "( \"\\x82\"_s < x::x <= \"\\x86\"_s )"},  {"1 <= x::x <= 3", "( \"\\x82\"_s <= x::x <= \"\\x86\"_s )"},
+  };
+  for( auto const &c : chains ){
+    qtl::expr r; std::stringstream so;
+    const bool ok=parsed(c.in,r) && (so << r.eval(), so.str()==c.want);
+    if( !ok ){ ++failures; std::cerr << "syntax test FAIL: chained comparison \"" << c.in << "\" evaluates to \"" << so.str() << "\", not \"" << c.want << "\"\n"; }
+  }
   // names that merely start with a keyword stay names
   for( const char *in : {"ANDY","orange","notes","a < nota","info+1","nancy==1","infinity","inf_x < 2"} ){
     qtl::expr r;

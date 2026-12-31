@@ -3248,6 +3248,68 @@ using namespace lex::literals;
      TRACE( qtl::store::dumpconfluence(); )
     }
 
+    // §36d Defaults. Every switch and tuning constant that the library ships with, asserted, so that a change
+    // is a decision made here and in DESIGN_NOTES, not a leftover from an experiment. Several planted faults
+    // (interval_guard_off, tail_prefilter_off) were caught only by one randomized run; this catches them at once.
+    // Touches no store state.
+    if( dtree_section("36d") )
+    {
+      int bad=0;
+      auto expect=[&](const char *name, bool ok){ if( !ok ){ std::cerr << "default changed: " << name << "\n"; ++bad; } };
+      expect( "use_function_ranges",           qtl::use_function_ranges );
+      expect( "use_arithmetic_ranges",         qtl::use_arithmetic_ranges );
+      expect( "use_sampled_split_candidates",  qtl::use_sampled_split_candidates );
+      expect( "use_leaf_seek",                 qtl::use_leaf_seek );
+      expect( "use_tail_prefilter",            qtl::use_tail_prefilter );
+      expect( "use_canonical_range_guard",     qtl::use_canonical_range_guard );
+      expect( "store::use_leaf_ranges",        qtl::store::use_leaf_ranges );
+      expect( "store::split_on_read",          qtl::store::split_on_read );
+      expect( "block::auto_merge",             qtl::block::auto_merge );
+      expect( "leaf_seek_max_columns==8",      qtl::leaf_seek_max_columns==8 );
+      expect( "leaf_seek_max_run==256",        qtl::leaf_seek_max_run==256 );
+      expect( "block::merge_fraction==16",     qtl::block::merge_fraction==16 );
+      expect( "block::merge_min_tail==64",     qtl::block::merge_min_tail==64 );
+      if( bad ){ std::cerr << bad << " default(s) differ from DESIGN_NOTES\n"; exit(1); }
+      std::cerr << "§36d: " << 13 << " defaults as documented\n";
+    }
+
+    // §36e Hints of an affine predicate, no store. `a*col + b <op> k` cuts at x0 = (k-b)/a; the boundary lies just above x0 for > and <=
+    // when a > 0, and the other way when a < 0 (the operator flips). Expected values are worked out by hand below, not by the formula in
+    // tree.h: for 2x+1 > 995 the passes are x > 497, so the cut is above 497; for -2x > 10 they are x < -5, so the cut is below -5.
+    // Second guard for the planted fault affine_hint_flip (was caught only by §45f). Touches no store state.
+    if( dtree_section("36e") )
+    {
+      int bad=0;
+      using qtl::op;
+      auto c0 = qtl::expr(op::column, std::string("0"));
+      auto lit = [](const auto &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+      auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+      auto lin = [&](double a, double b){ return bin(op::plus, bin(op::multiplies, c0, lit(a)), lit(b)); };
+      auto cuts = [](const auto &h, double v, qtl::sign s){ auto it = h.find(0); return it != h.end() && it->second.count(qtl::boundary_t(lex::scalar{lex::number(v)}, s)) == 1; };
+      struct one{ op o; double a, b, k; double x0; bool above; const char *what; };
+      const one table[] = {
+        { op::greater,       2,  1, 995,  497, true, "2x+1 > 995: x > 497" },
+        { op::less_equal,    2,  1, 995,  497, true, "2x+1 <= 995: x <= 497" },
+        { op::greater_equal, 2,  1, 995,  497, false, "2x+1 >= 995: x >= 497" },
+        { op::less,          2,  1, 995,  497, false, "2x+1 < 995: x < 497" },
+        { op::greater,      -2,  0,  10,   -5, false, "-2x > 10: x < -5" },
+        { op::less_equal,   -2,  0,  10,   -5, false, "-2x <= 10: x >= -5, cut at -5 from below" },
+        { op::greater_equal,-2,  0,  10,   -5, true, "-2x >= 10: x <= -5" },
+        { op::less,         -2,  0,  10,   -5, true, "-2x < 10: x > -5" },
+        { op::greater,      -4,  8,   0,    2, false, "-4x+8 > 0: x < 2" },
+        { op::less,         -4,  8,   0,    2, true, "-4x+8 < 0: x > 2" },
+      };
+      for( const auto &t : table ){
+        auto h = bin(t.o, lin(t.a,t.b), lit(t.k)).hints();
+        if( !cuts(h, t.x0, t.above ? qtl::sign(1) : qtl::sign(-1)) ){ ++bad; std::cerr << "§36e FAIL hint of " << t.what << "\n"; }
+        // and not the other side: one cut at x0, not two
+        if( cuts(h, t.x0, t.above ? qtl::sign(-1) : qtl::sign(1)) ){ ++bad; std::cerr << "§36e FAIL hint of " << t.what << " also cuts the other side\n"; }
+      }
+      { auto h = bin(op::equal_to, lin(-2,0), lit(10)).hints(); if( !cuts(h,-5,qtl::infi) || !cuts(h,-5,qtl::supre) ){ ++bad; std::cerr << "§36e FAIL hint of -2x = 10 (both sides)\n"; } }
+      if( bad ){ std::cerr << bad << " hint failure(s)\n"; exit(1); }
+      std::cerr << "§36e: " << (sizeof table/sizeof *table) << " affine hints as worked out by hand\n";
+    }
+
     // §37 JOIN validation: store T1×T2 cross product, query with column(0)==column(2)
     // T1 = {("A","1"),("B","2"),("C","3")}, T2 = {("A","x"),("B","y"),("C","z")}
     // Expected: 3 matching rows where T1.key == T2.key

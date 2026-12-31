@@ -17,6 +17,9 @@ FAULTS = {   # name: (layer, file, old text, new text)
  "tail_prefilter_off":  ("store",    "qtl/store.h",    "(b.lo && *cv < std::string_view(*b.lo))", "(b.lo && *cv <= std::string_view(*b.lo))"),
  "seek_narrows_past_range": ("store", "qtl/store.h",   "          if( c == 0 && !point ){ break; }\n", ""),
 }
+_MUT = os.path.join(ROOT, "tools/coverage/out/mutants.json")
+if os.path.exists(_MUT):       # random mutants (tools/coverage/random_mutants.py generate): run and reported like the planted faults
+    for _m in json.load(open(_MUT))["mutants"]: FAULTS[_m["name"]] = (_m["layer"], _m["file"], _m["old"], _m["new"])
 def units():
     us = []
     for n, j in cov.JOBS.items():
