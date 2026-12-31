@@ -146,7 +146,12 @@ def plan(args):
     for f in glob.glob("qtl/*.h") + glob.glob("re_and/*.h"):                # identifiers are followed across every header, at the stamped version
         if f not in texts: texts[f] = old_texts(stamp, [f])[f].splitlines() if f in stamp else []
     units, reasons, unreached = impact(cov, changes, texts) if changes else (set(), [], [])
-    allu = sorted(cov); floor = [u for u in manifest_units() if u != "store"]
+    allu = sorted(cov)
+    # A unit that exists now but has no coverage data (a new store section, a new test) cannot be selected by the lines it executed, so it ALWAYS runs: new tests are exactly what a gate must run.
+    spec = importlib.util.spec_from_file_location("cov_units", os.path.join(ROOT, "tools/coverage/coverage.py")); cm = importlib.util.module_from_spec(spec); spec.loader.exec_module(cm)
+    new_units = sorted({n.replace(":", "_") for n in cm.JOBS} | {"soak_mixed_144"}) ; new_units = [u for u in new_units if u not in cov]
+    floor = [u for u in manifest_units() if u != "store"]
+    if new_units: units |= set(new_units); reasons.append("%d unit(s) with no coverage data, always run: %s" % (len(new_units), ", ".join(new_units[:8]) + (" ..." if len(new_units) > 8 else "")))
     floor += [u + "_corpus" for u in list(floor) if u + "_corpus" in cov]          # a stdin-driven test does nothing under /dev/null: its corpus run is the test
     other = sorted(set(changed_files) - set(code)) + extra
     def under(f, keys): return any(f == k or f.startswith(k) or (k.startswith(".") and f.endswith(k)) for k in keys)
@@ -165,6 +170,9 @@ def plan(args):
             if u in units or u in floor: continue
             n = 1 if u in pin else POLICY["n"]
             if draw(u, args["sporadic"], n): sporadic.append(u + (" (pinned: the only unit catching a planted fault)" if u in pin else ""))
+    if args.get("json"):
+        run = sorted(set(allu) | set(new_units)) if flag_all else sorted(set(floor) | units)
+        print(json.dumps({"all": bool(flag_all), "units": run, "impact": sorted(units), "floor": floor, "reasons": reasons, "unreached": unreached, "counters": bool(flag_counters)})); return units, flag_all
     print("plan: %d changed source file(s) against the coverage's own version (%d line group(s))" % (len(changed_files) + len(extra), sum(len(v) for v in changes.values())))
     for r in reasons: print("  - " + r)
     if unreached: print("  - UNREACHED by every unit: " + ", ".join(unreached) + "  -> run everything (no unit can be shown to need less)")
@@ -202,6 +210,6 @@ def validate():
 if __name__ == "__main__":
     a = sys.argv[1:]
     if "--validate" in a: sys.exit(1 if validate() else 0)
-    args = {}
+    args = {"json": "--json" in a}
     if "--sporadic" in a: args["sporadic"] = a[a.index("--sporadic") + 1]
     plan(args)

@@ -35,12 +35,12 @@ def stdin_for(env, name):
         for fn in sorted(glob.glob(os.path.join(ROOT, sd, "*"))): f.write(open(fn, "rb").read())
     return open(path, "rb"), env
 def add_store_sections():
-    """If the instrumented store binary exists and lists its sections (DTREE_LIST_SECTIONS), add one job per section: `store:<id>` runs the same binary with DTREE_SECTIONS=<id> (the store test is then judged section by section)."""
-    b = os.path.join(BIN, "store")
-    if not os.path.exists(b): return
-    r = subprocess.run([b], env=dict(os.environ, DTREE_LIST_SECTIONS="1", LLVM_PROFILE_FILE="/dev/null"), stdin=subprocess.DEVNULL, capture_output=True, text=True)
-    for sid in [l.strip() for l in r.stdout.splitlines() if l.strip()]: JOBS["store:" + sid] = (JOBS["store"][0], [], 0, "store", {"DTREE_SECTIONS": sid})
-    del JOBS["store"]
+    """One job per section of the store test: `store:<id>` runs the same binary with DTREE_SECTIONS=<id> (the store test is then judged section by section). The ids are read from the SOURCE (dtree_section("<id>") in qtl/store.h),
+    not from an instrumented binary: a binary built before a section was added does not list it, and a unit missing from the list is a unit nothing runs (the gate would skip every new section)."""
+    try: ids = re.findall(r'dtree_section\("([^"]+)"\)', open(os.path.join(ROOT, "qtl/store.h")).read())
+    except OSError: return
+    for sid in ids: JOBS["store:" + sid] = (JOBS["store"][0], [], 0, "store", {"DTREE_SECTIONS": sid})
+    if ids: del JOBS["store"]
 add_store_sections()
 def tool(n): return subprocess.check_output(["xcrun", "--find", n], text=True).strip() if shutil.which("xcrun") else shutil.which(n)
 def names(rest): return rest or list(JOBS)
