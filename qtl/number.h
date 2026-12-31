@@ -681,8 +681,10 @@ TABLE_CMP
     }
     int strcmp(const char*l, const char *r)const{
       if( l&&r ){ return std::strcmp(l,r); }
-      if( l ){ return -1; }
-      if( r ){ return 1; }
+      // as the string_view overload below: a side with no digits is a schema row, below every number of its exponent. Nothing calls this overload (both members of p
+      // are string_views); it had the signs the other had until 2026-12-30, and is kept in step so that a later caller is not misled (exponent_group_tests).
+      if( l ){ return 1; }
+      if( r ){ return -1; }
       return 0;
     }
     int strcmp(const std::string_view&l, const std::string_view&r)const{
@@ -1196,6 +1198,23 @@ static void plain_number_tests(){
 // it was made from, and the bytes of the numbers of neighbouring exponents are in value order.
 static void exponent_group_tests(){
   int failures=0, checked=0, cur=0; std::set<int> bad_exponents;
+  { // p::strcmp, both overloads: a side with digits sorts ABOVE a side without (a schema row), equal digits compare equal, and the two overloads agree
+    const lex::number::p pp{std::string_view("1")};                 // built the way the library builds one (the default constructor reads a null string); strcmp uses none of its members
+    const char *a="123", *b="124";
+    auto sgn=[](int x){ return (x>0)-(x<0); };
+    auto expect_cmp=[&](const char *what,int got,int want){ ++checked; if( sgn(got)!=want ){ ++failures; std::cerr << "exponent group test FAIL: p::strcmp " << what << ": " << got << ", wanted sign " << want << "\n"; } };
+    expect_cmp("char*: digits vs no digits",       pp.strcmp(a,(const char*)nullptr), 1);
+    expect_cmp("char*: no digits vs digits",       pp.strcmp((const char*)nullptr,a), -1);
+    expect_cmp("char*: both without digits",       pp.strcmp((const char*)nullptr,(const char*)nullptr), 0);
+    expect_cmp("char*: 123 vs 124",                pp.strcmp(a,b), -1);
+    expect_cmp("char*: equal",                     pp.strcmp(a,a), 0);
+    const std::string_view va(a), vb(b), none;
+    expect_cmp("string_view: digits vs no digits", pp.strcmp(va,none), 1);
+    expect_cmp("string_view: no digits vs digits", pp.strcmp(none,va), -1);
+    expect_cmp("string_view: both without digits", pp.strcmp(none,none), 0);
+    expect_cmp("string_view: 123 vs 124",          pp.strcmp(va,vb), -1);
+    expect_cmp("string_view: equal",               pp.strcmp(va,va), 0);
+  }
   auto expect=[&](const std::string &what,bool ok){ ++checked; if( !ok ){ bad_exponents.insert(cur); if( ++failures<=10 ){ std::cerr << "exponent group test FAIL: " << what << "\n"; } } };
   auto bytes=[](const lex::number &n){ return (std::string)n.raw(); };
   auto make=[](const std::string &digits,int e){ return digits.substr(0,1)+(digits.size()>1?"."+digits.substr(1):"")+"e"+std::to_string(e); };
