@@ -1068,6 +1068,8 @@ TABLE_CMP
    try{
      number::sem v=number::sem(x);
      if( v.s==0 || v.m.empty() || v.is_inf() || (v.s<0)!=((unsigned char)raw[0]<0x80) ){ return false; }
+     for( char c : v.m ){ if( c<'0' || c>'9' ){ return false; } }   // a decoded digit outside 0..9 (the bytes of a98389ec read as 20.5154:4, ':' being the digit 10): the encoder never writes one, and re-encoding it would
+                                                                       // only reproduce the same bytes, so without this check they were taken for a number (Chris's Claude, 2026-12-30)
      v.s=1;   // encode the magnitude: the negative form is its complement, and that is done above, not by
               // the library (which asserts on bytes that only garbage produces)
      if( !v.fits() ){ return false; }
@@ -1177,7 +1179,13 @@ static void plain_number_tests(){
     expect( (std::string("not plain: ")+s).c_str(), !lex::is_plain_number(n) );
   }
   // bytes only garbage produces: not canonical, so not plain
-  expect( "garbage bytes are not plain", !lex::is_plain_number(lex::number{lex::raw(std::string("a98389ec"))}) );
+  const std::string a98389ec("\xa9\x83\x89\xec", 4), a98389e2("\xa9\x83\x89\xe2", 4);      // the BYTES (an earlier version of this test passed the text "a98389ec": eight ASCII characters, garbage for another reason)
+  expect( "a98389ec is not plain", !lex::is_plain_number(lex::number{lex::raw(a98389ec)}) );
+  // ... and not canonical either: a98389ec decodes to 20.5154:4, a digit of value 10, which no number's encoding holds (the encoder cannot write it: every
+  // 8-digit number from 20.500000 to 20.599999 was encoded and none gave these bytes)
+  expect( "a98389ec is not a canonical number", !lex::is_canonical_number(lex::number{lex::raw(a98389ec)}) );
+  expect( "its neighbour a98389e2 (20.515499) is still canonical", lex::is_canonical_number(lex::number{lex::raw(a98389e2)}) );
+  expect( "the encoder's own 20.5154 (a98388) is canonical", lex::is_canonical_number(lex::number{std::string("20.5154")}) );
   if( failures ){ std::cerr << failures << " plain number test failure(s)\n"; exit(1); }
 }
 // Every exponent group (found by Chris's Claude, 2026-12-30): the encoder chooses an exponent's row of number::schema by upper_bound over rows, and
