@@ -28,21 +28,26 @@ def units():
     us.append(("soak", ["tools/soak/soak.cpp"], ["1", "3", "100"], 0, "soak", {})); us.append(("soak_mixed", ["tools/soak/soak.cpp"], ["--mixed", "1", "3", "100"], 0, "soak", {}))
     us.append(("soak_mixed_144", ["tools/soak/soak.cpp"], ["--mixed", "144", "1", "100"], 0, "soak", {}))     # the pinned control seed of the guard of range arithmetic: the only seed known to see that fault
     return us
-def run_fault(name, only=None):
-    layer, f, old, new = FAULTS[name]; res = {"fault": name, "layer": layer, "file": f, "units": {}, "built": {}}
+def run_fault(name, only=None, build_only=False, cxx=None):
+    layer, f, old, new = FAULTS[name] if name else ("none", None, None, None)      # name None: no fault, the units of `only` run on a copy of the working tree (tools/gates/run.py)
+    res = {"fault": name, "layer": layer, "file": f, "units": {}, "built": {}}
     with tempfile.TemporaryDirectory() as d:
         for sub in ("qtl", "re_and", "tools"): shutil.copytree(os.path.join(ROOT, sub), os.path.join(d, sub), ignore=shutil.ignore_patterns("out"))
         for fn in ("test.cpp", "tests-manifest"): shutil.copy(os.path.join(ROOT, fn), d)
-        p = os.path.join(d, f); s = open(p).read()
-        if s.count(old) != 1: sys.exit("%s: the text to mutate occurs %d times in %s" % (name, s.count(old), f))
-        open(p, "w").write(s.replace(old, new))
+        if f:
+            p = os.path.join(d, f); s = open(p).read()
+            if s.count(old) != 1: sys.exit("%s: the text to mutate occurs %d times in %s" % (name, s.count(old), f))
+            open(p, "w").write(s.replace(old, new))
         bins = {}; us = [u for u in units() if only is None or u[0] in only]
         for n, tail, args, code, bn, env in us: bins[bn] = tail
         def build(bn):
-            cmd = [CXX, "-std=c++20", "-O1", "-w"] + INC + ["-iquote", "."] + bins[bn] + ["-o", os.path.join(d, "bin_" + bn.replace(":", "_"))]
+            cmd = [cxx or CXX, "-std=c++20", "-O1", "-w"] + INC + ["-iquote", "."] + bins[bn] + ["-o", os.path.join(d, "bin_" + bn.replace(":", "_"))]
             r = subprocess.run(cmd, cwd=d, capture_output=True, text=True); return bn, r.returncode
         with cf.ThreadPoolExecutor(int(os.environ.get("JOBS", "4"))) as ex:
             for bn, rc in ex.map(build, list(bins)): res["built"][bn] = rc == 0
+        if build_only:                                                       # compile every needed binary and stop: "this code compiles with that compiler"
+            for n, *_ in us: res["units"][n] = "ok" if res["built"].get(next(u[4] for u in us if u[0] == n)) else "NOBUILD"
+            return res
         def run1(u):
             n, tail, args, code, bn, env = u
             if not res["built"].get(bn): return n, "NOBUILD"
