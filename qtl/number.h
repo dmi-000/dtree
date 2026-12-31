@@ -1244,6 +1244,55 @@ static void exponent_group_tests(){
 // Values above the supported exponents are one overflow code per sign (ff ff and
 // 01 01), which is also what the IEEE infinities mean here. The projective
 // infinity of ranges is a different thing.
+// The encoding's SPECIFICATION (owner, 2026-12-31): encode and decode agree; byte order is numeric order (so <=> on bytes is <=> on numbers); negation works (the negative of a
+// number is the byte complement of the number); an encoding is self-terminating (no encoding is a proper prefix of another, so a row of encodings can be read back without
+// separators); equal values have one encoding. Beyond that the bytes are arbitrary (compactness drove the choice). So these are tested as PROPERTIES against an ORACLE that
+// shares nothing with number::schema: a reference ordering on decimal values (sign, digits without leading or trailing zeros, exponent), over every exponent from -6176 to
+// 6144 and nine mantissas (1 to 34 digits), positive and negative.
+static void property_tests(){
+  struct ref{ int sign; std::string digits; int exp; };                       // value = sign * 0.d1d2d3... * 10^exp (digits normalized)
+  auto less=[](const ref &a,const ref &b){
+    if( a.sign!=b.sign ){ return a.sign<b.sign; }
+    if( a.sign==0 ){ return false; }
+    bool lt;                                                                    // magnitude order of two positives
+    if( a.exp!=b.exp ){ lt=a.exp<b.exp; } else { lt=a.digits<b.digits; }       // equal exponent: digit strings compare as strings (a prefix is smaller)
+    return a.sign>0 ? lt : (a.exp!=b.exp ? a.exp>b.exp : a.digits>b.digits);
+  };
+  struct item{ ref r; std::string bytes; std::string text; };
+  std::vector<item> all;
+  const std::string mant[]={"1","2","5","9","12","99","123456789","1000000000000000000000000000000001","9999999999999999999999999999999999"};
+  int failures=0; auto expect=[&](const std::string &what,bool ok){ if( !ok && ++failures<=10 ){ std::cerr << "property test FAIL: " << what << "\n"; } };
+  auto bytes=[](const lex::number &n){ return (std::string)n.raw(); };
+  for( int e=-6176; e<=6144; ++e ){
+    for( auto const &m : mant ){
+      const std::string t=m.substr(0,1)+(m.size()>1?"."+m.substr(1):"")+"e"+std::to_string(e);
+      std::string d=m; while( d.size()>1 && d.back()=='0' ){ d.pop_back(); }
+      const int ex=e+1;                                                         // 0.d1d2... * 10^(e+1) = d1.d2... * 10^e
+      const lex::number pos(t), neg("-"+t);
+      const std::string bp=bytes(pos), bn=bytes(neg);
+      // negation: the byte complement (an encoded number holds no NUL, so the complement is an involution on the bytes)
+      std::string comp=bp; for( char &c : comp ){ c=(char)(0x100-(unsigned char)c); }
+      expect("negation of "+t+" is the complement of its bytes", comp==bn);
+      all.push_back({{1,d,ex},bp,t}); all.push_back({{-1,d,ex},bn,"-"+t});
+    }
+  }
+  all.push_back({{0,"",0},bytes(lex::number("0")),"0"});
+  // byte order == reference order, strictly (all values are distinct, so also: distinct values have distinct bytes)
+  std::vector<item*> by_ref, by_bytes; for( auto &x : all ){ by_ref.push_back(&x); by_bytes.push_back(&x); }
+  std::stable_sort(by_ref.begin(),by_ref.end(),[&](const item *a,const item *b){ return less(a->r,b->r); });
+  std::stable_sort(by_bytes.begin(),by_bytes.end(),[&](const item *a,const item *b){ return a->bytes<b->bytes; });
+  for( std::size_t i=0;i<by_ref.size();++i ){ if( by_ref[i]!=by_bytes[i] ){ expect("byte order is not the numeric order (first difference at rank "+std::to_string(i)+": "+by_ref[i]->text+" by value, "+by_bytes[i]->text+" by bytes)",false); break; } }
+  for( std::size_t i=0;i+1<by_bytes.size();++i ){
+    const std::string &a=by_bytes[i]->bytes, &b=by_bytes[i+1]->bytes;
+    expect("two values share bytes: "+by_bytes[i]->text+" and "+by_bytes[i+1]->text, a!=b);
+    expect("self-termination: the encoding of "+by_bytes[i]->text+" is a proper prefix of that of "+by_bytes[i+1]->text, !(a.size()<b.size() && b.compare(0,a.size(),a)==0));   // a prefix sorts directly before an extension: adjacent pairs suffice
+  }
+  // one value, one encoding, whatever the spelling
+  const char *same[][8]={{"100000","1e5","10e4","0.1e6",".1e6","1.0e5","1.00000e5",nullptr},{"1.5","15e-1","0.15e1","1.50","001.5",nullptr},{"0","0.0","-0","0e5","0.000",nullptr},{"250","2.5e2","25e1","0.25e3",nullptr}};
+  for( auto const &g : same ){ const std::string b0=bytes(lex::number(g[0])); for( int i=1;g[i];++i ){ expect(std::string("spelling ")+g[i]+" encodes like "+g[0], bytes(lex::number(g[i]))==b0); } }
+  if( failures ){ std::cerr << failures << " property failure(s) over " << all.size() << " numbers\n"; exit(1); }
+  std::cerr << "number property tests PASSED (" << all.size() << " numbers: byte order = numeric order, negation = complement, self-terminating, one value one encoding)\n";
+}
 static void overflow_tests(){
   int failures=0;
   auto bytes=[](const lex::number &n){ return (std::string)n.raw(); };
@@ -1420,6 +1469,7 @@ static void number_scalar_comparison_tests(){
 int main(int argc, char *argv[]){
   byte_string_tests();
   exponent_group_tests();
+  property_tests();
   overflow_tests();
   plain_number_tests();
   rounding_tests();
