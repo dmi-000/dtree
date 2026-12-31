@@ -3310,6 +3310,28 @@ using namespace lex::literals;
       std::cerr << "§36e: " << (sizeof table/sizeof *table) << " affine hints as worked out by hand\n";
     }
 
+    // §36f A handle with a PREFIX returns only the rows under it, when the store holds rows under other prefixes too. The model (the oracle of every other
+    // section) filters by prefix in requirements::admits (path.h); a mutant that skipped that comparison (random mutant rand9_6, `r != p.end()` to `==`)
+    // survived every section, because none read a prefix handle over a store with several prefixes. Counted explicitly, and through qtl::test, which
+    // compares the model with the store row by row (the mutant aborts there). Rows: (A,0..5) and (B,0..5).
+    if( dtree_section("36f") )
+    {
+      // pl.clear() clears the MODEL as well as the store. The model is static state that the preamble of main fills before any section runs; store::root.clear() leaves it,
+      // and a read of every row through qtl::test then aborts with the model holding rows the store never had (found by chasing that abort, 2026-12-30: DESIGN_NOTES 70).
+      qtl::test pl; pl.clear();
+      for( int i=0;i<6;++i ){ pl[qtl::row()] = qtl::row{lex::scalar(std::string("A")), lex::scalar(i)}; pl[qtl::row()] = qtl::row{lex::scalar(std::string("B")), lex::scalar(i)}; }
+      int bad=0;
+      for( auto const &c : std::vector<std::pair<std::string,long>>{{"A",6},{"B",6},{"C",0}} ){
+        long n=0;
+        for( auto r : pl[qtl::row{lex::scalar(c.first)}] ){ (void)r; ++n; }
+        if( n != c.second ){ ++bad; std::cerr << "§36f FAIL prefix '" << c.first << "': " << n << " rows, expected " << c.second << "\n"; }
+      }
+      { long n=0; auto h = pl[qtl::expr(qtl::op::lit,qtl::kleen::T)]; for( auto r : h ){ (void)r; ++n; }               // no prefix: every row
+        if( n != 12 ){ ++bad; std::cerr << "§36f FAIL every row: " << n << " rows, expected 12\n"; } }
+      if( bad ){ std::cerr << bad << " prefix handle failure(s)\n"; exit(1); }
+      std::cerr << "§36f: prefix handles return only their rows (A 6, B 6, C 0; every row 12)\n";
+    }
+
     // §37 JOIN validation: store T1×T2 cross product, query with column(0)==column(2)
     // T1 = {("A","1"),("B","2"),("C","3")}, T2 = {("A","x"),("B","y"),("C","z")}
     // Expected: 3 matching rows where T1.key == T2.key

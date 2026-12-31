@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Random single-operator mutants of covered library lines: a harder test of the impact rule and of the suite than eight faults chosen by hand.
 usage, from the repository root:
-  tools/coverage/random_mutants.py generate SEED N     add N mutants (named rand<SEED>_<k>; those of other seeds stay) to tools/coverage/out/mutants.json (reads the lcov of the current coverage run)
+  tools/coverage/random_mutants.py generate SEED N [--files a.h,b.h]     add N mutants (named rand<SEED>_<k>; those of other seeds stay) to tools/coverage/out/mutants.json (reads the lcov of the current coverage run)
   tools/coverage/random_mutants.py analyze             for each mutant the pilot has run: which units killed it, which the impact rule selects, which survived
 Run the mutants with tools/coverage/mutation_pilot.py (it reads mutants.json and adds them to FAULTS, named rand<SEED>_<k>); each takes about as long
 as one pilot fault.
@@ -11,6 +11,7 @@ the soak program and the store test still COMPILE with it: a build failure would
 `analyze` separates three outcomes and counts each: KILLED (at least one unit failed), SURVIVED (no unit failed: an equivalent mutant, or a gap in the
 suite, to be read by a person, never scored as a pass) and UNEVALUATED (the pilot had not run it, or it did not build somewhere)."""
 import glob, importlib.util, json, os, random, re, subprocess, sys, tempfile, shutil
+from itertools import zip_longest
 
 ROOT = os.getcwd(); OUT = os.path.join(ROOT, "tools/coverage/out"); MUT = os.path.join(OUT, "mutants.json")
 CXX = os.environ.get("CXX", "clang++"); INC = ["-isystem", "/opt/homebrew/include"] if os.path.isdir("/opt/homebrew/include") else []
@@ -64,8 +65,12 @@ def compiles(f, newtext):
     return True
 
 
-def generate(seed, n):
+def generate(seed, n, files=None):
+    """--files: only those headers (names under qtl/), and the mutants are drawn round-robin across them, so a small header is not drowned by store.h."""
     cov = covered_lines(); cands = candidates(cov); rng = random.Random(seed); rng.shuffle(cands); kept = []; tried = 0
+    if files:
+        want = ["qtl/" + f for f in files]; byf = {f: [c for c in cands if c[0] == f] for f in want}
+        cands = [c for grp in zip_longest(*[byf[f] for f in want]) for c in grp if c is not None]
     for f, ln, line, a, b, col in cands:
         if len(kept) >= n: break
         text = open(f).read()
@@ -92,7 +97,9 @@ def analyze():
         j = os.path.join(OUT, "mutation", m["name"] + ".json")
         if not os.path.exists(j): uneval += 1; print("%-12s %-22s not run by the pilot" % (m["name"], "%s:%d" % (m["file"], m["line"]))); continue
         r = json.load(open(j)); st = r["units"]
-        if any(v == "NOBUILD" for v in st.values()): uneval += 1; print("%-12s %-22s UNEVALUATED: did not build for some unit" % (m["name"], "%s:%d" % (m["file"], m["line"]))); continue
+        nb = sorted(u for u, v in st.items() if v == "NOBUILD")
+        if nb:      # a mutant that breaks the build of a unit is caught by `make check` at compile time: counted as killed (by a BUILD BREAK), with the units named
+            killed += 1; print("%-12s %-22s BUILD BREAK: %s does not compile with it (make check would stop at the build); not scored for the impact rule" % (m["name"], "%s:%d" % (m["file"], m["line"]), ", ".join(nb))); continue
         killers = {u.replace(":", "_") for u, v in st.items() if v != "ok"}
         units, _, unreached = plan.impact(cov, {m["file"]: [(m["line"], 1)]}, {g: plan.old_texts(stamp, [g])[g].splitlines() for g in stamp if g.startswith("qtl/")})
         caught = killers & units; missed = sorted(killers - units)
@@ -106,6 +113,6 @@ def analyze():
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if a[:1] == ["generate"] and len(a) == 3: generate(int(a[1]), int(a[2]))
+    if a[:1] == ["generate"] and (len(a) == 3 or (len(a) == 5 and a[3] == "--files")): generate(int(a[1]), int(a[2]), a[4].split(",") if len(a) == 5 else None)
     elif a[:1] == ["analyze"]: analyze()
     else: sys.exit(__doc__)

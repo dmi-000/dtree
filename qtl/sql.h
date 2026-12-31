@@ -1031,6 +1031,11 @@ static void statement_tests(){
   expect("global SET in INSERT", run({"SELECT * FROM s3;"}), "\"global\"", 1);
   expect("table SET wins", run({"SELECT * FROM s4;"}), "\"own\"", 1);
   expect("global SET in WHERE", run({"SELECT col1 FROM s3 WHERE col1 == v;"}), "\"global\"_s,", 1);
+  // SELECT * shows a double column as text of its value (NUMERIC_TO_STRING) and a varchare column as it is. Random mutant rand9_2 (`&&` to `||` in the
+  // wrapping condition, so every column of a known type was wrapped) rendered '12' as -39.89 and survived every test: the tables above have no typed columns.
+  run({"CREATE TABLE typed_cols ( k varchare, v double );","INSERT INTO typed_cols VALUES '12',34;","INSERT INTO typed_cols VALUES 'qq',5;"});
+  expect("SELECT * on a varchare and a double column (text stays text)", run({"SELECT * FROM typed_cols;"}), "{ \"12\"_s, \"34\"_s}", 1);
+  expect("SELECT * on a varchare and a double column (second row)", run({"SELECT * FROM typed_cols;"}), "{ \"qq\"_s, \"5\"_s}", 1);
   // t.name, and an alias built from colN
   run({"CREATE TABLE s5 ( k varchare );","INSERT INTO s5 VALUES 'qq';"});
   expect("t.name", run({"SELECT s5.k FROM s5;"}), "\"qq\"_s,", 1);
