@@ -40,6 +40,7 @@ namespace qtl{
   // A search of a leaf whose rows are sorted on column 0 (block.h) reads only the run of them that a bound on column 0 in the predicate can match, found by binary search, plus the unsorted tail
   // (store.h search_leaf). false reads every row, as before.
   inline bool use_leaf_seek=true;
+  inline bool use_ranked_hinted_splits=false;   // EXPERIMENT: rank the hinted split candidates of all columns by what they isolate, then by boundary length (store.h for_each_split_candidate)
   inline bool use_tail_prefilter=true;  // a sought leaf's unsorted tail: reject a row by the byte bounds of the columns the predicate bounds, before expanding it (store.h search_leaf; DESIGN_NOTES 66f)
   inline int leaf_seek_max_columns=8;  // columns tried when narrowing a run (store.h search_leaf)
   inline std::size_t leaf_seek_max_run=256;  // a lookup that matches more rows than this in a leaf is read whole (store.h search_leaf); 16 until 2026-12-30: DESIGN_NOTES 66e

@@ -1658,6 +1658,22 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     if( fail.size() <= threshhold ){ return; }
     if( !e.has_value() ){ return; }
     auto hints = e.value().hints();
+    if( qtl::use_ranked_hinted_splits ){
+      // EXPERIMENT (2027-01-01): rank the hinted candidates of ALL columns by the rows they isolate (partcount's gain; the same denominator for every column, so the ranking is by the fraction of the leaf skipped),
+      // then by the shorter boundary, instead of taking the first column that has one.
+      struct hc{ int gain; int col; boundary_t bnd; std::size_t len; };
+      std::vector<hc> hs;
+      for( auto [i, x] : hints ){
+        if( i<(int)p.size() && p[i].is_point() ){ continue; }
+        if( auto b = partcount(i, pass, fail, x); std::get<0>(b) > 0 ){
+          auto bnd = std::get<1>(b);
+          if( !boundary_divides_range(p, i, bnd) ){ continue; }
+          hs.push_back({std::get<0>(b), i, bnd, std::string_view(bnd.value()._this._this).size()});
+        }
+      }
+      std::stable_sort(hs.begin(), hs.end(), [](const hc &a, const hc &b){ return a.gain != b.gain ? a.gain > b.gain : a.len < b.len; });
+      for( auto const &c : hs ){ if( f(c.col, c.bnd) ){ return; } }
+    }else
     for( auto [i, x] : hints ){
       if( i<(int)p.size() && p[i].is_point() ){ continue; } // already pinned by an ancestor split
       if( auto b = partcount(i, pass, fail, x); std::get<0>(b) > 0 ){

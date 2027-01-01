@@ -21,6 +21,7 @@ int main(int argc, char **argv){
   const int only = argc > 5 ? std::atoi(argv[5]) : 0;
   const int fit = argc > 6 ? std::atoi(argv[6]) : 0;
 #ifdef HAVE_SPLIT_POLICY
+  if( std::getenv("RANKED") ){ qtl::use_ranked_hinted_splits = std::atoi(std::getenv("RANKED")) != 0; }
   if( auto e = std::getenv("MIN_ROWS") ){ store::split_min_rows = std::atoi(e); }              // the split policy settings, from the environment (see store.h)
   if( auto e = std::getenv("WASTE_FACTOR") ){ store::split_waste_factor = std::atof(e); }
   if( auto e = std::getenv("VERTEX_ROWS") ){ store::split_vertex_rows = std::atof(e); }
