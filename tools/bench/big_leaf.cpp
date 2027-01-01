@@ -14,7 +14,7 @@ static double now(){ return std::chrono::duration<double>(std::chrono::steady_cl
 int main(int argc, char **argv){
   const long N = argc > 1 ? std::atol(argv[1]) : 1000000, K = argc > 2 ? std::atol(argv[2]) : 2000, W = argc > 3 ? std::atol(argv[3]) : 250;
   if( std::getenv("NOSEEK") ){ qtl::use_leaf_seek = false; }
-  if( std::getenv("RANGESEEK") ){ qtl::use_range_seek = true; }
+  if( const char *rf = std::getenv("RANGE_FRACTION") ){ qtl::leaf_seek_range_fraction = std::atol(rf); }    // 0: a range on column 0 is read whole (the behaviour before 2027-01-01)
   if( const char *mr = std::getenv("MAXRUN") ){ qtl::leaf_seek_max_run = std::atol(mr); }
   std::mt19937_64 rng(1);
   std::vector<std::string> words; words.reserve(N);

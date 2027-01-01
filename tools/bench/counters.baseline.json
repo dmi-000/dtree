@@ -1,8 +1,8 @@
 {
  "all_counters_10queries_6000x4_seed1": {
   "lattice": {
-   "leaves": 24,
-   "vertices": 47
+   "leaves": 18,
+   "vertices": 35
   },
   "query01": {
    "accepted": 0,
@@ -40,7 +40,23 @@
    "accepted": 0,
    "checksum": "53e73808fd1ebaa",
    "counted": 0,
-   "evaluated": 15906,
+   "evaluated": 244,
+   "prefiltered": 1101,
+   "pruned": 0,
+   "rows_accepted": 0,
+   "rows_counted": 0,
+   "rows_skipped": 22655,
+   "skipped": 0,
+   "sought": 4,
+   "tail_read": 1108,
+   "visited": 4,
+   "yielded": 240
+  },
+  "query04": {
+   "accepted": 0,
+   "checksum": "4ea5c342376d55a9",
+   "counted": 0,
+   "evaluated": 13933,
    "prefiltered": 0,
    "pruned": 4,
    "rows_accepted": 0,
@@ -50,60 +66,44 @@
    "sought": 0,
    "tail_read": 0,
    "visited": 8,
-   "yielded": 240
-  },
-  "query04": {
-   "accepted": 0,
-   "checksum": "4ea5c342376d55a9",
-   "counted": 0,
-   "evaluated": 21670,
-   "prefiltered": 0,
-   "pruned": 6,
-   "rows_accepted": 0,
-   "rows_counted": 0,
-   "rows_skipped": 0,
-   "skipped": 0,
-   "sought": 0,
-   "tail_read": 0,
-   "visited": 42,
    "yielded": 4
   },
   "query05": {
-   "accepted": 5,
+   "accepted": 8,
    "checksum": "eea0420052548c1a",
    "counted": 0,
-   "evaluated": 500,
+   "evaluated": 11188,
    "prefiltered": 0,
-   "pruned": 16,
-   "rows_accepted": 16,
+   "pruned": 0,
+   "rows_accepted": 17,
    "rows_counted": 0,
    "rows_skipped": 0,
-   "skipped": 9,
+   "skipped": 17,
    "sought": 0,
    "tail_read": 0,
-   "visited": 52,
+   "visited": 62,
    "yielded": 43
   },
   "query06": {
    "accepted": 0,
    "checksum": "f6dff9ef26cbe123",
    "counted": 0,
-   "evaluated": 517,
+   "evaluated": 1160,
    "prefiltered": 0,
    "pruned": 0,
    "rows_accepted": 0,
    "rows_counted": 0,
    "rows_skipped": 0,
-   "skipped": 43,
+   "skipped": 42,
    "sought": 0,
    "tail_read": 0,
-   "visited": 110,
+   "visited": 100,
    "yielded": 1
   },
   "query07": {
    "accepted": 0,
    "checksum": "5dc0",
-   "counted": 60,
+   "counted": 52,
    "evaluated": 0,
    "prefiltered": 0,
    "pruned": 0,
@@ -113,29 +113,29 @@
    "skipped": 0,
    "sought": 0,
    "tail_read": 0,
-   "visited": 116,
+   "visited": 100,
    "yielded": 0
   },
   "query08": {
    "accepted": 0,
    "checksum": "2ee0",
-   "counted": 27,
+   "counted": 15,
    "evaluated": 6072,
    "prefiltered": 0,
-   "pruned": 27,
+   "pruned": 15,
    "rows_accepted": 0,
    "rows_counted": 8928,
    "rows_skipped": 0,
    "skipped": 0,
    "sought": 0,
    "tail_read": 0,
-   "visited": 143,
+   "visited": 115,
    "yielded": 3072
   },
   "query09": {
    "accepted": 0,
    "checksum": "5dc0",
-   "counted": 96,
+   "counted": 72,
    "evaluated": 0,
    "prefiltered": 0,
    "pruned": 0,
@@ -145,163 +145,163 @@
    "skipped": 0,
    "sought": 0,
    "tail_read": 0,
-   "visited": 188,
+   "visited": 140,
    "yielded": 0
   },
   "query10": {
    "accepted": 0,
    "checksum": "2ee0",
-   "counted": 36,
+   "counted": 20,
    "evaluated": 96,
    "prefiltered": 0,
-   "pruned": 36,
+   "pruned": 20,
    "rows_accepted": 0,
    "rows_counted": 11904,
    "rows_skipped": 0,
    "skipped": 0,
    "sought": 0,
    "tail_read": 0,
-   "visited": 152,
+   "visited": 120,
    "yielded": 96
   }
  },
  "mixed_19kinds_10000x10_seed1": {
   "kind01": {
    "checksum": "c33472fbaeb3866a",
-   "evaluated": 10,
-   "pruned": 2533,
-   "visited": 8949,
+   "evaluated": 9,
+   "pruned": 3012,
+   "visited": 10158,
    "yielded": 10
   },
   "kind02": {
    "checksum": "d495d6cec3f73883",
-   "evaluated": 16920,
-   "pruned": 1207,
-   "visited": 5287,
+   "evaluated": 17058,
+   "pruned": 950,
+   "visited": 4088,
    "yielded": 10
   },
   "kind03": {
    "checksum": "aefa0282ab911aa6",
-   "evaluated": 26993,
-   "pruned": 2497,
-   "visited": 9455,
+   "evaluated": 3583,
+   "pruned": 2743,
+   "visited": 9909,
    "yielded": 1000
   },
   "kind04": {
    "checksum": "e833167440f3abf9",
-   "evaluated": 20093,
-   "pruned": 1700,
-   "visited": 6884,
+   "evaluated": 20413,
+   "pruned": 1352,
+   "visited": 5174,
    "yielded": 1000
   },
   "kind05": {
    "checksum": "6460bdbb1719bbce",
-   "evaluated": 31217,
-   "pruned": 2558,
-   "visited": 12276,
+   "evaluated": 37187,
+   "pruned": 2698,
+   "visited": 12328,
    "yielded": 10000
   },
   "kind06": {
    "checksum": "914da262746a3c86",
-   "evaluated": 23680,
-   "pruned": 2101,
-   "visited": 12441,
+   "evaluated": 23712,
+   "pruned": 1720,
+   "visited": 10042,
    "yielded": 10000
   },
   "kind07": {
    "checksum": "01a43cac8c0fd343",
-   "evaluated": 47649,
-   "pruned": 1235,
-   "visited": 40757,
+   "evaluated": 48913,
+   "pruned": 1085,
+   "visited": 34681,
    "yielded": 1000
   },
   "kind08": {
    "checksum": "c6df6296e8a974fd",
-   "evaluated": 11329,
-   "pruned": 278,
-   "visited": 23988,
+   "evaluated": 10935,
+   "pruned": 158,
+   "visited": 21064,
    "yielded": 10000
   },
   "kind09": {
    "checksum": "a9c47de2b13de6d7",
-   "evaluated": 7131,
-   "pruned": 239,
-   "visited": 36995,
+   "evaluated": 6875,
+   "pruned": 137,
+   "visited": 32423,
    "yielded": 10000
   },
   "kind10": {
    "checksum": "d525c3e81021b3d2",
-   "evaluated": 11029,
-   "pruned": 398,
-   "visited": 42052,
+   "evaluated": 10414,
+   "pruned": 279,
+   "visited": 36769,
    "yielded": 5000
   },
   "kind11": {
    "checksum": "bef2baad0f44aeee",
-   "evaluated": 13886,
-   "pruned": 1387,
-   "visited": 28283,
+   "evaluated": 13192,
+   "pruned": 919,
+   "visited": 24407,
    "yielded": 25000
   },
   "kind12": {
    "checksum": "ea4290e1d22111ba",
-   "evaluated": 7011,
-   "pruned": 554,
-   "visited": 34392,
+   "evaluated": 6667,
+   "pruned": 351,
+   "visited": 30161,
    "yielded": 50000
   },
   "kind13": {
    "checksum": "0000000000000000",
-   "evaluated": 10069,
-   "pruned": 912,
-   "visited": 18554,
+   "evaluated": 10063,
+   "pruned": 714,
+   "visited": 15498,
    "yielded": 0
   },
   "kind14": {
    "checksum": "97235c5be3888f5b",
-   "evaluated": 4858,
-   "pruned": 816,
-   "visited": 4298,
+   "evaluated": 5013,
+   "pruned": 807,
+   "visited": 4083,
    "yielded": 2460
   },
   "kind15": {
    "checksum": "41afa61fbcc71bba",
-   "evaluated": 8782,
-   "pruned": 1455,
-   "visited": 38617,
+   "evaluated": 7573,
+   "pruned": 1018,
+   "visited": 33564,
    "yielded": 20000
   },
   "kind16": {
    "checksum": "4dbb115c8e7a687f",
-   "evaluated": 51811,
-   "pruned": 940,
-   "visited": 48442,
+   "evaluated": 53290,
+   "pruned": 813,
+   "visited": 42241,
    "yielded": 1000
   },
   "kind17": {
    "checksum": "e1b2a3f16503aa3b",
-   "evaluated": 3822,
-   "pruned": 1164,
-   "visited": 46754,
+   "evaluated": 3861,
+   "pruned": 1171,
+   "visited": 40133,
    "yielded": 1822
   },
   "kind18": {
    "checksum": "de06c09d7bdaf23d",
-   "evaluated": 593,
-   "pruned": 1160,
-   "visited": 47600,
+   "evaluated": 1269,
+   "pruned": 1014,
+   "visited": 41352,
    "yielded": 65
   },
   "kind19": {
    "checksum": "c2f0dfa7a039146a",
-   "evaluated": 3467,
-   "pruned": 2974,
-   "visited": 16314,
+   "evaluated": 3567,
+   "pruned": 2428,
+   "visited": 16218,
    "yielded": 109
   },
   "lattice": {
-   "leaves": 4114,
-   "vertices": 8227
+   "leaves": 3916,
+   "vertices": 7831
   }
  }
 }
