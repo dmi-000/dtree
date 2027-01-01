@@ -948,6 +948,43 @@ inline std::optional<std::string> shortest_bytes_between(std::string_view lo, st
   }
   return std::nullopt;                                                        // not reached
 }
+
+// shortest_bytes_between with a PREFERENCE (owner, 2026-12-31): among the values of the fewest bytes, the one nearest a target; and a preferred value (a predicate's constant, whose boundary lets a
+// leaf be accepted or rejected whole) is taken itself when it lies in the range and is at most `slack` bytes longer than the shortest answer. With no preferred value the target is the middle of the range.
+// The values of the fewest bytes (k) are exactly the k-byte strings from A = lo cut to k bytes raised by one (lo itself when k = |lo|) up to B = hi cut to k bytes: as k-byte integers, the integers A..B.
+// The nearest to the target T is T cut to k bytes or that plus one, clamped into A..B; ties go to the lower. Exact: the distance is compared on byte strings as big integers (no floating point).
+namespace nearest_detail{
+  using big=std::vector<unsigned>;                                              // base-256 digits, most significant first, fixed width
+  inline big from(std::string_view s,std::size_t w){ big b(w,0); for( std::size_t i=0; i<s.size() && i<w; ++i ){ b[i]=(unsigned char)s[i]; } return b; }
+  inline std::string to(const big &b,std::size_t n){ std::string t; for( std::size_t i=0; i<n; ++i ){ t+=(char)b[i]; } return t; }
+  inline int cmp(const big &a,const big &b){ return a<b ? -1 : (b<a ? 1 : 0); }
+  inline big add(const big &a,const big &b){ big r(a.size(),0); unsigned c=0; for( std::size_t i=a.size(); i-->0; ){ const unsigned v=a[i]+b[i]+c; r[i]=v&255; c=v>>8; } return r; }   // the width is chosen so the sum fits
+  inline big sub(const big &a,const big &b){ big r(a.size(),0); int c=0; for( std::size_t i=a.size(); i-->0; ){ int v=(int)a[i]-(int)b[i]-c; c=v<0; if( v<0 ){ v+=256; } r[i]=(unsigned)v; } return r; }  // a >= b
+  inline big one(std::size_t w){ big b(w,0); b[w-1]=1; return b; }
+  inline big half(const big &a){ big r(a.size(),0); unsigned c=0; for( std::size_t i=0; i<a.size(); ++i ){ const unsigned v=(c<<8)|a[i]; r[i]=v>>1; c=v&1; } return r; }
+}
+inline std::optional<std::string> nearest_shortest_bytes_between(std::string_view lo,std::string_view hi,const std::string *prefer=nullptr,std::size_t slack=2){
+  using namespace nearest_detail;
+  const auto base=shortest_bytes_between(lo,hi);
+  if( !base ){ return base; }
+  const std::size_t k=base->size();
+  if( prefer && std::string_view(*prefer)>=lo && std::string_view(*prefer)<=hi && prefer->size()<=k+slack ){ return *prefer; }
+  if( k==0 ){ return base; }                                                    // the empty string: nothing nearer
+  // the integers A..B of k bytes; the target has w = max(|lo|,|hi|,|prefer|)+1 bytes so the middle is exact
+  const std::size_t w=std::max({lo.size(),hi.size(),prefer?prefer->size():std::size_t(0),k})+1;
+  const big L=from(lo,w), H=from(hi,w);
+  big T;
+  if( prefer && std::string_view(*prefer)>=lo && std::string_view(*prefer)<=hi ){ T=from(*prefer,w); }
+  else{ T=add(half(L),half(H)); }                                              // (lo + hi) / 2 on w bytes: both ends end in a padding zero byte, so halving each first loses nothing and the sum cannot overflow
+  auto cut=[&](const big &x){ big r=x; for( std::size_t i=k; i<w; ++i ){ r[i]=0; } return r; };
+  big A=cut(L); if( lo.size()>k ){ A=add(A,[&]{ big o(w,0); o[k-1]=1; return o; }()); }
+  const big B=cut(H);
+  big F=cut(T); big C=add(F,[&]{ big o(w,0); o[k-1]=1; return o; }());             // T cut to k bytes, and the next k-byte value
+  if( cmp(F,A)<0 ){ F=A; } if( cmp(B,F)<0 ){ F=B; }                            // clamp both into A..B
+  if( cmp(C,A)<0 ){ C=A; } if( cmp(B,C)<0 ){ C=B; }
+  const big dF = cmp(T,F)>=0 ? sub(T,F) : sub(F,T), dC = cmp(C,T)>=0 ? sub(C,T) : sub(T,C);
+  return to(cmp(dC,dF)<0 ? C : F,k);                                            // nearer wins; a tie goes to the lower
+}
 namespace literals{
   string operator""_s(const char *c,std::size_t s){
     return string(std::string(c,s));
@@ -1071,8 +1108,45 @@ static void shortest_bytes_tests(){
   if( failures ){ std::cerr << "shortest_bytes_between tests FAILED: " << failures << "\n"; std::exit(1); }
   std::cerr << "shortest_bytes_between tests PASSED (6 hand cases, " << compared << " ranges against every string of up to two bytes)\n";
 }
+
+// nearest_shortest_bytes_between: the answer has the fewest bytes, lies in the range, is the preferred value when that is allowed, and no other value of that length is nearer to the target.
+static void nearest_bytes_tests(){
+  int failures=0; auto expect=[&](const std::string &what,bool ok){ if( !ok && ++failures<=10 ){ std::cerr << "nearest_shortest_bytes_between FAIL: " << what << "\n"; } };
+  auto show=[](const std::string &r){ std::string t; for( unsigned char c : r ){ char b[8]; std::snprintf(b,sizeof b,"%02x",c); t+=b; } return "0x"+t; };
+  std::vector<std::string> all{std::string()};
+  for( int a=0; a<256; ++a ){ all.push_back(std::string(1,(char)a)); for( int b=0; b<256; ++b ){ all.push_back(std::string{(char)a,(char)b}); } }
+  std::sort(all.begin(),all.end());
+  const unsigned char alpha[]={0,1,0x7f,0x80,0xfe,0xff,'a','b'};
+  std::mt19937_64 g(57);
+  auto draw=[&](){ std::string t; const int n=(int)(g()%4); for( int i=0;i<n;++i ){ t+=(char)alpha[g()%8]; } return t; };
+  // the target as a number in [0,1) scaled by 256^4, for an exact distance between strings of up to 3 bytes
+  auto val=[](const std::string &s){ unsigned long long v=0; for( int i=0;i<4;++i ){ v=v*256+(i<(int)s.size()?(unsigned char)s[i]:0); } return v; };
+  long compared=0, preferred=0;
+  for( int n=0; n<6000; ++n ){
+    std::string x=draw(), y=draw(); if( y<x ){ std::swap(x,y); }
+    const bool use_pref=(g()%2)==0; std::string pv=draw(); const std::string *pp=use_pref?&pv:nullptr;
+    const std::size_t slack=g()%3;
+    const auto r=lex::nearest_shortest_bytes_between(x,y,pp,slack);
+    const auto base=lex::shortest_bytes_between(x,y);
+    if( !r || !base ){ expect("an answer exists",false); continue; }
+    expect("inside the range: "+show(*r),x<=*r && *r<=y);
+    const bool pref_ok=pp && *pp>=x && *pp<=y && pp->size()<=base->size()+slack;
+    if( pref_ok ){ expect("the preferred value is taken when it is in the range and within slack",*r==*pp); ++preferred; ++compared; continue; }
+    expect("the answer has the fewest bytes",r->size()==base->size());
+    // the target: the preferred value when in range, else the middle
+    unsigned long long T; { const bool in=pp && *pp>=x && *pp<=y; T = in ? val(*pp)*1 : (val(x)+val(y))/2; }
+    auto dist=[&](const std::string &c){ const unsigned long long v=val(c); return v>T?v-T:T-v; };
+    for( auto at=std::lower_bound(all.begin(),all.end(),x); at!=all.end() && *at<=y; ++at ){
+      if( at->size()==base->size() ){ expect("nothing of that length is nearer: "+show(*at)+" against "+show(*r)+" in ["+show(x)+", "+show(y)+"]",dist(*r)<=dist(*at)); if( failures>10 ){ break; } }
+    }
+    ++compared;
+  }
+  if( failures ){ std::cerr << "nearest_shortest_bytes_between tests FAILED: " << failures << "\n"; std::exit(1); }
+  std::cerr << "nearest_shortest_bytes_between tests PASSED (" << compared << " ranges, " << preferred << " taking the preferred value; the rest nearest to the target among every value of the fewest bytes)\n";
+}
 int main( int argc, char *argv[] ){
 shortest_bytes_tests();
+nearest_bytes_tests();
 if( argc==1 || argv[1][0] == '<' ){
   std::vector<std::string> i0;
   std::vector<std::array<int,2>> t;
