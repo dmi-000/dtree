@@ -29,6 +29,11 @@ def covered_lines():
     return res
 
 
+def STAMPED(f):
+    plan = load(os.path.join(ROOT, "tools/gates/plan.py")); stamp = json.load(open(plan.STAMP))
+    return plan.old_texts(stamp, [f])[f] if f in stamp else open(f).read()
+
+
 def strip_strings(line):
     return re.sub(r'"(\\.|[^"\\])*"|\'(\\.|[^\'\\])*\'', '""', line)
 
@@ -37,7 +42,8 @@ def candidates(cov):
     out = []
     for f in sorted(cov):
         if not f.startswith("qtl/") or not os.path.exists(f): continue
-        lines = open(f).read().split("\n"); test_from = next((i for i, l in enumerate(lines) if l.startswith("#if __INCLUDE_LEVEL__")), len(lines))
+        # the lines come from the version the coverage was measured on (STAMP.json), not the working tree: after a commit the line numbers of the lcov files no longer match the file
+        lines = STAMPED(f).split("\n"); test_from = next((i for i, l in enumerate(lines) if l.startswith("#if __INCLUDE_LEVEL__")), len(lines))
         incomment = False
         for i in range(test_from):
             l = lines[i]; st = l.strip()
