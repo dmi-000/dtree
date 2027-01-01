@@ -1203,7 +1203,7 @@ TABLE_CMP
    const dec L=of((number::sem)lo), H=of((number::sem)hi);                      // 0 < lo <= hi
    const dec T=pref_in ? of((number::sem)*prefer) : half(add(L,H));
    // The numbers of S bytes form a set whose shape the encoding decides (one byte holds small integers, for one), so they are found on the bytes: the target's first S bytes, then down (and up) through the
-   // S-byte strings to the first canonical number inside the range. A run of non-numbers between is short (bounded below; the shortest answer is the fallback).
+   // S-byte strings to the first canonical number inside the range. A run of non-numbers between is short; the scan stops after 60000 strings each way, and then the shortest answer is the fallback (so the answer is the nearest only when a canonical number lies within that many strings of the target's S bytes).
    std::optional<number> F, C;
    {
      number tn; try{ tn=to(dec{T.d.substr(0,34),T.e+(int)std::max<std::size_t>(T.d.size(),34)-34}); }catch(...){ return base; }
@@ -1213,9 +1213,10 @@ TABLE_CMP
      auto inc=[](std::string &t){ for( std::size_t i=t.size(); i-->0; ){ if( (unsigned char)++t[i]!=0 ){ return true; } } return false; };
      auto dcr=[](std::string &t){ for( std::size_t i=t.size(); i-->0; ){ if( (unsigned char)t[i]--!=0 ){ return true; } } return false; };
      auto isnum=[&](const std::string &t){ const number n{raw(t)}; return is_canonical_number(n) && t!="\xff\xff" && t!="\x01\x01"; };
-     { std::string y=x; for( int steps=0; steps<200000 && y>=lob; ++steps ){ if( y<=hib && isnum(y) ){ F=number{raw(y)}; break; } if( !dcr(y) ){ break; } } }   // at or below the target's S bytes
-     { std::string y=x; if( inc(y) ){ for( int steps=0; steps<200000 && y<=hib; ++steps ){ if( y>=lob && isnum(y) ){ C=number{raw(y)}; break; } if( !inc(y) ){ break; } } } }   // above them
+     { std::string y=x; for( int steps=0; steps<60000 && y>=lob; ++steps ){ if( y<=hib && isnum(y) ){ F=number{raw(y)}; break; } if( !dcr(y) ){ break; } } }   // at or below the target's S bytes
+     { std::string y=x; if( inc(y) ){ for( int steps=0; steps<60000 && y<=hib; ++steps ){ if( y>=lob && isnum(y) ){ C=number{raw(y)}; break; } if( !inc(y) ){ break; } } } }   // above them
    }
+   if( !F && !C ){ return base; }                                               // nothing found within the scan's bound: the shortest answer
    if( !F ){ return C; } if( !C ){ return F; }
    const dec dF=sub(T,of((number::sem)*F)), dC=sub(of((number::sem)*C),T);
    return cmp(dC,dF)<0 ? C : F;
