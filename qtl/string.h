@@ -1,4 +1,9 @@
 #pragma once
+#include <string_view>
+#include <cstdio>
+#include <random>
+#include <algorithm>
+#include <optional>
 #include <cstring>
 #include "out.h"
 #include <string>
@@ -923,6 +928,26 @@ string operator+(const string &a,const string &b){
   /**/NOTRACE( std::cout << __PRETTY_FUNCTION__ << "(" << a << ", " << b << ")" << std::endl; )
     return (raw)(string::_string(a)+string::_string(b));
 }
+
+// The SHORTEST byte string in the closed range [lo, hi], byte order (unsigned, a prefix below its extensions): the fewest bytes, then the smaller. What a boundary between two groups of
+// rows needs is any value in the gap between them (a stored value is any byte sequence, DESIGN_NOTES 42), and the shortest one makes the shortest path and prefix. Works on the ENCODED bytes
+// (lex::string::_string), so the answer is a value the store can hold as it is; for numbers use lex::shortest_between (number.h), which keeps the answer a canonical number, because range
+// reasoning treats bytes that are not canonical numbers as not numbers. nullopt when hi < lo.
+// Proof, not a search: a string x of k bytes in the range means ceil_k(lo), the smallest string of at most k bytes that is not below lo, is in the range too (it is <= x <= hi). So try k = 0, 1, ...
+// and take the first ceil_k(lo) that is <= hi; ceil_k is lo cut to k bytes with the last byte raised by one (a cut ending in 0xff has no such string of k bytes; its candidates are those of smaller k).
+// k = |lo| gives lo itself, which is in the range, so the loop ends.
+inline std::optional<std::string> shortest_bytes_between(std::string_view lo, std::string_view hi){
+  if( hi<lo ){ return std::nullopt; }
+  for( std::size_t k=0; k<=lo.size(); ++k ){
+    std::string x(lo.substr(0,k));
+    if( k<lo.size() ){
+      if( x.empty() ){ continue; }                                            // k=0: the empty string is below every lo that is not empty
+      ++x.back();                                                             // a last byte 0xff wraps to 0, which puts x below lo: the test below rejects it (the carry's candidates are those of smaller k)
+    }
+    if( std::string_view(x)>=lo && std::string_view(x)<=hi ){ return x; }
+  }
+  return std::nullopt;                                                        // not reached
+}
 namespace literals{
   string operator""_s(const char *c,std::size_t s){
     return string(std::string(c,s));
@@ -1014,7 +1039,40 @@ using namespace std::string_literals;
 #endif
   }
   static inline int signum(int x){ return std::clamp(x,-1,1); }
+
+// shortest_bytes_between against every byte string of up to two bytes (65,793 of them, sorted), for ranges whose ends are up to three bytes from an alphabet that holds the awkward ones (NUL, 0xff, ...).
+static void shortest_bytes_tests(){
+  int failures=0; auto expect=[&](const std::string &what,bool ok){ if( !ok && ++failures<=10 ){ std::cerr << "shortest_bytes_between FAIL: " << what << "\n"; } };
+  std::vector<std::string> all{std::string()};
+  for( int a=0; a<256; ++a ){ all.push_back(std::string(1,(char)a)); for( int b=0; b<256; ++b ){ all.push_back(std::string{(char)a,(char)b}); } }
+  std::sort(all.begin(),all.end());                                           // std::string order is unsigned bytes, a prefix first
+  auto show=[](const std::optional<std::string> &r){ if( !r ){ return std::string("nullopt"); } std::string t; for( unsigned char c : *r ){ char b[8]; std::snprintf(b,sizeof b,"%02x",c); t+=b; } return "0x"+t; };
+  expect("hi<lo is nullopt",!lex::shortest_bytes_between("b","a"));
+  expect("(\"\",\"\") is the empty string",lex::shortest_bytes_between("","") == std::optional<std::string>(""));
+  expect("(\"abc\",\"abd\") is abc (ab+1 = ac is above abd)",lex::shortest_bytes_between("abc","abd") == std::optional<std::string>("abc"));
+  expect("(\"apple\",\"banana\") is b",lex::shortest_bytes_between("apple","banana") == std::optional<std::string>("b"));
+  expect("(\"a\\xff\\xff\",\"b\") is b (the carry)",lex::shortest_bytes_between(std::string("a\xff\xff",3),"b") == std::optional<std::string>("b"));
+  expect("(\"\\xff\\xff\",\"\\xff\\xff\\x01\") is its low end",lex::shortest_bytes_between("\xff\xff","\xff\xff\x01") == std::optional<std::string>(std::string("\xff\xff",2)));
+  const unsigned char alpha[]={0,1,0x7f,0x80,0xfe,0xff,'a','b'};
+  std::mt19937_64 g(31);
+  auto draw=[&](){ std::string t; const int n=(int)(g()%4); for( int i=0;i<n;++i ){ t+=(char)alpha[g()%8]; } return t; };
+  long compared=0;
+  for( int n=0; n<4000; ++n ){
+    std::string x=draw(), y=draw(); if( y<x ){ std::swap(x,y); }
+    const auto r=lex::shortest_bytes_between(x,y);
+    if( !r ){ expect("a range has an answer",false); continue; }
+    expect("inside the range: "+show(r),x<=*r && *r<=y);
+    std::optional<std::string> want;                                          // the shortest, then smallest, of the strings of up to two bytes in the range
+    for( auto at=std::lower_bound(all.begin(),all.end(),x); at!=all.end() && *at<=y; ++at ){ if( !want || at->size()<want->size() ){ want=*at; } }
+    if( want ){ expect("range ["+show(x)+", "+show(y)+"] gave "+show(r)+", the shortest is "+show(want),*r==*want); }
+    else{ expect("no string of up to two bytes is in ["+show(x)+", "+show(y)+"], so the answer has more: "+show(r),r->size()>2); }
+    ++compared;
+  }
+  if( failures ){ std::cerr << "shortest_bytes_between tests FAILED: " << failures << "\n"; std::exit(1); }
+  std::cerr << "shortest_bytes_between tests PASSED (6 hand cases, " << compared << " ranges against every string of up to two bytes)\n";
+}
 int main( int argc, char *argv[] ){
+shortest_bytes_tests();
 if( argc==1 || argv[1][0] == '<' ){
   std::vector<std::string> i0;
   std::vector<std::array<int,2>> t;
