@@ -1792,7 +1792,9 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     struct timer{ std::chrono::steady_clock::time_point t0; ~timer(){ split_leaf_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } } timed{t0};
     ++split_leaf_calls;
     {
-      const std::size_t n = pass.count + fail.count;                       // every row of the leaf was read (count is exact, size() a sample)
+      // The leaf's own size, not the rows this search read: a search that seeks reads a run of the sorted part and the tail, so pass.count + fail.count can be a small part of a big leaf (Chris's minleaf2, 2027-01-01).
+      const auto here = (*(l.m)).find(p);
+      const std::size_t n = (here != (*(l.m)).end() && here->second && here->second->is_leaf()) ? here->second->leaf().size() : (std::size_t)(pass.count + fail.count);
       if( split_min_rows && n < split_min_rows ){ return; }
       if( split_waste_factor > 0 ){
         double &w = split_waste[p]; w += fail.count;
@@ -5541,6 +5543,48 @@ using namespace lex::literals;
     // (block::split_sorted_column0), and the halves inherit the leaf's summary ranges, which are then too wide,
     // never wrong. Every query must still agree with a plain scan, over several passes (each pass splits more), after
     // deletes and after inserts that make a tail again; and the leaves must really have been split that way.
+    // §61 the minimum leaf size asks for the leaf's OWN size, and ascending lookups by value build no chain of leaves (after Chris's Claude's section 62 on minleaf2, a1eaf8a, 2027-01-01).
+    // A leaf below split_min_rows is not split by a search; one at it is. Before, the minimum was compared with the rows the search READ, which for a search that seeks is a run of the sorted part and the
+    // tail, far below the leaf's size. Controls: with the minimum 0 the small leaf does split; a minimum above a big leaf keeps it whole although the search reads all of it.
+    if( dtree_section("61") )
+    {
+      using qtl::op;
+      int bad = 0;
+      auto col = [](int i){ return qtl::expr(op::column, std::to_string(i)); };
+      auto lit = [](int v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(lex::scalar(v)))); };
+      auto leaves = [&]{ std::size_t n = 0; for( auto &kv : *qtl::store::root.m ){ n += kv.second && kv.second->is_leaf(); } return n; };
+      qtl::test pl;
+      auto count = [&](const qtl::expr &e){ std::size_t n = 0; for( auto r : pl.s[e] ){ (void)r; ++n; } return n; };
+      auto fill = [&](int n){ pl.clear(); for( int i = 0; i < n; ++i ){ pl[qtl::row()] = qtl::row{lex::scalar(i*7919%100003), lex::scalar(i%10), lex::scalar(i)}; } };
+      auto expect = [&](const char *what, bool ok){ if( !ok ){ ++bad; std::cerr << "§61 FAIL " << what << "\n"; } };
+      const auto saved = qtl::store::split_min_rows;
+      qtl::store::split_min_rows = 1000;
+      fill(990);
+      expect("a predicate on column 1, small leaf", count(qtl::expr(op::equal_to, {col(1), lit(3)})) == 99);
+      expect("a leaf below the minimum is not split", leaves() == 1);
+      fill(1000);
+      expect("a predicate on column 1", count(qtl::expr(op::equal_to, {col(1), lit(3)})) == 100);
+      expect("a leaf at the minimum is split", leaves() == 2);
+      for( int k = 0; k < 10; ++k ){ expect("every value of column 1", count(qtl::expr(op::equal_to, {col(1), lit(k)})) == 100); }
+      qtl::store::split_min_rows = 0; fill(990);
+      count(qtl::expr(op::equal_to, {col(1), lit(3)}));
+      expect("control: with the minimum 0 the small leaf splits", leaves() == 2);
+      qtl::store::split_min_rows = 1000; fill(15000);
+      std::vector<int> ids; for( int i = 0; i < 300; ++i ){ ids.push_back(i*7919%100003); } std::sort(ids.begin(), ids.end());
+      for( int id : ids ){ expect("one row by its value, ascending", count(qtl::expr(op::equal_to, {col(0), lit(id)})) == 1); }
+      expect("and no chain", leaves() == 1);
+      // the case the old comparison got wrong: a search that SEEKS reads a run of 250 rows of a leaf of 15000 (col0 = i % 60, a point lookup on column 0) and most of them fail: the leaf is over the minimum, so it splits
+      qtl::store::split_min_rows = 1000; pl.clear(); for( int i = 0; i < 15000; ++i ){ pl[qtl::row()] = qtl::row{lex::scalar(i%60), lex::scalar(i%10), lex::scalar(i)}; }
+      count(qtl::expr(op::logical_and, {qtl::expr(op::equal_to, {col(0), lit(7)}), qtl::expr(op::greater_equal, {col(2), lit(14000)})}));
+      expect("a leaf over the minimum splits although the seek read only its run", leaves() >= 2);
+      qtl::store::split_min_rows = 20000; fill(15000);
+      count(qtl::expr(op::equal_to, {col(1), lit(3)}));
+      expect("a leaf below a high minimum is not split by a search that reads all of it", leaves() == 1);
+      qtl::store::split_min_rows = saved; pl.clear();
+      if( bad ){ std::cerr << "§61 FAILED: " << bad << "\n"; std::exit(1); }
+      std::cerr << "§61 minimum leaf size PASSED\n";
+    }
+
     if( dtree_section("60") )
     {
       using namespace qtl;
