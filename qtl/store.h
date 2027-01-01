@@ -4917,7 +4917,7 @@ using namespace lex::literals;
       { // random tables and queries, as the reporter did
         std::mt19937 g(2026);
         const std::vector<Key> pool{NUL,num(-1),num(0),num(0.5),num(1),num(1.5),num(2),num(2.5),txt(""),txt("a"),txt("ab"),txt("b"),txt("c")};
-        auto atom = [&](){ return cmp(g()%3, g()%6, pool[g()%pool.size()]); };
+        auto atom = [&](){ const auto a = g()%3; const auto b = g()%6; const auto &c = pool[g()%pool.size()]; return cmp(a, b, c); };   // draws in a fixed order (argument order is the compiler's choice)
         std::function<Q(int)> any = [&](int d){
           if( d==0 || g()%3==0 ){ return atom(); }
           switch( g()%3 ){

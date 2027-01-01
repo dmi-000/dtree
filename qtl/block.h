@@ -878,7 +878,7 @@ int main(){
         block x; healthy(x, "construction");
         const int n = 1 + g() % 400, width = 1 + g() % 3;
         for( int i = 0; i < n; ++i ){
-          row r; for( int c = 0, w = g() % (width + 1); c < w; ++c ){ r.push_back(S(string(g() % 3, char('a' + g() % 4)))); }
+          row r; for( int c = 0, w = g() % (width + 1); c < w; ++c ){ const std::size_t len = g() % 3; const char ch = char('a' + g() % 4); r.push_back(S(string(len, ch))); }   // two draws in one argument list run in an order the compiler picks: clang++ and g++ tested different rows (Chris, 2026-12-31)
           x.insert(r); if( i % 37 == 0 ){ healthy(x, "insert"); }
           if( g() % 97 == 0 ){ x.merge(); healthy(x, "merge"); }
           if( g() % 131 == 0 && !r.empty() ){ x.erase(r); healthy(x, "erase"); }
