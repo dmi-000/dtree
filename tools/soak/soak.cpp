@@ -20,6 +20,7 @@
 #include <random>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <sstream>
 using namespace qtl;
 using Bytes = std::string;
@@ -119,7 +120,7 @@ int main(int argc, char **argv){
     if( g()%9==0 ){ return lex::scalar(std::string("a\0b",3)); }
     return lex::scalar(std::string(strv[g()%6]));
   };
-  long failures=0, queries=0, shortcut_leaves=0;
+  long failures=0, queries=0, shortcut_leaves=0, inv_checks=0;
   unsigned long lookup_queries=0, seeks=0, prefiltered=0;
   unsigned long long digest = 1469598103934665603ull;      // of the inputs of every seed (the log lines): equal digests mean the same inputs were generated (tools/soak/digests.txt)
   std::set<unsigned> combos;                      // which of the 64 combinations of the switches in draw_switches the queries ran with
@@ -142,8 +143,31 @@ int main(int argc, char **argv){
     std::set<Row> model; std::vector<std::string> log;
     auto fail = [&](const std::string &why){
       ++failures; std::cerr << "SOAK FAIL seed " << seed << ": " << why << "\n";
+      if( why.rfind("INVARIANT", 0) != 0 ){                              // a wrong answer: is the lattice itself broken? (the whole check is too dear to run every operation, free now)
+        const std::string c = store::check();
+        std::cerr << "    the lattice at the failure: " << (c.empty() ? "every invariant holds (block and routing)" : "INVARIANT BROKEN: " + c) << "\n";
+      }
       for( size_t i = log.size()>12 ? log.size()-12 : 0; i<log.size(); ++i ){ std::cerr << "    " << log[i] << "\n"; }
     };
+    // The invariants of the block and of the lattice (block::check, store::check), after every operation: a break names the invariant (and the operation that broke it) and not a wrong
+    // answer some steps later. Reads only and draws no random number, so the inputs of a seed, and the digest of them, are what they were.
+    // Two checks. inv_fast, after EVERY operation: block::check of the leaves that changed since the last look (a leaf's generation() changes with every modification), which names the operation
+    // that broke a block. inv, the whole lattice with the routing of every row (it expands and routes every row: after every operation it made the explore profile 8 times slower, 120 s
+    // against 15 s), every fifth round after the reads have split the lattice (and after the last round), and after the bulk load and the merges.
+    std::unordered_map<const void*, std::uint64_t> looked;
+    auto inv_fast = [&](const std::string &after){
+      ++inv_checks;
+      for( auto &kv : *store::root.m ){
+        if( !kv.second ){ fail("INVARIANT after " + after + ": store 1: a null vertex"); return false; }
+        if( !kv.second->is_leaf() ){ continue; }
+        const block &b = kv.second->leaf(); auto &seen = looked[&b];
+        if( seen == b.generation() + 1 ){ continue; }
+        seen = b.generation() + 1;
+        if( const std::string c = b.check(); !c.empty() ){ fail("INVARIANT after " + after + ": a leaf: " + c); return false; }
+      }
+      return true;
+    };
+    auto inv = [&](const std::string &after){ ++inv_checks; const std::string c = store::check(); if( c.empty() ){ return true; } fail("INVARIANT after " + after + ": " + c); return false; };
     const std::string file = "build/soak_" + std::to_string(seed) + ".tmp";
     if( explore && gl()%3==0 ){       // (--explore only) a bulk load with few distinct leading values (from the second stream): leaves with runs of tens to hundreds of rows beside a sorted part, and later a tail (DESIGN_NOTES 66g)
       const int nb = 300 + (int)(gl()%1200), lead = 2 + (int)(gl()%30);
@@ -156,6 +180,7 @@ int main(int argc, char **argv){
       }
       log.push_back("bulk load " + std::to_string(nb) + " rows, " + std::to_string(lead) + " leading values");
       if( gl()%2 ){ for( auto &kv : *store::root.m ){ if( kv.second && kv.second->is_leaf() ){ kv.second->leaf().merge(); } } log.push_back("merge leaves after the bulk load"); }
+      inv("the bulk load");
     }
     for( long round=0; round<rounds && failures==0; ++round ){
       g_seed = seed; g_round = round; arm(30);
@@ -163,6 +188,7 @@ int main(int argc, char **argv){
         for( auto &kv : *store::root.m ){ if( kv.second && kv.second->is_leaf() ){ kv.second->leaf().merge(); } }
         log.push_back("merge leaves (second stream)");
       }
+      if( !inv_fast("merge leaves (second stream)") ){ break; }
       int ops = 1 + g()%12;
       for( int o=0;o<ops;++o ){
         int what = g()%10;
@@ -193,7 +219,9 @@ int main(int argc, char **argv){
           s.save(file); store::root.clear(); s.get(file); std::remove(file.c_str());
           log.push_back("save+reload");
         }
+        if( !inv_fast(log.back()) ){ break; }                                     // after every operation: the leaves that changed
       }
+      if( failures ){ break; }
       int nq = 1 + g()%3;
       for( int qn=0; qn<nq; ++qn ){
         Node q; int nd = 1 + g()%3; q.kind = 2;
@@ -257,11 +285,13 @@ int main(int argc, char **argv){
         ++lookup_queries; seeks += traversal_stats::leaves_sought; prefiltered += traversal_stats::tail_prefiltered;
         if( got != want ){ fail("lookup: got " + std::to_string(got.size()) + " rows, expected " + std::to_string(want.size())); break; }
       }
+      if( failures==0 && (round % 5 == 4 || round == rounds - 1) ){ inv("the queries of the round (reads split the lattice)"); }          // the whole lattice with routing: every fifth round and the last (every round cost 40 s of 80)
     }
     for( auto const &l : log ){ for( unsigned char ch : l ){ digest = (digest ^ ch) * 1099511628211ull; } digest = (digest ^ 0xff) * 1099511628211ull; }   // every query, insert, delete and merge of the seed, in order
     if( failures==0 && (seed-first)%10==9 ){ std::cerr << "seeds up to " << seed << " ok\n"; }
   }
   arm(0);
   std::cerr << "soak: " << seeds << " seeds, " << queries << " queries (" << arith_queries << " with arithmetic), " << shortcut_leaves << " leaves accepted whole, " << lookup_queries << " lookups (" << seeks << " leaves sought, " << prefiltered << " tail rows rejected by their bytes), " << combos.size() << " of 64 switch combinations, " << failures << " failures, inputs digest " << std::hex << digest << std::dec << "\n";
+  std::cerr << "soak: " << inv_checks << " invariant checks (block::check and store::check), " << (failures ? "see the failures above" : "no violation") << "\n";
   return failures ? 1 : 0;
 }

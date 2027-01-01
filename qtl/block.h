@@ -492,6 +492,60 @@ public:
     }
     return sorted_ + extra;
   }
+  // Every invariant of the block, checked from the bytes alone: "" when all hold, else the FIRST one violated, named. A test and soak tool (the engine never calls it); it only reads.
+  //  1. offsets_ holds one start per row, the first at 0, strictly increasing, all inside bytes_; an empty block has no bytes, no sorted rows, a zero count;
+  //  2. the bytes frame exactly n_ rows, and row i starts where offsets_[i] says (the iterator of lex::vector, which is what every reader uses, agrees with offsets_);
+  //  3. sorted_ <= n_, and the first sorted_ rows are in ascending order of their framed bytes (strictly when sorted_distinct_ says they are pairwise different);
+  //  4. the summary is SOUND against the rows: the count is exact; min_cols is not more than the rows' fewest columns (a larger one would let a leaf holding a short row be accepted
+  //     whole); and for every column some row has, the summary has a range that contains the rows' smallest and largest encoded value (a narrower one loses rows). WIDER is allowed,
+  //     on purpose: a split gives each half the parent's summary for every column but column 0 (DESIGN_NOTES 66), which costs a shortcut and is safe.
+  std::string check() const {
+    auto num = [](std::size_t x){ return std::to_string(x); };
+    if( offsets_.size() != n_ ){ return "block 1: offsets_ has " + num(offsets_.size()) + " entries for " + num(n_) + " rows"; }
+    if( n_ == 0 ){
+      if( !bytes_.empty() ){ return "block 1: no rows but " + num(bytes_.size()) + " bytes"; }
+      if( sorted_ != 0 ){ return "block 1: no rows but sorted_ = " + num(sorted_); }
+      if( summary_.count != 0 ){ return "block 4: no rows but summary count " + num(summary_.count); }
+      return "";
+    }
+    if( offsets_[0] != 0 ){ return "block 1: the first row starts at " + num(offsets_[0]) + ", not 0"; }
+    for( std::size_t i = 1; i < n_; ++i ){ if( offsets_[i] <= offsets_[i - 1] ){ return "block 1: row " + num(i) + " starts at " + num(offsets_[i]) + ", not after row " + num(i - 1) + " at " + num(offsets_[i - 1]); } }
+    if( offsets_.back() >= bytes_.size() ){ return "block 1: the last row starts at " + num(offsets_.back()) + " but there are only " + num(bytes_.size()) + " bytes"; }
+    {
+      lex_t v = view(); std::size_t i = 0;
+      for( auto it = v.begin(), e = v.end(); it != e; ++it, ++i ){
+        if( i >= n_ ){ return "block 2: the bytes frame more than the " + num(n_) + " rows counted"; }
+        const std::size_t at = it.p - bytes_.data();
+        if( at != offsets_[i] ){ return "block 2: row " + num(i) + " starts at " + num(at) + " in the bytes but offsets_ says " + num(offsets_[i]); }
+      }
+      if( i != n_ ){ return "block 2: the bytes frame " + num(i) + " rows but " + num(n_) + " are counted"; }
+    }
+    if( sorted_ > n_ ){ return "block 3: sorted_ = " + num(sorted_) + " exceeds the " + num(n_) + " rows"; }
+    for( std::size_t i = 1; i < sorted_; ++i ){
+      const std::string_view a = framed_bytes(i - 1), b = framed_bytes(i);
+      if( b < a ){ return "block 3: rows " + num(i - 1) + " and " + num(i) + " of the sorted part are out of order"; }
+      if( sorted_distinct_ && !(a < b) ){ return "block 3: rows " + num(i - 1) + " and " + num(i) + " of the sorted part are equal, though sorted_distinct_ says they are pairwise different"; }
+    }
+    {
+      block_summary s; s.count = n_; std::size_t cols_max = 0;
+      for( std::size_t i = 0; i < n_; ++i ){
+        std::size_t cols = 0;
+        row_at(i).for_each_column([&](std::size_t c, std::string_view x){ s.note(c, x); cols = c + 1; });
+        s.min_cols = std::min(s.min_cols, cols); cols_max = std::max(cols_max, cols);
+      }
+      if( summary_.count != s.count ){ return "block 4: summary count " + num(summary_.count) + ", rows " + num(s.count); }
+      if( summary_.min_cols > s.min_cols ){ return "block 4: summary min_cols " + num(summary_.min_cols) + " is more than the rows' fewest columns " + num(s.min_cols); }
+      auto at = [](const std::vector<std::optional<std::string>> &v, std::size_t c) -> const std::optional<std::string> & { static const std::optional<std::string> none; return c < v.size() ? v[c] : none; };
+      for( std::size_t c = 0; c < s.lo.size(); ++c ){
+        if( !s.lo[c] ){ continue; }                                                // no row has column c: any summary is sound
+        if( !at(summary_.lo, c) || !at(summary_.hi, c) ){ return "block 4: some row has column " + num(c) + " but the summary has no range for it"; }
+        if( *at(summary_.lo, c) > *s.lo[c] ){ return "block 4: the summary's smallest value of column " + num(c) + " is above the rows' (it must be at or below)"; }
+        if( *at(summary_.hi, c) < *s.hi[c] ){ return "block 4: the summary's largest value of column " + num(c) + " is below the rows' (it must be at or above)"; }
+      }
+    }
+    return "";
+  }
+  friend struct block_test_access;    // the self-test damages a block on purpose, to see check() name the damage
 private:
   std::string bytes_;
   std::vector<std::size_t> offsets_;   // where each row starts in bytes_, in buffer order
@@ -509,11 +563,18 @@ private:
 #include <random>
 #include <set>
 #include <cstdlib>
+#include <functional>
 #include <new>
 static std::size_t g_allocations = 0;       // every operator new in this test program
 void *operator new(std::size_t n){ ++g_allocations; if( void *p = std::malloc(n ? n : 1) ){ return p; } throw std::bad_alloc(); }
 void operator delete(void *p) noexcept { std::free(p); }
 void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+namespace qtl { struct block_test_access {
+  static std::vector<std::size_t> &offsets(block &b){ return b.offsets_; }
+  static std::size_t &sorted(block &b){ return b.sorted_; }
+  static bool &distinct(block &b){ return b.sorted_distinct_; }
+  static block_summary &summary(block &b){ return b.summary_; }
+}; }
 int main(){
   using qtl::row; using qtl::rows; using qtl::block; using std::string;
   block::auto_merge = false;   // the checks below that assume arrival order; the sorted part has its own
@@ -807,6 +868,70 @@ int main(){
     expect("distinct_rows agrees with the model", wrong==0);
     expect("distinct_rows answers on most blocks, and some blocks do hold a row twice", answered*2 > asked && dup_blocks > 20);
     std::cerr << "distinct_rows: " << answered << " of " << asked << " answered, " << dup_blocks << " blocks held a row twice, wrong " << wrong << "\n"; }
+  // ---- check(): quiet on every block the engine makes, and it names the damage on one that is damaged (DESIGN_NOTES 70, invariants) ----
+  {
+    std::mt19937_64 g(7); int checks = 0;
+    auto healthy = [&](const block &x, const char *after){ ++checks; const std::string c = x.check(); if( !c.empty() ){ ++bad; std::cerr << "block FAIL check() after " << after << ": " << c << "\n"; } };
+    for( int am = 0; am < 2; ++am ){
+      block::auto_merge = am;
+      for( int trial = 0; trial < 40; ++trial ){
+        block x; healthy(x, "construction");
+        const int n = 1 + g() % 400, width = 1 + g() % 3;
+        for( int i = 0; i < n; ++i ){
+          row r; for( int c = 0, w = g() % (width + 1); c < w; ++c ){ r.push_back(S(string(g() % 3, char('a' + g() % 4)))); }
+          x.insert(r); if( i % 37 == 0 ){ healthy(x, "insert"); }
+          if( g() % 97 == 0 ){ x.merge(); healthy(x, "merge"); }
+          if( g() % 131 == 0 && !r.empty() ){ x.erase(r); healthy(x, "erase"); }
+        }
+        healthy(x, "inserts");
+        x.merge(); healthy(x, "merge");
+        auto sp = x.split([&](const row &rw){ return (int)rw.size() <= 0 || rw[0] < S("b"); }); healthy(sp.first, "split (low half)"); healthy(sp.second, "split (high half)");
+        auto sc = x.split_sorted_column0(std::string_view("b"), g() % 2); healthy(sc.first, "split_sorted_column0 (low)"); healthy(sc.second, "split_sorted_column0 (high)");
+        block adopted(x.bytes()); healthy(adopted, "adoption of saved bytes");
+        std::vector<row> some; for( auto const &r : x.expand() ){ if( g() % 5 == 0 ){ some.push_back(r); } }
+        x.erase_rows(some); healthy(x, "erase_rows");
+      }
+    }
+    block::auto_merge = false;
+    expect("check() ran on many healthy blocks", checks > 1000);
+    std::cerr << "block check(): quiet on " << checks << " healthy blocks\n";
+  }
+  // damage on purpose: each must be reported, under the invariant it breaks
+  {
+    using qtl::block_test_access;
+    auto fresh = [&](bool sorted, bool dup){
+      block x; block::auto_merge = false;
+      for( int i = 0; i < 8; ++i ){ x.insert(row{S(string(1, char('a' + (7 - i)))), S("v")}); }          // descending: a tail out of order
+      if( dup ){ x.insert(row{S("a"), S("v")}); }
+      if( sorted ){ x.merge(); }
+      return x;
+    };
+    struct { const char *what; const char *want; std::function<void(block&)> damage; bool sorted; bool dup; } cases[] = {
+      {"a row's start moved",                         "block 2", [](block &x){ block_test_access::offsets(x)[3] += 1; }, true, false},
+      {"an offset lost",                              "block 1: offsets_ has", [](block &x){ block_test_access::offsets(x).pop_back(); }, true, false},
+      {"the first row not at 0",                      "block 1: the first row", [](block &x){ block_test_access::offsets(x)[0] = 1; }, true, false},
+      {"sorted_ claims the unsorted tail",            "block 3: rows", [](block &x){ block_test_access::sorted(x) = x.size(); }, false, false},
+      {"sorted_ beyond the rows",                     "block 3: sorted_", [](block &x){ block_test_access::sorted(x) = x.size() + 1; }, true, false},
+      {"sorted_distinct_ with a row stored twice",    "block 3: rows", [](block &x){ block_test_access::distinct(x) = true; }, true, true},
+      {"summary count off",                           "block 4: summary count", [](block &x){ ++block_test_access::summary(x).count; }, true, false},
+      {"summary min_cols off",                        "block 4: summary min_cols", [](block &x){ ++block_test_access::summary(x).min_cols; }, true, false},
+      {"summary has no range for a column the rows have", "block 4: some row has column 1", [](block &x){ block_test_access::summary(x).lo[1].reset(); block_test_access::summary(x).hi[1].reset(); }, true, false},
+      {"summary smallest value of column 0 wrong",    "block 4: the summary's smallest value of column 0 is above", [](block &x){ block_test_access::summary(x).lo[0] = std::string("zzz"); }, true, false},
+      {"summary largest value of column 1 wrong",     "block 4: the summary's largest value of column 1 is below", [](block &x){ block_test_access::summary(x).hi[1] = std::string("\x01"); }, true, false},
+    };
+    for( auto &c : cases ){
+      block x = fresh(c.sorted, c.dup);
+      { const std::string before = x.check(); if( !before.empty() ){ ++bad; std::cerr << "block FAIL the block for '" << c.what << "' was not healthy to begin with: " << before << "\n"; continue; } }
+      c.damage(x); const std::string got = x.check();
+      if( got.rfind(c.want, 0) != 0 ){ ++bad; std::cerr << "block FAIL check() on '" << c.what << "': got \"" << got << "\", wanted it to begin \"" << c.want << "\"\n"; }
+    }
+    {   // a WIDER summary is sound and must not be reported (what a split gives the columns other than column 0)
+      block x = fresh(true, false); qtl::block_summary &sm = block_test_access::summary(x);
+      sm.min_cols = 0; sm.lo[0] = std::string(""); sm.hi[0] = std::string("\xff\xff\xff"); sm.hi[1] = std::string("\xff\xff\xff");
+      expect("a summary wider than the rows is not reported", x.check().empty());
+    }
+    std::cerr << "block check(): names each of " << sizeof(cases) / sizeof(*cases) << " kinds of damage\n";
+  }
   // empty block
   { block e; expect("empty", e.empty() && e.expand().empty() && e.begin().operator!=(e.end()) == false); }
   if( bad ){ std::cerr << "block tests FAILED: " << bad << "\n"; return 1; }
