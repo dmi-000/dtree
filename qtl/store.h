@@ -68,6 +68,7 @@ struct traversal_stats {
   inline static unsigned long leaves_sought = 0;
   inline static unsigned long tail_prefiltered = 0;   // tail rows of a sought leaf rejected by their column bytes, without being expanded or evaluated
   inline static unsigned long leaf_rows_skipped = 0;
+  inline static unsigned long tail_merges = 0;        // leaves merged because a lookup prefiltered a long tail (store::tail_merge_rows) or by store::compact()
   inline static unsigned long leaf_tail_rows_read = 0;
   // COUNT: leaves counted without reading their rows (store::count_sink), and the rows counted so
   inline static unsigned long leaves_counted = 0;
@@ -85,6 +86,7 @@ struct traversal_stats {
     leaves_sought = 0;
     tail_prefiltered = 0;
     leaf_rows_skipped = 0;
+    tail_merges = 0;
     leaf_tail_rows_read = 0;
   }
   static void print(std::ostream &os = std::cerr){
@@ -92,7 +94,7 @@ struct traversal_stats {
        << ", vertices_pruned=" << vertices_pruned
        << ", leaf_rows_evaluated=" << leaf_rows_evaluated
        << ", rows_yielded=" << rows_yielded
-       << ", tail_prefiltered=" << tail_prefiltered << ", leaves_sought=" << leaves_sought << ", leaf_rows_skipped=" << leaf_rows_skipped << ", leaf_tail_rows_read=" << leaf_tail_rows_read
+       << ", tail_prefiltered=" << tail_prefiltered << ", leaves_sought=" << leaves_sought << ", leaf_rows_skipped=" << leaf_rows_skipped << ", tail_merges=" << tail_merges << ", leaf_tail_rows_read=" << leaf_tail_rows_read
        << ", leaves_accepted=" << leaves_accepted << ", rows_accepted=" << rows_accepted << "}\n";
   }
 };
@@ -1741,6 +1743,21 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   inline static bool split_on_read = true;
   inline static std::function<void(const row &, int, const boundary_t &)> learned_split;
 
+  // A leaf's unsorted tail is prefiltered by every lookup that seeks in it (search_leaf), and block::auto_merge lets it grow to a sixteenth of the sorted part: in one big leaf of 1.7 million rows that is 45,000
+  // rows per lookup, 2.6 ms, where a merged leaf costs 6 us (DESIGN_NOTES 72). So a lookup that prefilters more than tail_merge_rows tail rows of a leaf merges the leaf once it has finished reading (the
+  // same moment a read splits: the rows it yielded are copies, so nothing it borrowed is moved). 0 turns it off; a read-only store (split_on_read false) never writes, so never merges. The merge costs
+  // about what 10 to 30 such lookups do, and the tail is then empty. compact() merges every leaf's tail at once (after a bulk load, before a read-heavy phase); it returns how many leaves it merged.
+  inline static std::size_t tail_merge_rows = 4096;
+  static std::size_t compact(const lattice &l){
+    std::size_t n = 0;
+    for( auto const &kv : *(l.m) ){
+      if( kv.second && kv.second->is_leaf() && kv.second->leaf().tail_rows() > 0 ){ kv.second->leaf().merge(); ++n; }
+    }
+    traversal_stats::tail_merges += n;
+    return n;
+  }
+  static std::size_t compact(){ return compact(root); }
+
   // Removes every stored row equal to one of rs, in one pass over each leaf that holds any (deleting them one at
   // a time rewrites a leaf per row: quadratic). Returns how many stored rows went.
   static std::size_t erase_rows(const std::vector<row> &rs){
@@ -2403,7 +2420,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       // binary search, and the unsorted tail, which is read whole. The rows skipped cannot satisfy the predicate, so they are neither evaluated nor sampled (a leaf then rarely has enough failures to
       // split: a point lookup no longer splits the lattice at every id).
       std::size_t run_lo = 0, run_hi = blk.size(), tail_from = blk.size();
-      bool sought = false;
+      bool sought = false; std::size_t tail_pref = 0;   // tail rows this lookup prefiltered
       struct col_bound{ int c; std::optional<std::string> lo, hi; };
       std::vector<col_bound> tail_bounds;   // of a sought leaf: the bounds of every column the predicate bounds (necessary for any row that can pass)
       if( qtl::use_leaf_seek && e.has_value() && blk.sorted_rows() > 0 ){
@@ -2445,7 +2462,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
 	      const auto cv = rc.column_view((std::size_t)b.c);
 	      if( !cv || (b.lo && *cv < std::string_view(*b.lo)) || (b.hi && std::string_view(*b.hi) < *cv) ){ maybe = false; break; }
 	    }
-	    if( !maybe ){ ++traversal_stats::tail_prefiltered; continue; }
+	    if( !maybe ){ ++traversal_stats::tail_prefiltered; ++tail_pref; continue; }
 	  }
 	  row i = (*it).expand();
 	  TRACE(std::cerr << "i = " << i << "\n"; );
@@ -2467,6 +2484,10 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       // once per full leaf traversal here (the coroutine iterates a leaf to
       // completion in one call, unlike the old engine's per-++ resumption).
       split_leaf(l, p, e, pass, fail);
+      if( tail_merge_rows && split_on_read && tail_pref > tail_merge_rows ){   // the lookup paid for a long tail: merge it, if the leaf is still a leaf (a split has replaced it)
+        auto now = (*(l.m)).find(p);
+        if( now != (*(l.m)).end() && now->second == v && v->is_leaf() && v->leaf().tail_rows() > 0 ){ v->leaf().merge(); ++traversal_stats::tail_merges; }
+      }
     TRACE( std::cerr << __FUNCTION__ << " co_return;\n"; )
       co_return;
   }
@@ -3287,6 +3308,7 @@ using namespace lex::literals;
       expect( "use_sampled_split_candidates",  qtl::use_sampled_split_candidates );
       expect( "use_leaf_seek",                 qtl::use_leaf_seek );
       expect( "use_tail_prefilter",            qtl::use_tail_prefilter );
+      expect( "store::tail_merge_rows==4096",  qtl::store::tail_merge_rows==4096 );
       expect( "use_canonical_range_guard",     qtl::use_canonical_range_guard );
       expect( "store::use_leaf_ranges",        qtl::store::use_leaf_ranges );
       expect( "store::split_on_read",          qtl::store::split_on_read );
@@ -3399,6 +3421,90 @@ using namespace lex::literals;
       if( bad ){ std::cerr << bad << " lattice invariant failure(s)\n"; exit(1); }
       std::cerr << "§36g: the lattice's invariants hold after inserts and splits (" << leaves() << " leaves), and damage is named\n";
       qtl::store::root.clear();
+    }
+
+    // §36h merge-on-read and compact(): a leaf with a long unsorted tail is merged by the lookups that pay for it (store::tail_merge_rows), and by compact(); answers do not change (DESIGN_NOTES 72)
+    // A lattice of 6000 rows whose leaves keep a tail; lookups that seek and prefilter it. With the switch off (0), with a read-only store (split_on_read false) the tails stay (controls: a merge that
+    // happens anyway is a write a reader must not make); with it on (threshold 8) the tails of the leaves that were looked up go, the answers match the model throughout, the lattice passes check(),
+    // and tail_merges counts the merges. compact() then leaves no tail anywhere, returns the number of leaves it merged, and the second call merges none.
+    if( dtree_section("36h") )
+    {
+      using qtl::op;
+      const int N = 6000; int bad = 0;
+      auto c0 = qtl::expr(op::column, std::string("0")), c1 = qtl::expr(op::column, std::string("1"));
+      auto lit = [](const auto &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+      auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+      std::vector<qtl::row> rows;
+      for( int i=0; i<N; ++i ){ rows.push_back(qtl::row{lex::scalar(lex::number((double)(i%60))), lex::scalar(lex::number((double)(i/60))), lex::scalar(lex::number((double)i))}); }
+      auto adm = [](const qtl::expr &e, const qtl::row &r){
+        std::vector<qtl::interval> ivv; for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+        return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e).admits(qtl::intvec<lex::scalar>(ivv));
+      };
+      auto want_of = [&](const qtl::expr &e){ std::set<qtl::row> w; for( auto const &r : rows ){ if( adm(e, r) == qtl::kleen::T ){ w.insert(r); } } return w; };
+      auto eq = [&](const qtl::expr &c, double v){ return bin(op::equal_to, c, lit(v)); };
+      std::vector<qtl::expr> qs;
+      for( int k=0; k<150; ++k ){ qs.push_back(bin(op::logical_and, eq(c0, (k*7)%60), eq(c1, (k*13)%100))); }
+      auto tails = [&]{ std::size_t t = 0; for( auto &kv : *qtl::store::root.m ){ if( kv.second && kv.second->is_leaf() ){ t += kv.second->leaf().tail_rows(); } } return t; };
+      auto leaves_with_tail = [&]{ std::size_t t = 0; for( auto &kv : *qtl::store::root.m ){ if( kv.second && kv.second->is_leaf() && kv.second->leaf().tail_rows() > 0 ){ ++t; } } return t; };
+      auto run = [&](qtl::test &pl, const char *what){ int wrong = 0; for( auto const &q : qs ){ std::set<qtl::row> got; for( auto r : pl.s[q] ){ got.insert(r); } if( got != want_of(q) ){ ++wrong; } }
+        if( wrong ){ ++bad; std::cerr << "§36h FAIL " << what << ": " << wrong << " of " << qs.size() << " lookups differ from the model\n"; } };
+      const auto saved = qtl::store::tail_merge_rows; const bool saved_split = qtl::store::split_on_read;
+      struct setting{ const char *name; std::size_t rows; bool split; bool merges; } settings[] = { {"threshold 0 (off)", 0, true, false}, {"read-only store", 8, false, false}, {"threshold 8", 8, true, true} };
+      for( auto const &st : settings ){
+        qtl::store::root.clear(); qtl::test pl; pl.clear();
+        for( auto const &r : rows ){ pl[qtl::row()] = r; }
+        const std::size_t t0 = tails(), lt0 = leaves_with_tail();
+        if( t0 < 64 ){ ++bad; std::cerr << "§36h FAIL the lattice needs an unsorted tail (has " << t0 << " rows)\n"; }
+        qtl::store::tail_merge_rows = st.rows; qtl::store::split_on_read = st.split;
+        qtl::traversal_stats::reset(); run(pl, st.name);
+        const auto merged = qtl::traversal_stats::tail_merges;
+        qtl::store::split_on_read = saved_split;
+        const std::string c = qtl::store::check(); if( !c.empty() ){ ++bad; std::cerr << "§36h FAIL check() after " << st.name << ": " << c << "\n"; }
+        if( st.merges ){ if( merged == 0 || tails() >= t0 ){ ++bad; std::cerr << "§36h FAIL " << st.name << ": " << merged << " merges, tail rows " << t0 << " -> " << tails() << " (wanted fewer)\n"; } }
+        else if( merged != 0 || tails() != t0 ){ ++bad; std::cerr << "§36h FAIL " << st.name << ": " << merged << " merges, tail rows " << t0 << " -> " << tails() << " (wanted none)\n"; }
+        std::cerr << "§36h " << st.name << ": " << lt0 << " leaves with a tail (" << t0 << " tail rows) -> " << tails() << " tail rows, " << merged << " merges\n";
+      }
+      // the default threshold (4096) is far above these tails: nothing is merged by reads
+      qtl::store::tail_merge_rows = saved; qtl::store::root.clear();
+      { qtl::test pl; pl.clear(); for( auto const &r : rows ){ pl[qtl::row()] = r; }
+        const std::size_t t0 = tails(); qtl::traversal_stats::reset(); run(pl, "default threshold"); if( qtl::traversal_stats::tail_merges != 0 || tails() != t0 ){ ++bad; std::cerr << "§36h FAIL the default threshold merged a short tail\n"; } }
+      // random inserts between point lookups with a threshold of 1 (a merge at nearly every lookup that meets a tail): every lookup equals the model, the lattice passes check(), and merges did happen
+      {
+        qtl::store::tail_merge_rows = 1; qtl::store::root.clear(); qtl::test pl; pl.clear();
+        std::mt19937_64 g(36); std::vector<qtl::row> have; int wrong = 0; unsigned long merges = 0;
+        auto mk = [&](long i){ return qtl::row{lex::scalar(lex::number((double)(i%97))), lex::scalar(lex::number((double)(i/97))), lex::scalar(lex::number((double)i))}; };
+        for( long i = 0; i < 4000; ++i ){ have.push_back(mk(i)); pl[qtl::row()] = have.back(); }
+        for( int step = 0; step < 600; ++step ){
+          if( g() % 3 == 0 ){ const long i = 4000 + (long)(g() % 100000); have.push_back(mk(i)); pl[qtl::row()] = have.back(); }
+          const long k = (long)(g() % 4000);
+          auto q = bin(op::logical_and, eq(c0, (double)(k%97)), eq(c1, (double)(k/97)));
+          std::set<qtl::row> got, want; for( auto r : pl.s[q] ){ got.insert(r); }
+          for( auto const &r : have ){ if( r[0] == lex::scalar(lex::number((double)(k%97))) && r[1] == lex::scalar(lex::number((double)(k/97))) ){ want.insert(r); } }
+          if( got != want ){ ++wrong; }
+          merges = qtl::traversal_stats::tail_merges;
+          if( step % 100 == 0 ){ const std::string c = qtl::store::check(); if( !c.empty() ){ ++bad; std::cerr << "§36h FAIL check() in the random run: " << c << "\n"; } }
+        }
+        if( wrong ){ ++bad; std::cerr << "§36h FAIL random inserts and lookups: " << wrong << " of 600 lookups differ from the model\n"; }
+        if( merges == 0 ){ ++bad; std::cerr << "§36h FAIL the random run merged no leaf on read\n"; }
+        std::cerr << "§36h random inserts and lookups, threshold 1: 600 lookups equal the model, " << merges << " leaves merged on read\n";
+        qtl::store::tail_merge_rows = saved;
+      }
+      // compact()
+      qtl::store::root.clear();
+      { qtl::test pl; pl.clear(); for( auto const &r : rows ){ pl[qtl::row()] = r; }
+        for( int q = 0; q < 40; ++q ){ std::size_t n = 0; for( auto r : pl.s[bin(op::logical_and, bin(op::greater_equal, c0, lit((double)q)), bin(op::less, c0, lit((double)q + 1.5)))] ){ (void)r; ++n; } }   // reads split the lattice
+        for( int i = N; i < N + 1500; ++i ){ rows.push_back(qtl::row{lex::scalar(lex::number((double)(i%60))), lex::scalar(lex::number((double)(i/60))), lex::scalar(lex::number((double)i))}); pl[qtl::row()] = rows.back(); }   // and new rows leave a tail in several leaves
+        const std::size_t lt = leaves_with_tail();
+        if( lt < 3 ){ ++bad; std::cerr << "§36h FAIL compact() needs several leaves with a tail (has " << lt << ")\n"; } qtl::traversal_stats::reset();
+        const std::size_t n = qtl::store::compact();
+        if( n != lt || n == 0 || tails() != 0 || qtl::traversal_stats::tail_merges != n ){ ++bad; std::cerr << "§36h FAIL compact(): returned " << n << " for " << lt << " leaves with a tail; tail rows left " << tails() << "\n"; }
+        if( qtl::store::compact() != 0 ){ ++bad; std::cerr << "§36h FAIL a second compact() merged something\n"; }
+        const std::string c = qtl::store::check(); if( !c.empty() ){ ++bad; std::cerr << "§36h FAIL check() after compact(): " << c << "\n"; }
+        run(pl, "after compact()");
+        std::cerr << "§36h compact(): " << n << " leaves merged, no tail left, second call 0\n"; }
+      qtl::store::tail_merge_rows = saved; qtl::store::split_on_read = saved_split; { qtl::test done; done.clear(); }   // clear() empties the static model rows too; a later section sees them otherwise
+      if( bad ){ std::cerr << bad << " tail-merge failure(s)\n"; exit(1); }
+      std::cerr << "§36h PASSED\n";
     }
 
     // §37 JOIN validation: store T1×T2 cross product, query with column(0)==column(2)
@@ -4473,6 +4579,18 @@ using namespace lex::literals;
       assert(f45g == 0);
       assert(mono_on * 4 < mono_off);          // the five monotone predicates read a quarter or less of the rows
       assert(last_eval[1][6] <= last_eval[0][6]);   // the control (it shares the others' splits) reads no more rows
+      // control (random mutant rand10_5, `pass.empty() || !range_prunes()` turned into `&&`): a predicate the range form cannot use (not(...) is opaque) that rows DO pass must not make a sampled split; the
+      // lattice stays one leaf through repeated searches, and the answers stay right
+      {
+        auto un_not = qtl::expr(op::logical_not, {bin(op::less, c0, lit(100.0))});
+        std::set<qtl::row> w; for( auto const &r : rows ){ if( adm(un_not, r) == qtl::kleen::T ){ w.insert(r); } }
+        qtl::store::root.clear(); qtl::test npl; for( auto const &r : rows ){ npl[qtl::row()] = r; }
+        int bad = 0; for( int pass=0; pass<4; ++pass ){ std::set<qtl::row> got; for( auto r : npl.s[un_not] ){ got.insert(r); } if( got != w || w.empty() ){ ++bad; } }
+        const std::size_t vs = qtl::store::root.m->size();
+        std::cerr << "§45g opaque predicate with passing rows: " << w.size() << " rows, lattice of " << vs << " vertex(es) after 4 searches\n";
+        assert( bad == 0 && vs == 1 );
+        npl.clear();
+      }
       qtl::store::root.clear();
       std::cerr << "§45g sampled split candidates PASSED\n";
     }
