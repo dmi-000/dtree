@@ -138,6 +138,7 @@ int main(int argc, char **argv){
       const unsigned mask = (qtl::use_leaf_seek?1u:0) | (qtl::use_tail_prefilter?2u:0) | (qtl::use_sampled_split_candidates?4u:0) | (qtl::use_arithmetic_ranges?8u:0) | (store::use_leaf_ranges?16u:0) | (store::split_on_read?32u:0);
       combos.insert(mask);
     };
+    qtl::leaf_seek_range_fraction = (seed % 2) ? 1 : 16;    // odd seeds: a range on column 0 is sought whenever it narrows the run at all (the soak's leaves are small, so at 16 it is rarely sought); no draw, so nothing else moves (DESIGN_NOTES 74)
     std::mt19937_64 ga(seed * 7919 + 13);              // arithmetic choices come from their own stream, so the original query mix is unchanged for a given seed
     store s; store::root.clear();
     std::set<Row> model; std::vector<std::string> log;

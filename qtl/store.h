@@ -1758,6 +1758,40 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   }
   static std::size_t compact(){ return compact(root); }
 
+  // Cut every leaf of more than target_rows rows again and again until none is, at the boundary on column 0 that is the SHORTEST value within +-window (a fraction of the leaf's rows) of the median, the one
+  // nearest the median among equals (lex::shortest_value_between: a canonical number between numbers, a byte string otherwise). For a loader that knows the load is over, like compact(): the engine
+  // splits only from reads. A boundary between "apples" and "banana" is one byte, "b"; one at the median key is the whole key, and cuts a group of values that share a prefix in two. Measured on a 236,000-word
+  // list cut into leaves of 2,000 rows: a 1-letter prefix search reads 394 rows in leaves the range cuts against 3,546, 2-letter 1,581 against 3,095, with 30% more leaves (tools/bench/split_natural.cpp, DESIGN_NOTES 74).
+  // window 0 cuts at the exact median gap. A leaf with no sorted part, or whose column 0 cannot be cut (one value), is left. Returns what it did.
+  struct presplit_result{ std::size_t splits = 0, boundary_bytes = 0, skipped = 0; };
+  static presplit_result presplit(std::size_t target_rows, double window = 0.1){
+    presplit_result res;
+    std::vector<path> work;
+    for( auto const &kv : *(root.m) ){ if( kv.second && kv.second->is_leaf() && kv.second->leaf().size() > target_rows ){ work.push_back(kv.first); } }
+    while( !work.empty() ){
+      const path p = work.back(); work.pop_back();
+      auto at = (*(root.m)).find(p);
+      if( at == (*(root.m)).end() || !at->second || !at->second->is_leaf() ){ continue; }
+      block &blk = at->second->leaf();
+      if( blk.size() <= target_rows ){ continue; }
+      if( blk.tail_rows() > 0 ){ blk.merge(); ++traversal_stats::tail_merges; }
+      const std::size_t n = blk.sorted_rows();
+      if( n < 4 ){ ++res.skipped; continue; }
+      const std::size_t m = n / 2, w = (std::size_t)(window * (double)n);
+      const std::size_t a = std::max<std::size_t>(1, m > w ? m - w : 0), z = std::min(n - 1, m + w);
+      auto col0 = [&](std::size_t i){ auto c = blk.row_at(i).column_view(0); return c ? std::string(*c) : std::string(); };
+      const std::string lo = col0(a), hi = col0(z), mid = col0(m);
+      if( hi < lo ){ ++res.skipped; continue; }
+      const auto sep = lex::shortest_value_between(lo, hi, &mid, 0);
+      if( !sep ){ ++res.skipped; continue; }
+      const boundary_t bnd(lex::scalar(lex::raw(*sep)), infi);
+      if( !split_at_path(root, p, 0, bnd) ){ ++res.skipped; continue; }
+      ++res.splits; res.boundary_bytes += sep->size();
+      for( auto const &child : { p + segment(0, interval({}, bnd)), p + segment(0, interval(bnd, {})) } ){ work.push_back(child); }
+    }
+    return res;
+  }
+
   // Removes every stored row equal to one of rs, in one pass over each leaf that holds any (deleting them one at
   // a time rewrites a leaf per row: quadratic). Returns how many stored rows went.
   static std::size_t erase_rows(const std::vector<row> &rs){
@@ -2429,12 +2463,12 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
         // The sorted part is ordered by the whole row, so rows that agree on columns 0 to c-1 are sorted on column c: bounds on column 0, then (when column 0 is a POINT) on column 1, and so on,
         // narrow one contiguous run. Column 0 must be a point (a range is read whole: its failures split the leaf at its ends, section 54); a later column may be a point (and the next is tried)
         // or a range (and the narrowing stops there). Rows are sought only when the run is at most leaf_seek_max_run rows (section 66, 66d, 66e).
-        std::size_t lo = 0, hi = blk.sorted_rows(); bool narrowed = false;
+        std::size_t lo = 0, hi = blk.sorted_rows(); bool narrowed = false, c0_range = false;
         for( int c = 0; c < qtl::leaf_seek_max_columns; ++c ){
           const auto bd = e.value().column_bounds(c);
           if( !bd.lo && !bd.hi ){ break; }
           const bool point = bd.lo && bd.hi && *bd.lo == *bd.hi;
-          if( c == 0 && !point ){ break; }
+          if( c == 0 && !point ){ if( qtl::leaf_seek_range_fraction == 0 ){ break; } c0_range = true; }
           const std::size_t nlo = bd.lo ? blk.lower_in(c, std::string_view(*bd.lo), lo, hi) : lo;
           const std::size_t nhi = bd.hi ? blk.upper_in(c, std::string_view(*bd.hi), lo, hi) : hi;
           lo = nlo; hi = std::max(nlo, nhi); narrowed = true;
@@ -2442,7 +2476,10 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
         }
         // A run that matches many rows (a prefix such as one value of column 0 among forty) must still be read whole: its failures are what teach the index to split on that column (section 55).
         // The limit is a judgement, not a measurement.
-        if( narrowed && hi - lo <= qtl::leaf_seek_max_run ){
+        // A RANGE on column 0 (a prefix search: col0 >= p and col0 < p+1) is sought when its run is a small part of the leaf: reading the whole leaf costs its size for every search until splits make it small,
+        // and the failures that would teach the splits cost more than the run (a 1.76M-row leaf, 67,500 rows returned: 1135 ms as read whole, 80 ms sought; DESIGN_NOTES 74). Small runs of small leaves are still
+        // read whole, so they keep teaching the index (sections 54, 55).
+        if( narrowed && (c0_range ? (hi - lo) * qtl::leaf_seek_range_fraction <= blk.sorted_rows() : hi - lo <= qtl::leaf_seek_max_run) ){
           run_lo = lo; run_hi = hi; tail_from = blk.sorted_rows(); sought = true;
           if( qtl::use_tail_prefilter && blk.tail_rows() > 0 ){
             for( int c = 0; c < qtl::leaf_seek_max_columns; ++c ){ auto bd = e.value().column_bounds(c); if( bd.lo || bd.hi ){ tail_bounds.push_back({c, std::move(bd.lo), std::move(bd.hi)}); } }
@@ -3317,6 +3354,7 @@ using namespace lex::literals;
       expect( "block::auto_merge",             qtl::block::auto_merge );
       expect( "leaf_seek_max_columns==8",      qtl::leaf_seek_max_columns==8 );
       expect( "leaf_seek_max_run==256",        qtl::leaf_seek_max_run==256 );
+      expect( "leaf_seek_range_fraction==16",  qtl::leaf_seek_range_fraction==16 );
       expect( "block::merge_fraction==16",     qtl::block::merge_fraction==16 );
       expect( "block::merge_min_tail==64",     qtl::block::merge_min_tail==64 );
       if( bad ){ std::cerr << bad << " default(s) differ from DESIGN_NOTES\n"; exit(1); }
@@ -3494,7 +3532,9 @@ using namespace lex::literals;
       // compact()
       qtl::store::root.clear();
       { qtl::test pl; pl.clear(); for( auto const &r : rows ){ pl[qtl::row()] = r; }
+        { const auto rf = qtl::leaf_seek_range_fraction; qtl::leaf_seek_range_fraction = 0;          // ranges on column 0 are read whole here: their failures split the lattice (a seek would leave it one leaf)
         for( int q = 0; q < 40; ++q ){ std::size_t n = 0; for( auto r : pl.s[bin(op::logical_and, bin(op::greater_equal, c0, lit((double)q)), bin(op::less, c0, lit((double)q + 1.5)))] ){ (void)r; ++n; } }   // reads split the lattice
+          qtl::leaf_seek_range_fraction = rf; }
         for( int i = N; i < N + 1500; ++i ){ rows.push_back(qtl::row{lex::scalar(lex::number((double)(i%60))), lex::scalar(lex::number((double)(i/60))), lex::scalar(lex::number((double)i))}); pl[qtl::row()] = rows.back(); }   // and new rows leave a tail in several leaves
         const std::size_t lt = leaves_with_tail();
         if( lt < 3 ){ ++bad; std::cerr << "§36h FAIL compact() needs several leaves with a tail (has " << lt << ")\n"; } qtl::traversal_stats::reset();
@@ -5583,6 +5623,97 @@ using namespace lex::literals;
       qtl::store::split_min_rows = saved; pl.clear();
       if( bad ){ std::cerr << "§61 FAILED: " << bad << "\n"; std::exit(1); }
       std::cerr << "§61 minimum leaf size PASSED\n";
+    }
+
+    // §63 a RANGE on column 0 is sought when its run is at most 1/leaf_seek_range_fraction of the leaf's sorted part (DESIGN_NOTES 74). Chris's prefix searches: 100 of them over one 1.7M-row leaf took 78 s because each
+    // read the whole leaf. Here 20,000 rows in one leaf, a prefix search returning a few hundred: the rows EVALUATED equal the rows returned (nothing read in vain), and the lattice stays one leaf (no failures, so no splits
+    // learned). Controls: the fraction 0 reads the leaf whole (evaluated >= 20,000) and splits it; a run that is more than 1/16 of a small leaf is read whole too. Answers equal the model throughout.
+    if( dtree_section("63") )
+    {
+      using qtl::op;
+      int bad = 0; const auto saved = qtl::leaf_seek_range_fraction;
+      auto c0 = qtl::expr(op::column, std::string("0"));
+      auto lit = [](const std::string &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(lex::scalar(v)))); };
+      auto leaves = [&]{ std::size_t n = 0; for( auto &kv : *qtl::store::root.m ){ n += kv.second && kv.second->is_leaf(); } return n; };
+      auto expect = [&](const char *what, bool ok){ if( !ok ){ ++bad; std::cerr << "§63 FAIL " << what << "\n"; } };
+      std::mt19937_64 g(63);
+      std::vector<std::string> words;
+      for( int i = 0; i < 20000; ++i ){ std::string w; for( int c = 0, n = 4 + (int)(g() % 5); c < n; ++c ){ w += char('a' + g() % 26); } words.push_back(w + std::to_string(i)); }
+      auto prefix_query = [&](const std::string &p){ std::string hi = p; ++hi.back(); return qtl::expr(op::logical_and, {qtl::expr(op::greater_equal, {c0, lit(p)}), qtl::expr(op::less, {c0, lit(hi)})}); };
+      auto want_of = [&](const std::string &p){ std::string hi = p; ++hi.back(); std::size_t n = 0; for( auto const &w : words ){ n += (w >= p && w < hi); } return n; };
+      for( int mode = 0; mode < 2; ++mode ){
+        qtl::leaf_seek_range_fraction = mode == 0 ? 16 : 0;
+        qtl::test pl; pl.clear();
+        for( std::size_t i = 0; i < words.size(); ++i ){ pl[qtl::row()] = qtl::row{lex::scalar(words[i]), lex::scalar((int)i)}; }
+        qtl::store::root.m->begin();   // (the leaf is one: nothing has read it yet)
+        expect("one leaf before the searches", leaves() == 1);
+        unsigned long evaluated = 0, returned = 0;
+        for( const char *p : {"ma", "qz", "abc", "x"} ){
+          qtl::traversal_stats::reset(); std::size_t n = 0; for( auto r : pl.s[prefix_query(p)] ){ (void)r; ++n; }
+          expect("the prefix search returns what the model says", n == want_of(p));
+          evaluated += qtl::traversal_stats::leaf_rows_evaluated; returned += n;
+          if( mode == 1 ){ break; }                                      // the control: the first search reads it whole and splits it; the rest are not the point
+        }
+        if( mode == 0 ){
+          expect("sought: the rows evaluated equal the rows returned", evaluated == returned);
+          expect("sought: no failures, so no splits were learned", leaves() == 1);
+        }else{
+          expect("control (fraction 0): the leaf is read whole", evaluated >= words.size());
+          expect("control (fraction 0): its failures split the lattice", leaves() > 1);
+        }
+        std::cerr << "§63 fraction " << qtl::leaf_seek_range_fraction << ": " << evaluated << " rows evaluated for " << returned << " returned, " << leaves() << " leaves\n";
+      }
+      // a small leaf, a run over 1/16 of it: read whole (the run must be a small part of the leaf for the seek)
+      qtl::leaf_seek_range_fraction = 16;
+      { qtl::test pl; pl.clear(); for( int i = 0; i < 100; ++i ){ pl[qtl::row()] = qtl::row{lex::scalar(std::string(1, char('a' + i % 12)) + std::to_string(i)), lex::scalar(i)}; }
+        qtl::traversal_stats::reset(); std::size_t n = 0; for( auto r : pl.s[prefix_query("a")] ){ (void)r; ++n; }   // 9 of the 100 rows start with a (the sorted part holds about 65 of them): 9 * 16 > 65
+        expect("a small leaf's run over 1/16 is read whole", n == 9 && qtl::traversal_stats::leaf_rows_evaluated >= 100); }
+      qtl::leaf_seek_range_fraction = saved; { qtl::test done; done.clear(); }
+      if( bad ){ std::cerr << "§63 FAILED: " << bad << "\n"; std::exit(1); }
+      std::cerr << "§63 range seek PASSED\n";
+    }
+
+    // §64 store::presplit(target_rows, window): leaves cut at the shortest value within +-window of the median (DESIGN_NOTES 74). 30,000 words in one leaf, cut to leaves of at most 1,000 rows: no leaf is bigger, the
+    // lattice passes store::check (routing included), the answers to 60 prefix and point searches equal the model, and the boundaries are SHORTER than those of an exact-median cut (window 0), which is the
+    // control: a window that changed nothing would fail the comparison. A prefix search also reads fewer rows in the cut leaves with the window.
+    if( dtree_section("64") )
+    {
+      using qtl::op;
+      int bad = 0; const auto saved_fraction = qtl::leaf_seek_range_fraction; qtl::leaf_seek_range_fraction = 0;   // read ranges whole, as the comparison of rows evaluated needs
+      auto c0 = qtl::expr(op::column, std::string("0"));
+      auto lit = [](const std::string &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(lex::scalar(v)))); };
+      auto expect = [&](const char *what, bool ok){ if( !ok ){ ++bad; std::cerr << "§64 FAIL " << what << "\n"; } };
+      std::mt19937_64 g(64);
+      std::vector<std::string> words;
+      for( int i = 0; i < 30000; ++i ){ std::string w; for( int c = 0, n = 3 + (int)(g() % 6); c < n; ++c ){ w += char('a' + g() % 26); } words.push_back(w + std::to_string(i)); }
+      auto prefix_query = [&](const std::string &p){ std::string hi = p; ++hi.back(); return qtl::expr(op::logical_and, {qtl::expr(op::greater_equal, {c0, lit(p)}), qtl::expr(op::less, {c0, lit(hi)})}); };
+      double mean_bytes[2] = {0, 0}; unsigned long vain[2] = {0, 0};
+      std::vector<std::string> prefixes; for( int q = 0; q < 60; ++q ){ prefixes.push_back(words[g() % words.size()].substr(0, 1 + q % 3)); }   // the same searches in both modes
+      for( int mode = 0; mode < 2; ++mode ){                                    // 0: window 0.1, 1: window 0 (the exact median gap)
+        qtl::test pl; pl.clear();
+        for( std::size_t i = 0; i < words.size(); ++i ){ pl[qtl::row()] = qtl::row{lex::scalar(words[i]), lex::scalar((int)i)}; }
+        const auto r = qtl::store::presplit(1000, mode == 0 ? 0.1 : 0.0);
+        std::size_t biggest = 0, nleaves = 0; for( auto &kv : *qtl::store::root.m ){ if( kv.second && kv.second->is_leaf() ){ ++nleaves; biggest = std::max(biggest, kv.second->leaf().size()); } }
+        expect("no leaf is over the target", biggest <= 1000);
+        expect("it made splits", r.splits > 10 && nleaves == r.splits + 1);
+        const std::string c = qtl::store::check(); if( !c.empty() ){ ++bad; std::cerr << "§64 FAIL check() after presplit: " << c << "\n"; }
+        mean_bytes[mode] = r.splits ? (double)r.boundary_bytes / (double)r.splits : 0;
+        std::size_t wrong = 0; unsigned long ev = 0;
+        for( int q = 0; q < 60; ++q ){
+          const std::string &p = prefixes[q];
+          std::string hi = p; ++hi.back(); std::size_t want = 0; for( auto const &x : words ){ want += (x >= p && x < hi); }
+          qtl::traversal_stats::reset(); std::size_t n = 0; for( auto row : pl.s[prefix_query(p)] ){ (void)row; ++n; }
+          ev += qtl::traversal_stats::leaf_rows_evaluated; wrong += n != want;
+        }
+        vain[mode] = ev;
+        expect("the answers equal the model", wrong == 0);
+        std::cerr << "§64 window " << (mode == 0 ? "0.1" : "0") << ": " << nleaves << " leaves, mean boundary " << mean_bytes[mode] << " bytes, " << ev << " rows evaluated by 60 prefix searches\n";
+      }
+      expect("the window gives shorter boundaries than the exact median", mean_bytes[0] < mean_bytes[1] * 0.7);
+      expect("and the prefix searches read fewer rows in the leaves they cut", vain[0] < vain[1]);
+      qtl::leaf_seek_range_fraction = saved_fraction; { qtl::test done; done.clear(); }
+      if( bad ){ std::cerr << "§64 FAILED: " << bad << "\n"; std::exit(1); }
+      std::cerr << "§64 presplit PASSED\n";
     }
 
     if( dtree_section("60") )

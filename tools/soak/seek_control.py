@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Control for the leaf seek (DESIGN_NOTES 66d): plants a fault in a TEMPORARY copy of qtl/ and requires that the mixed soak fails on it.
 
-The fault: the seek narrows on column 1 even when column 0 is not a point (so `(c0=7 and c1=40) or (c0=8 and c1=41)` skips rows it must return). A soak whose lookups never reach the seek,
+The faults: the seek narrows on column 1 even when column 0 is not a point (so `(c0=7 and c1=40) or (c0=8 and c1=41)` skips rows it must return). A soak whose lookups never reach the seek,
 or whose model does not check them, would pass on the faulty copy and this script would say so. Usage (from the repository root): tools/soak/seek_control.py [CXX]
 Exit 0: the soak caught every fault, as it must. Exit 1: it missed one (the soak cannot see that kind of fault).
 """
@@ -11,7 +11,9 @@ root = os.getcwd()
 # Each fault: (what it is, [(text that must be in qtl/store.h, its replacement)]). The mixed soak must fail on each, in a temporary copy.
 FAULTS = [
   ("the seek narrows on column 1 even when column 0 is a range",
-   [("          if( c == 0 && !point ){ break; }\n", ""), ("          if( !point ){ break; }\n        }\n        // A run that matches", "          if( !point && c > 0 ){ break; }\n        }\n        // A run that matches")]),
+   [("          if( !point ){ break; }\n        }\n        // A run that matches", "          if( !point && c > 0 ){ break; }\n        }\n        // A run that matches")]),
+  ("the seek of a range on column 0 drops the last row of its run (DESIGN_NOTES 74)",
+   [("          lo = nlo; hi = std::max(nlo, nhi); narrowed = true;\n", "          lo = nlo; hi = std::max(nlo, nhi); if( c0_range && hi > lo ){ --hi; } narrowed = true;\n")]),
   ("the tail prefilter rejects a row equal to the lower bound (DESIGN_NOTES 66f)",
    [("(b.lo && *cv < std::string_view(*b.lo))", "(b.lo && *cv <= std::string_view(*b.lo))")]),
 ]
