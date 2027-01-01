@@ -1133,7 +1133,7 @@ TABLE_CMP
    return number(number::sem(v.s,(int)ip.size()-1,ip));
  }
 
- // The SHORTEST number in the closed range [lo, hi]: the fewest encoded bytes, then the fewest significant digits, then the smaller. What a boundary between two groups of
+ // The SHORTEST number in the closed range [lo, hi]: the fewest encoded bytes, then the fewest significant digits, then the smaller MAGNITUDE (closest to zero: (11,19) gives 11, (-19,-11) gives -11). What a boundary between two groups of
  // rows needs is any value in the gap between them, and the shortest one makes the shortest path and prefix (owner's question, 2026-12-31). nullopt when lo > hi, or when an end is
  // not a canonical number or is an overflow code (an infinity): a range of those is not a range of numbers this can answer.
  // Why a few candidates are enough: zero (one byte) when the range holds it; otherwise work on magnitudes a <= b (a negative range is its mirror: negation is the byte complement, so

@@ -929,7 +929,7 @@ string operator+(const string &a,const string &b){
     return (raw)(string::_string(a)+string::_string(b));
 }
 
-// The SHORTEST byte string in the closed range [lo, hi], byte order (unsigned, a prefix below its extensions): the fewest bytes, then the smaller. What a boundary between two groups of
+// The SHORTEST byte string in the closed range [lo, hi], byte order (unsigned, a prefix below its extensions): the fewest bytes, then the smallest in byte order, which is the one nearest lo ((\"apple\", \"apricot\") gives \"apq\"). What a boundary between two groups of
 // rows needs is any value in the gap between them (a stored value is any byte sequence, DESIGN_NOTES 42), and the shortest one makes the shortest path and prefix. Works on the ENCODED bytes
 // (lex::string::_string), so the answer is a value the store can hold as it is; for numbers use lex::shortest_between (number.h), which keeps the answer a canonical number, because range
 // reasoning treats bytes that are not canonical numbers as not numbers. nullopt when hi < lo.
