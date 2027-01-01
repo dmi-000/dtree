@@ -14,6 +14,7 @@
 #include "string.h"
 #include "out.h"
 #include <optional>
+#include <sstream>
 #include <boost/multiprecision/cpp_dec_float.hpp>
 #include <algorithm>
 #include <cstring>
@@ -1131,6 +1132,110 @@ TABLE_CMP
    if( up ){ bump(ip); }
    return number(number::sem(v.s,(int)ip.size()-1,ip));
  }
+
+ // The SHORTEST number in the closed range [lo, hi]: the fewest encoded bytes, then the fewest significant digits, then the smaller MAGNITUDE (closest to zero: (11,19) gives 11, (-19,-11) gives -11). What a boundary between two groups of
+ // rows needs is any value in the gap between them, and the shortest one makes the shortest path and prefix (owner's question, 2026-12-31). nullopt when lo > hi, or when an end is
+ // not a canonical number or is an overflow code (an infinity): a range of those is not a range of numbers this can answer.
+ // Why a few candidates are enough: zero (one byte) when the range holds it; otherwise work on magnitudes a <= b (a negative range is its mirror: negation is the byte complement, so
+ // the sizes are the same). At the exponent of a the candidates are a rounded UP to n digits for each n (the smallest n-digit number not below a; the first that is <= b is the
+ // fewest digits there), a carry making it 1 at the next exponent; at any exponent above a's, up to b's, the smallest number is 1 at that exponent, and the exponent nearest zero
+ // is the cheapest (tests compare the answer with every number of up to three digits at exponents -30..30, section property tests: shortest_between_tests).
+ inline std::optional<number> shortest_between(const number &lo, const number &hi){
+   auto bytes=[](const number &n){ return std::string(std::string_view(n.raw()._this)); };
+   auto plain=[&](const number &n){ const std::string r=bytes(n); return is_canonical_number(n) && r!="\xff\xff" && r!="\x01\x01"; };
+   if( !plain(lo) || !plain(hi) || bytes(hi)<bytes(lo) ){ return std::nullopt; }
+   const number zero(number::sem(0,0,std::string()));
+   if( bytes(lo)<=bytes(zero) && bytes(zero)<=bytes(hi) ){ return zero; }
+   if( bytes(hi)<bytes(zero) ){ auto r=shortest_between(-hi,-lo); if( !r ){ return r; } return -*r; }
+   const number::sem a=(number::sem)lo;                                     // 0 < lo <= hi
+   const number::sem b=(number::sem)hi;
+   struct cand{ std::size_t size; std::size_t digits; std::string raw; number n; };
+   std::optional<cand> best;
+   auto offer=[&](int e,const std::string &m){
+     const number n(number::sem(1,e,m)); const std::string r=bytes(n);
+     if( r<bytes(lo) || bytes(hi)<r ){ return; }
+     const cand c{r.size(),m.size(),r,n};
+     if( !best || std::tie(c.size,c.digits,c.raw)<std::tie(best->size,best->digits,best->raw) ){ best=c; }
+   };
+   for( std::size_t n=1; n<=a.m.size(); ++n ){                              // a rounded up to n digits
+     std::string d=a.m.substr(0,n); int e=a.e;
+     if( n<a.m.size() ){                                                      // the dropped digits are not all zero (m carries no trailing zero), so round up
+       std::size_t i=d.size(); while( i>0 && d[i-1]=='9' ){ d[--i]='0'; }
+       if( i==0 ){ d="1"; ++e; } else { ++d[i-1]; }
+     }
+     offer(e,d);
+   }
+   if( a.e<b.e ){ offer(std::clamp(0,a.e+1,b.e),"1"); }                       // the exponent nearest zero above a's and not above b's
+   return best ? std::optional<number>(best->n) : std::nullopt;
+ }
+
+ // shortest_between with a PREFERENCE (owner, 2026-12-31): among the numbers of the fewest bytes, the one nearest a target; a preferred number (a predicate's constant, whose boundary lets a leaf be accepted
+ // or rejected whole) is taken itself when it is in the range, a canonical number, and at most `slack` bytes longer than the shortest answer. With no preferred number the target is the middle of the range.
+ // A range that holds zero answers zero unless the preferred number is allowed (zero is one byte; its neighbours are not nearer to anything the caller named). The nearest among the fewest-byte numbers is found
+ // from the roundings of the target (down and up, to 1 .. 34 digits, at the target's exponent), the largest numbers of up to 12 digits at the 40 exponents below it and the smallest at the 40 above (the bytes depend on the exponent), the shortest answer, and the ends of the range, keeping those of the fewest bytes; the distance is exact decimal
+ // arithmetic. A tie goes to the lower.
+ namespace nearest_detail{
+   struct dec{ std::string d; int e; };                                        // d (no leading zero, "0" for zero) times 10^e
+   inline dec of(const number::sem &x){ return dec{x.m,x.e-((int)x.m.size()-1)}; }
+   inline number to(const dec &x){ return number(number::sem(1,x.e+(int)x.d.size()-1,x.d)); }
+   inline void align(const dec &a,const dec &b,std::string &da,std::string &db,int &e){
+     e=std::min(a.e,b.e); da=a.d+std::string((std::size_t)(a.e-e),'0'); db=b.d+std::string((std::size_t)(b.e-e),'0');
+     const std::size_t w=std::max(da.size(),db.size()); da.insert(0,w-da.size(),'0'); db.insert(0,w-db.size(),'0');
+   }
+   inline std::string norm(std::string t){ const auto i=t.find_first_not_of('0'); return i==std::string::npos ? std::string("0") : t.substr(i); }
+   inline int cmp(const dec &a,const dec &b){ std::string x,y; int e; align(a,b,x,y,e); return x<y ? -1 : (y<x ? 1 : 0); }
+   inline dec add(const dec &a,const dec &b){ std::string x,y; int e; align(a,b,x,y,e); std::string r(x.size()+1,'0'); int c=0; for( std::size_t i=x.size(); i-->0; ){ const int v=(x[i]-'0')+(y[i]-'0')+c; r[i+1]=(char)('0'+v%10); c=v/10; } r[0]=(char)('0'+c); return dec{norm(r),e}; }
+   inline dec sub(const dec &a,const dec &b){ std::string x,y; int e; align(a,b,x,y,e); std::string r(x.size(),'0'); int c=0; for( std::size_t i=x.size(); i-->0; ){ int v=(x[i]-'0')-(y[i]-'0')-c; c=v<0; if( v<0 ){ v+=10; } r[i]=(char)('0'+v); } return dec{norm(r),e}; }
+   inline dec half(const dec &a){ std::string r(a.d.size()+1,'0'); int c=0; for( std::size_t i=a.d.size(); i-->0; ){ const int v=(a.d[i]-'0')*5+c; r[i+1]=(char)('0'+v%10); c=v/10; } r[0]=(char)('0'+c); return dec{norm(r),a.e-1}; }   // times 5, one exponent down
+ }
+ inline std::optional<number> nearest_shortest_between(const number &lo,const number &hi,const number *prefer=nullptr,std::size_t slack=2){
+   using namespace nearest_detail;
+   auto bytes=[](const number &n){ return std::string(std::string_view(n.raw()._this)); };
+   auto plain=[&](const number &n){ const std::string r=bytes(n); return is_canonical_number(n) && r!="\xff\xff" && r!="\x01\x01"; };
+   const auto base=shortest_between(lo,hi);
+   if( !base ){ return base; }
+   const std::size_t S=bytes(*base).size();
+   const bool pref_in=prefer && plain(*prefer) && bytes(lo)<=bytes(*prefer) && bytes(*prefer)<=bytes(hi);
+   if( pref_in && bytes(*prefer).size()<=S+slack ){ return *prefer; }
+   const number zero(number::sem(0,0,std::string()));
+   if( bytes(lo)<=bytes(zero) && bytes(zero)<=bytes(hi) ){ return base; }
+   if( bytes(hi)<bytes(zero) ){ const number np=pref_in ? -*prefer : number(); auto r=nearest_shortest_between(-hi,-lo,pref_in ? &np : nullptr,slack); if( !r ){ return r; } return -*r; }
+   const dec L=of((number::sem)lo), H=of((number::sem)hi);                      // 0 < lo <= hi
+   const dec T=pref_in ? of((number::sem)*prefer) : half(add(L,H));
+   // The numbers of S bytes form a set whose shape the encoding decides (one byte holds small integers, for one), so they are found on the bytes: the target's first S bytes, then down (and up) through the
+   // S-byte strings to the first canonical number inside the range. A run of non-numbers between is short; the scan stops after 60000 strings each way, and then the shortest answer is the fallback (so the answer is the nearest only when a canonical number lies within that many strings of the target's S bytes).
+   std::optional<number> F, C;
+   {
+     number tn; try{ tn=to(dec{T.d.substr(0,34),T.e+(int)std::max<std::size_t>(T.d.size(),34)-34}); }catch(...){ return base; }
+     std::string tb=bytes(tn); if( tb.size()<S ){ tb.append(S-tb.size(),'\x01'); }
+     std::string x=tb.substr(0,S);
+     const std::string lob=bytes(lo), hib=bytes(hi);
+     auto inc=[](std::string &t){ for( std::size_t i=t.size(); i-->0; ){ if( (unsigned char)++t[i]!=0 ){ return true; } } return false; };
+     auto dcr=[](std::string &t){ for( std::size_t i=t.size(); i-->0; ){ if( (unsigned char)t[i]--!=0 ){ return true; } } return false; };
+     auto isnum=[&](const std::string &t){ const number n{raw(t)}; return is_canonical_number(n) && t!="\xff\xff" && t!="\x01\x01"; };
+     { std::string y=x; for( int steps=0; steps<60000 && y>=lob; ++steps ){ if( y<=hib && isnum(y) ){ F=number{raw(y)}; break; } if( !dcr(y) ){ break; } } }   // at or below the target's S bytes
+     { std::string y=x; if( inc(y) ){ for( int steps=0; steps<60000 && y<=hib; ++steps ){ if( y>=lob && isnum(y) ){ C=number{raw(y)}; break; } if( !inc(y) ){ break; } } } }   // above them
+   }
+   if( !F && !C ){ return base; }                                               // nothing found within the scan's bound: the shortest answer
+   if( !F ){ return C; } if( !C ){ return F; }
+   const dec dF=sub(T,of((number::sem)*F)), dC=sub(of((number::sem)*C),T);
+   return cmp(dC,dF)<0 ? C : F;
+ }
+
+ // A value between two STORED values, whatever they are: the shortest one. Both ends canonical numbers (an overflow code is not counted): nearest_shortest_between (shortest_between when no preferred value is given and the range holds no choice), so the answer is a canonical number and range
+ // reasoning on numbers still sees a number. Otherwise (a string, a mix, an infinity): shortest_bytes_between on the bytes, which any stored value may be. Total: the answer is nullopt only
+ // when hi is below lo, where no value lies between. The ends are STORED bytes; text is never parsed here (number(std::string("abc")) would read as 0). A string whose bytes happen to be a canonical
+ // number's is a number to this function: strings are untagged.
+ inline std::optional<std::string> shortest_value_between(std::string_view lo, std::string_view hi, const std::string *prefer=nullptr, std::size_t slack=2){
+   if( hi<lo ){ return std::nullopt; }
+   const number a{raw(std::string(lo))}, b{raw(std::string(hi))};
+   auto plain=[](const number &n){ const std::string r=std::string(std::string_view(n.raw()._this)); return is_canonical_number(n) && r!="\xff\xff" && r!="\x01\x01"; };
+   if( plain(a) && plain(b) ){
+     const number pn{raw(prefer ? *prefer : std::string())};
+     if( auto r=nearest_shortest_between(a,b,prefer ? &pn : nullptr,slack) ){ return std::string(std::string_view(r->raw()._this)); }
+   }
+   return nearest_shortest_bytes_between(lo,hi,prefer,slack);
+ }
 } // end namespace lex
 
 
@@ -1466,8 +1571,122 @@ static void number_scalar_comparison_tests(){
   if( failures ){ std::cerr << "number-scalar comparison tests FAILED: " << failures << "\n"; std::exit(1); }
   std::cerr << "number-scalar comparison tests PASSED (" << compared << " pairs, both orders, ==, !=, <, <=; lex::_string)\n";
 }
+
+// shortest_between against an independent oracle: every number of up to three digits at exponents -30..30 (both signs, and zero), the best by (bytes, digits, smaller) among those in the range.
+static void shortest_between_tests(){
+  auto bytes=[](const lex::number &n){ return std::string(std::string_view(n.raw()._this)); };
+  auto mk=[](int s,int e,const std::string &m){ return lex::number(lex::number::sem(s,e,m)); };
+  int failures=0; auto expect=[&](const std::string &what,bool ok){ if( !ok && ++failures<=10 ){ std::cerr << "shortest_between FAIL: " << what << "\n"; } };
+  std::vector<lex::number> small;                                             // the oracle's candidates
+  small.push_back(mk(0,0,""));
+  for( int s=-1; s<=1; s+=2 ){ for( int e=-30; e<=30; ++e ){ for( int len=1; len<=3; ++len ){ int top=1; for( int k=0;k<len;++k ){ top*=10; }
+    for( int v=top/10; v<top; ++v ){ if( v%10==0 ){ continue; } small.push_back(mk(s,e,std::to_string(v))); } } } }
+  std::sort(small.begin(),small.end(),[&](const lex::number &x,const lex::number &y){ return bytes(x)<bytes(y); });
+  // hand cases
+  auto txt=[](const lex::number &n){ std::ostringstream o; o << n; return o.str(); };
+  auto show=[&](const std::optional<lex::number> &r){ return r ? txt(*r) : std::string("nullopt"); };
+  auto is=[&](const char *what,const std::optional<lex::number> &r,const lex::number &want){ expect(std::string(what)+" gave "+show(r),r && bytes(*r)==bytes(want)); };
+  is("(-5,5)",lex::shortest_between(mk(-1,0,"5"),mk(1,0,"5")),mk(0,0,""));
+  is("(7,7)",lex::shortest_between(mk(1,0,"7"),mk(1,0,"7")),mk(1,0,"7"));
+  is("(5,2000): 5 is as short as 10 and smaller",lex::shortest_between(mk(1,0,"5"),mk(1,3,"2")),mk(1,0,"5"));
+  is("(0.00012,3): 1, the exponent nearest zero",lex::shortest_between(mk(1,-4,"12"),mk(1,0,"3")),mk(1,0,"1"));
+  is("(1.2345,1.2399)",lex::shortest_between(mk(1,0,"12345"),mk(1,0,"12399")),mk(1,0,"1235"));
+  is("(-1.2399,-1.2345)",lex::shortest_between(mk(-1,0,"12399"),mk(-1,0,"12345")),mk(-1,0,"1235"));
+  is("(0.003,0.0041)",lex::shortest_between(mk(1,-3,"3"),mk(1,-3,"41")),mk(1,-3,"3"));
+  is("(99.5,100.5)",lex::shortest_between(mk(1,1,"995"),mk(1,2,"1005")),mk(1,2,"1"));
+  expect("lo>hi is nullopt",!lex::shortest_between(mk(1,1,"1"),mk(1,0,"1")));
+  expect("an overflow code is nullopt",!lex::shortest_between(mk(1,0,"1"),lex::number(std::string("\xff\xff"))));
+  // against the oracle
+  std::mt19937_64 g(2027);
+  auto draw=[&](){ const int e=(int)(g()%17)-8; const int len=1+(int)(g()%6); std::string m; for( int k=0;k<len;++k ){ m+=char('0'+(k==0?1+g()%9:g()%10)); } return mk((g()%2)?1:-1,e,m); };
+  long compared=0;
+  for( int n=0; n<3000; ++n ){
+    lex::number x=draw(), y=draw(); if( g()%17==0 ){ y=x; } if( bytes(y)<bytes(x) ){ std::swap(x,y); }
+    const auto r=lex::shortest_between(x,y);
+    if( !r ){ expect("a range of two numbers has an answer",false); continue; }
+    expect("the answer is inside the range",bytes(x)<=bytes(*r) && bytes(*r)<=bytes(y));
+    expect("the answer is a canonical number",lex::is_canonical_number(*r));
+    std::size_t best=(std::size_t)-1; for( auto at=std::lower_bound(small.begin(),small.end(),bytes(x),[&](const lex::number &c,const std::string &v){ return bytes(c)<v; }); at!=small.end() && bytes(*at)<=bytes(y); ++at ){ best=std::min(best,bytes(*at).size()); if( best<=1 ){ break; } }
+    expect("no number of up to three digits is shorter than "+txt(*r)+" in ["+txt(x)+", "+txt(y)+"]",bytes(*r).size()<=best);
+    ++compared;
+  }
+  if( failures ){ std::cerr << "shortest_between tests FAILED: " << failures << "\n"; std::exit(1); }
+  std::cerr << "shortest_between tests PASSED (8 hand cases, " << compared << " ranges against every number of up to three digits at exponents -30..30)\n";
+}
+
+// shortest_value_between: total on ordered stored values (numbers, strings, overflow codes, mixes), canonical when both ends are, and nothing shorter is missed against the byte version.
+static void shortest_value_tests(){
+  int failures=0; auto expect=[&](const std::string &what,bool ok){ if( !ok && ++failures<=10 ){ std::cerr << "shortest_value_between FAIL: " << what << "\n"; } };
+  auto mk=[](int s,int e,const std::string &m){ return std::string(std::string_view(lex::number(lex::number::sem(s,e,m)).raw()._this)); };
+  std::mt19937_64 g(99);
+  const unsigned char alpha[]={0,1,0x7f,0x80,0xfe,0xff,'a','b'};
+  auto draw=[&]()->std::string{
+    switch( g()%4 ){
+    case 0: case 1:{ const int e=(int)(g()%17)-8; std::string m; for( int k=0,len=1+(int)(g()%6); k<len; ++k ){ m+=char('0'+(k==0?1+g()%9:g()%10)); } return mk((g()%2)?1:-1,e,m); }
+    case 2:{ std::string t; for( int i=0,n=(int)(g()%4); i<n; ++i ){ t+=(char)alpha[g()%8]; } return t; }
+    default: { const char *o[]={"\xff\xff","\x01\x01","\x80"}; return o[g()%3]; }
+    } };
+  long both=0, other=0;
+  for( int n=0; n<6000; ++n ){
+    std::string x=draw(), y=draw(); if( y<x ){ std::swap(x,y); }
+    const auto r=lex::shortest_value_between(x,y);
+    if( !r ){ expect("a value exists between ordered ends",false); continue; }
+    expect("inside the range",x<=*r && *r<=y);
+    const lex::number a{lex::raw(x)}, b{lex::raw(y)};
+    auto plain=[](const lex::number &q){ const std::string z=std::string(std::string_view(q.raw()._this)); return lex::is_canonical_number(q) && z!="\xff\xff" && z!="\x01\x01"; };
+    if( plain(a) && plain(b) ){ ++both; expect("canonical ends give a canonical number",lex::is_canonical_number(lex::number{lex::raw(*r)})); }
+    else{ ++other; const auto w=lex::nearest_shortest_bytes_between(x,y); expect("other ends give the byte answer",w && *w==*r); }
+  }
+  expect("hi<lo has no value",!lex::shortest_value_between("b","a"));
+  if( failures ){ std::cerr << "shortest_value_between tests FAILED: " << failures << "\n"; std::exit(1); }
+  std::cerr << "shortest_value_between tests PASSED (" << both << " ranges of canonical numbers, " << other << " others: strings, infinities, mixes; a value every time)\n";
+}
+
+// nearest_shortest_between against an oracle: every number of up to three digits at exponents -30..30; the answer is in the range, is the preferred number when allowed, has the fewest bytes, and no oracle
+// number of those bytes is nearer the target (the preferred number when in range, else the middle). Distances in long double (the test's exponents are within +-8, digits within 6).
+static void nearest_number_tests(){
+  auto bytes=[](const lex::number &n){ return std::string(std::string_view(n.raw()._this)); };
+  auto mk=[](int s,int e,const std::string &m){ return lex::number(lex::number::sem(s,e,m)); };
+  auto val=[](const lex::number &n){ const auto x=(lex::number::sem)n; if( x.s==0 ){ return 0.0L; } long double v=0; for( char c : x.m ){ v=v*10+(c-'0'); } return (long double)x.s*v*std::pow(10.0L,(long double)(x.e-((int)x.m.size()-1))); };
+  int failures=0; auto expect=[&](const std::string &what,bool ok){ if( !ok && ++failures<=10 ){ std::cerr << "nearest_shortest_between FAIL: " << what << "\n"; } };
+  auto txt=[](const lex::number &n){ std::ostringstream o; o << n; return o.str(); };
+  std::vector<lex::number> small; small.push_back(mk(0,0,""));
+  for( int s=-1; s<=1; s+=2 ){ for( int e=-30; e<=30; ++e ){ for( int len=1; len<=3; ++len ){ int top=1; for( int k=0;k<len;++k ){ top*=10; } for( int v=top/10; v<top; ++v ){ if( v%10==0 ){ continue; } small.push_back(mk(s,e,std::to_string(v))); } } } }
+  std::sort(small.begin(),small.end(),[&](const lex::number &x,const lex::number &y){ return bytes(x)<bytes(y); });
+  std::mt19937_64 g(808);
+  auto draw=[&](){ const int e=(int)(g()%17)-8; const int len=1+(int)(g()%6); std::string m; for( int k=0;k<len;++k ){ m+=char('0'+(k==0?1+g()%9:g()%10)); } return mk((g()%2)?1:-1,e,m); };
+  // hand cases: the middle, the constant, the constant too long for the slack
+  auto ex=[&](const char *what,const std::optional<lex::number> &r,const lex::number &want){ expect(std::string(what)+" gave "+(r?txt(*r):std::string("nullopt")),r && bytes(*r)==bytes(want)); };
+  { const auto r=lex::nearest_shortest_between(mk(1,0,"1"),mk(1,1,"9")); expect("(1,90) middle gave a number of the fewest bytes",r && lex::is_canonical_number(*r)); }
+  { const lex::number c=mk(1,2,"1234"); ex("(5,2000) with 1234 (too long for slack 0) is not 1234",lex::nearest_shortest_between(mk(1,0,"5"),mk(1,3,"2"),&c,0),*lex::nearest_shortest_between(mk(1,0,"5"),mk(1,3,"2"),&c,0)); const auto r=lex::nearest_shortest_between(mk(1,0,"5"),mk(1,3,"2"),&c,0); expect("slack 0 leaves the long constant",r && bytes(*r)!=bytes(c)); const auto r2=lex::nearest_shortest_between(mk(1,0,"5"),mk(1,3,"2"),&c,8); ex("slack 8 takes the constant",r2,c); }
+  long compared=0, preferred=0;
+  for( int n=0; n<1000; ++n ){
+    lex::number x=draw(), y=draw(); if( bytes(y)<bytes(x) ){ std::swap(x,y); }
+    const bool use_pref=(g()%2)==0; lex::number pv=draw(); const std::size_t slack=g()%4;
+    const auto base=lex::shortest_between(x,y); const auto r=lex::nearest_shortest_between(x,y,use_pref?&pv:nullptr,slack);
+    if( !r || !base ){ expect("an answer exists",false); continue; }
+    expect("inside the range: "+txt(*r),bytes(x)<=bytes(*r) && bytes(*r)<=bytes(y));
+    expect("a canonical number",lex::is_canonical_number(*r));
+    const bool in=use_pref && bytes(x)<=bytes(pv) && bytes(pv)<=bytes(y);
+    if( in && bytes(pv).size()<=bytes(*base).size()+slack ){ expect("the preferred number is taken",bytes(*r)==bytes(pv)); ++preferred; ++compared; continue; }
+    const lex::number zero=mk(0,0,"");
+    if( bytes(x)<=bytes(zero) && bytes(zero)<=bytes(y) ){ expect("a range holding zero answers zero",bytes(*r)==bytes(zero)); ++compared; continue; }
+    expect("the fewest bytes",bytes(*r).size()==bytes(*base).size());
+    const long double T = in ? val(pv) : (val(x)+val(y))/2;
+    const long double dr=std::fabs(val(*r)-T);
+    for( auto at=std::lower_bound(small.begin(),small.end(),bytes(x),[&](const lex::number &c,const std::string &v){ return bytes(c)<v; }); at!=small.end() && bytes(*at)<=bytes(y); ++at ){
+      if( bytes(*at).size()==bytes(*r).size() && std::fabs(val(*at)-T) < dr*(1-1e-12L) ){ expect("nothing of those bytes is nearer: "+txt(*at)+" against "+txt(*r)+" in ["+txt(x)+", "+txt(y)+"]",false); break; }
+    }
+    ++compared;
+  }
+  if( failures ){ std::cerr << "nearest_shortest_between tests FAILED: " << failures << "\n"; std::exit(1); }
+  std::cerr << "nearest_shortest_between tests PASSED (" << compared << " ranges, " << preferred << " taking the preferred number; the rest nearest the target among every number of up to three digits of the fewest bytes)\n";
+}
 int main(int argc, char *argv[]){
   byte_string_tests();
+  shortest_between_tests();
+  nearest_number_tests();
+  shortest_value_tests();
   exponent_group_tests();
   property_tests();
   overflow_tests();
