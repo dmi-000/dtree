@@ -1608,6 +1608,32 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     }
   }
 
+  // The invariants of the lattice, checked from the map alone: "" when all hold, else the FIRST violated, named (a test and soak tool; the engine never calls it, and it only reads):
+  //  1. no vertex is null, and a store that has any vertex has the root (the empty path), from which route() starts;
+  //  2. every leaf is a valid block (block::check);
+  //  3. ROUTING: every row stored in the leaf at path p routes to p (route(), the rule inserts, deletes and splits use). A row that does not is a row a search can skip, because a
+  //     search prunes by the path: the wrong answers of a lost row, and the reason a checker names the leaf and the row is worth having.
+  static std::string check(const lattice &l){
+    const std::map<path, std::shared_ptr<vertex>, path::lexicographical_less> &m = *(l.m);
+    if( m.empty() ){ return ""; }
+    if( m.find(path()) == m.end() ){ return "store 1: the map has vertices but no root"; }
+    path::lexicographical_less lt;
+    for( auto const &kv : m ){
+      std::ostringstream where; where << kv.first;
+      if( !kv.second ){ return "store 1: a null vertex at path " + where.str(); }
+      if( !kv.second->is_leaf() ){ continue; }
+      if( const std::string c = kv.second->leaf().check(); !c.empty() ){ return "store 2: the leaf at path " + where.str() + ": " + c; }
+      std::size_t i = 0;
+      for( auto const &rw : kv.second->log() ){
+        const path got = route(l, rw);
+        if( lt(got, kv.first) || lt(kv.first, got) ){ std::ostringstream o; o << got; return "store 3: row " + std::to_string(i) + " of the leaf at path " + where.str() + " routes to " + o.str() + " instead"; }
+        ++i;
+      }
+    }
+    return "";
+  }
+  static std::string check(){ return check(root); }
+
   // Splitting a leaf is two steps that can be taken apart: CHOOSE a column and boundary (from what a query
   // learned), and APPLY it to the leaf that holds a given row. A reader that must not change the store can
   // choose and record (row, column, boundary), and a writer apply it later.
@@ -3330,6 +3356,49 @@ using namespace lex::literals;
         if( n != 12 ){ ++bad; std::cerr << "§36f FAIL every row: " << n << " rows, expected 12\n"; } }
       if( bad ){ std::cerr << bad << " prefix handle failure(s)\n"; exit(1); }
       std::cerr << "§36f: prefix handles return only their rows (A 6, B 6, C 0; every row 12)\n";
+    }
+
+    // §36g The lattice's invariants (store::check): quiet on a lattice grown by inserts and by reads that split it, and it names the damage on one that is damaged (one row in
+    // the wrong leaf; a null vertex). The soak (tools/soak/soak.cpp) calls check() after every operation. Uses the store alone: no model.
+    if( dtree_section("36g") )
+    {
+      using qtl::op;
+      qtl::store::root.clear(); qtl::store st; std::mt19937_64 g(5); int bad = 0;
+      auto leaves = [&]{ long n = 0; for( auto &kv : *qtl::store::root.m ){ if( kv.second && kv.second->is_leaf() ){ ++n; } } return n; };
+      auto healthy = [&](const char *after){ const std::string c = qtl::store::check(); if( !c.empty() ){ ++bad; std::cerr << "§36g FAIL check() after " << after << ": " << c << "\n"; } };
+      healthy("nothing");
+      auto col0 = qtl::expr(op::column, std::string("0"));
+      auto lit = [](long v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(lex::scalar((int)v)))); };
+      for( int i = 0; i < 3000; ++i ){ st[qtl::row()] = qtl::row{lex::scalar((int)(g() % 1000)), lex::scalar((int)(g() % 50))}; if( i % 500 == 0 ){ healthy("inserts"); } }
+      healthy("3000 inserts");
+      for( int q = 0; q < 60; ++q ){                                                   // reads split the lattice (store::split_on_read)
+        const long a = g() % 900;
+        long n = 0; for( auto r : st[qtl::expr(op::logical_and, {qtl::expr(op::greater_equal, {col0, lit(a)}), qtl::expr(op::less, {col0, lit(a + 40)})})] ){ (void)r; ++n; }
+        if( q % 10 == 0 ){ healthy("a split-on-read query"); }
+      }
+      healthy("60 range queries");
+      if( leaves() < 3 ){ ++bad; std::cerr << "§36g FAIL the lattice has only " << leaves() << " leaf: nothing was split, so the routing check saw nothing\n"; }
+      // damage 1: a row put into a leaf it does not route to
+      {
+        qtl::block *victim = nullptr; qtl::path vpath;
+        for( auto &kv : *qtl::store::root.m ){ if( kv.second && kv.second->is_leaf() && !(kv.first.size() == 0) && kv.second->leaf().size() > 0 ){ victim = &kv.second->leaf(); vpath = kv.first; break; } }
+        if( !victim ){ ++bad; std::cerr << "§36g FAIL no split leaf to damage\n"; }
+        else{
+          // a row that routes somewhere else: column 0 far outside this leaf's range (the leaf's own rows' smallest value, minus and plus a lot)
+          const int far = (int)(g() % 2) ? 100000 : -100000; const qtl::row stray{lex::scalar(far), lex::scalar(0)}; victim->insert(stray);
+          const std::string c = qtl::store::check();
+          if( c.rfind("store 3: ", 0) != 0 ){ ++bad; std::cerr << "§36g FAIL a misrouted row: got \"" << c << "\", wanted a 'store 3' report\n"; }
+          else{ std::cerr << "§36g the misrouted row is reported (store 3)\n"; }
+          victim->erase(stray); healthy("the stray row removed again");
+        }
+      }
+      // damage 2: a null vertex
+      { qtl::path np; np = np + qtl::segment(0, qtl::interval(lex::scalar(123456), lex::scalar(123457))); (*qtl::store::root.m)[np] = nullptr;
+        const std::string c = qtl::store::check(); if( c.rfind("store 1: a null vertex", 0) != 0 ){ ++bad; std::cerr << "§36g FAIL a null vertex: got \"" << c << "\", wanted 'store 1: a null vertex'\n"; } else { std::cerr << "§36g the null vertex is reported (store 1)\n"; }
+        qtl::store::root.m->erase(np); healthy("the null vertex removed again"); }
+      if( bad ){ std::cerr << bad << " lattice invariant failure(s)\n"; exit(1); }
+      std::cerr << "§36g: the lattice's invariants hold after inserts and splits (" << leaves() << " leaves), and damage is named\n";
+      qtl::store::root.clear();
     }
 
     // §37 JOIN validation: store T1×T2 cross product, query with column(0)==column(2)
