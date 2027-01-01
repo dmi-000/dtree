@@ -3,6 +3,8 @@
 // (lex::shortest_bytes_between), so the numbers are BYTES of the boundary, at the exact median and at the best within +-1%, 5%, 10%, 25% of the leaf's rows (mean / max).
 //   build: clang++ -std=c++20 -O2 -w -isystem /opt/homebrew/include -iquote . tools/bench/separators.cpp -o build/separators
 //   run:   build/separators FILE      one key per line (a word list), or   build/separators random | ids | prices   (synthetic)
+//   build/separators FILE point        instead: the boundary of a POINT predicate col0 = key (the boundary must put the key on the high side): the shortest separator above the key before it and not above the
+//                                      key, at the exact gap and within +-w keys (w = 0,1,2,4,8,16,64,256), which is also how many keys beyond the predicate's constant may share a leaf with it
 #include "qtl/number.h"
 #include "qtl/string.h"
 #include <algorithm>
@@ -23,6 +25,15 @@ int main(int argc,char**argv){
   else if(kind=="prices"){ for(int i=0;i<400000;++i){ int c=100+g()%2000000; std::string m=std::to_string(c); keys.push_back(std::string(std::string_view(lex::number(lex::number::sem(1,(int)m.size()-1-2,m)).raw()._this))); } }
   std::sort(keys.begin(),keys.end()); keys.erase(std::unique(keys.begin(),keys.end()),keys.end());
   double avglen=0; for(auto&k:keys) avglen+=k.size(); avglen/=keys.size();
+  if( argc>2 && std::string(argv[2])=="point" ){
+    std::cout<<kind<<": "<<keys.size()<<" distinct keys; boundary bytes for a point predicate at a stored key, by window of +-w keys (mean / max over 2000 keys)\n";
+    for( size_t w : {0,1,2,4,8,16,64,256} ){
+      std::vector<size_t> v;
+      for( int t=0;t<2000;++t ){ size_t r=256+g()%(keys.size()-512); std::string lo=keys[r-w-1]; lo.push_back('\x00'); auto x=lex::shortest_bytes_between(lo,keys[r+w<keys.size()?r+w:r]); v.push_back(x?x->size():0); }
+      std::printf("  w = %3zu: %.2f / %zu\n",w,mean(v),*std::max_element(v.begin(),v.end()));
+    }
+    return 0;
+  }
   std::cout<<kind<<": "<<keys.size()<<" distinct keys, mean encoded length "<<avglen<<" bytes\n";
   std::cout<<"leaf rows | exact median: mean / max | window 1%: mean / max | 5% | 10% | 25%\n";
   for(size_t n : {200,1000,10000,100000}){
