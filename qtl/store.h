@@ -2434,7 +2434,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
           const auto bd = e.value().column_bounds(c);
           if( !bd.lo && !bd.hi ){ break; }
           const bool point = bd.lo && bd.hi && *bd.lo == *bd.hi;
-          if( c == 0 && !point ){ break; }
+          if( c == 0 && !point && !qtl::use_range_seek ){ break; }
           const std::size_t nlo = bd.lo ? blk.lower_in(c, std::string_view(*bd.lo), lo, hi) : lo;
           const std::size_t nhi = bd.hi ? blk.upper_in(c, std::string_view(*bd.hi), lo, hi) : hi;
           lo = nlo; hi = std::max(nlo, nhi); narrowed = true;
