@@ -1168,6 +1168,18 @@ TABLE_CMP
    if( a.e<b.e ){ offer(std::clamp(0,a.e+1,b.e),"1"); }                       // the exponent nearest zero above a's and not above b's
    return best ? std::optional<number>(best->n) : std::nullopt;
  }
+
+ // A value between two STORED values, whatever they are: the shortest one. Both ends canonical numbers (an overflow code is not counted): shortest_between, so the answer is a canonical number and range
+ // reasoning on numbers still sees a number. Otherwise (a string, a mix, an infinity): shortest_bytes_between on the bytes, which any stored value may be. Total: the answer is nullopt only
+ // when hi is below lo, where no value lies between. The ends are STORED bytes; text is never parsed here (number(std::string("abc")) would read as 0). A string whose bytes happen to be a canonical
+ // number's is a number to this function: strings are untagged.
+ inline std::optional<std::string> shortest_value_between(std::string_view lo, std::string_view hi){
+   if( hi<lo ){ return std::nullopt; }
+   const number a{raw(std::string(lo))}, b{raw(std::string(hi))};
+   auto plain=[](const number &n){ const std::string r=std::string(std::string_view(n.raw()._this)); return is_canonical_number(n) && r!="\xff\xff" && r!="\x01\x01"; };
+   if( plain(a) && plain(b) ){ if( auto r=shortest_between(a,b) ){ return std::string(std::string_view(r->raw()._this)); } }
+   return shortest_bytes_between(lo,hi);
+ }
 } // end namespace lex
 
 
@@ -1545,9 +1557,38 @@ static void shortest_between_tests(){
   if( failures ){ std::cerr << "shortest_between tests FAILED: " << failures << "\n"; std::exit(1); }
   std::cerr << "shortest_between tests PASSED (8 hand cases, " << compared << " ranges against every number of up to three digits at exponents -30..30)\n";
 }
+
+// shortest_value_between: total on ordered stored values (numbers, strings, overflow codes, mixes), canonical when both ends are, and nothing shorter is missed against the byte version.
+static void shortest_value_tests(){
+  int failures=0; auto expect=[&](const std::string &what,bool ok){ if( !ok && ++failures<=10 ){ std::cerr << "shortest_value_between FAIL: " << what << "\n"; } };
+  auto mk=[](int s,int e,const std::string &m){ return std::string(std::string_view(lex::number(lex::number::sem(s,e,m)).raw()._this)); };
+  std::mt19937_64 g(99);
+  const unsigned char alpha[]={0,1,0x7f,0x80,0xfe,0xff,'a','b'};
+  auto draw=[&]()->std::string{
+    switch( g()%4 ){
+    case 0: case 1:{ const int e=(int)(g()%17)-8; std::string m; for( int k=0,len=1+(int)(g()%6); k<len; ++k ){ m+=char('0'+(k==0?1+g()%9:g()%10)); } return mk((g()%2)?1:-1,e,m); }
+    case 2:{ std::string t; for( int i=0,n=(int)(g()%4); i<n; ++i ){ t+=(char)alpha[g()%8]; } return t; }
+    default: { const char *o[]={"\xff\xff","\x01\x01","\x80"}; return o[g()%3]; }
+    } };
+  long both=0, other=0;
+  for( int n=0; n<20000; ++n ){
+    std::string x=draw(), y=draw(); if( y<x ){ std::swap(x,y); }
+    const auto r=lex::shortest_value_between(x,y);
+    if( !r ){ expect("a value exists between ordered ends",false); continue; }
+    expect("inside the range",x<=*r && *r<=y);
+    const lex::number a{lex::raw(x)}, b{lex::raw(y)};
+    auto plain=[](const lex::number &q){ const std::string z=std::string(std::string_view(q.raw()._this)); return lex::is_canonical_number(q) && z!="\xff\xff" && z!="\x01\x01"; };
+    if( plain(a) && plain(b) ){ ++both; expect("canonical ends give a canonical number",lex::is_canonical_number(lex::number{lex::raw(*r)})); }
+    else{ ++other; const auto w=lex::shortest_bytes_between(x,y); expect("other ends give the byte answer",w && *w==*r); }
+  }
+  expect("hi<lo has no value",!lex::shortest_value_between("b","a"));
+  if( failures ){ std::cerr << "shortest_value_between tests FAILED: " << failures << "\n"; std::exit(1); }
+  std::cerr << "shortest_value_between tests PASSED (" << both << " ranges of canonical numbers, " << other << " others: strings, infinities, mixes; a value every time)\n";
+}
 int main(int argc, char *argv[]){
   byte_string_tests();
   shortest_between_tests();
+  shortest_value_tests();
   exponent_group_tests();
   property_tests();
   overflow_tests();
