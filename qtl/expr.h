@@ -184,7 +184,29 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
   })
    ]
  ;
-      static auto const lit_rule=expr_rule_t{} = ((num_rule|quoted_lit_rule)/**/>>-lit("_s")/**/)
+      // "..."_s: a double-quoted C++ string of ENCODED bytes (what stringify() and stringify_portable() print). The suffix is required: a double-quoted word without it is a name, as before. The escapes are C++'s
+      // (\\ \" \n ... octal of up to three digits, \xHH...).
+      static auto const dq_lit_rule=expr_rule_t{}=
+        ( x3::raw[ x3::lexeme[ x3::lit('"') >> *( (x3::lit('\\') >> x3::char_) | (x3::char_ - x3::char_("\"\\")) ) >> x3::lit('"') ] ] >> x3::lit("_s") )[ ([](auto& ctx){
+            std::string raw(_attr(ctx).begin(), _attr(ctx).end()); std::string out;
+            for( std::size_t i = 1; i + 1 < raw.size(); ++i ){
+              if( raw[i] != '\\' ){ out += raw[i]; continue; }
+              const char c = raw[++i];
+              switch( c ){
+              case 'n': out += '\n'; break; case 't': out += '\t'; break; case 'r': out += '\r'; break; case 'a': out += '\a'; break; case 'b': out += '\b'; break;
+              case 'f': out += '\f'; break; case 'v': out += '\v'; break;
+              case 'x':{ unsigned v = 0; while( i + 1 < raw.size() - 1 && std::isxdigit((unsigned char)raw[i + 1]) ){ const char h = raw[++i]; v = v * 16 + (h <= '9' ? h - '0' : (h | 32) - 'a' + 10); } out += (char)v; } break;
+              default:
+                if( c >= '0' && c <= '7' ){ unsigned v = c - '0'; int n = 1; while( n < 3 && i + 1 < raw.size() - 1 && raw[i + 1] >= '0' && raw[i + 1] <= '7' ){ v = v * 8 + (raw[++i] - '0'); ++n; } out += (char)v; }
+                else{ out += c; }
+              }
+            }
+            _val(ctx) = expr(op::lit, interval(lex::scalar(lex::raw(out))));
+        } ) ];
+      // N_column: the column N (the C++ literal qtl::literals::operator""_column, and what stringify_portable() prints)
+      static auto const ucol_rule=expr_rule_t{}=
+        ( x3::lexeme[ +x3::char_("0-9") >> x3::lit("_column") >> !(x3::alnum | x3::char_("_.")) ] )[ ([](auto& ctx){ _val(ctx) = qtl::expr(op::column, std::string(_attr(ctx).begin(), _attr(ctx).end())); } ) ];
+      static auto const lit_rule=expr_rule_t{} = ((dq_lit_rule|num_rule|quoted_lit_rule)/**/>>-(lit("_s")|lit("_d"))/**/)
 #if 0
       [([](auto& ctx){
 	TRACE( std::cerr << "lit_rule "<< "\n"; )
@@ -277,7 +299,7 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
 #if 1
  static auto const atom_rule=
    expr_rule_t{}=
-   (col_rule | lit_rule | id_rule | '(' > expr_rule > ')')
+   (col_rule | ucol_rule | lit_rule | id_rule | '(' > expr_rule > ')')
 #if 0
   [ ([](auto& ctx){
 	 NOTRACE( std::cerr << "atom_rule " << __LINE__ << "\n"; )
@@ -493,9 +515,21 @@ template<char C>
 );
 #endif
 
+ // `a ^ b`: exponentiation (the table's pow row: right associative, tighter than * and /, looser than a prefix minus, so -a^b is (-a)^b). It had no syntax before 2027-01-01; only POW(a,b) (DESIGN_NOTES 77).
+ static auto const pow_rule=expr_rule_t{}=
+   (pre_rule > *( x3::lit('^') > pre_rule ))
+     [ ([](auto& ctx){
+       using boost::fusion::at_c;
+       auto const &rest = at_c<1>(_attr(ctx));
+       if( rest.empty() ){ _val(ctx) = at_c<0>(_attr(ctx)); return; }
+       std::vector<qtl::expr> v; v.push_back(at_c<0>(_attr(ctx))); for( auto const &x : rest ){ v.push_back(x); }
+       qtl::expr e = v.back(); for( std::size_t i = v.size() - 1; i-- > 0; ){ e = qtl::expr(op::pow, {v[i], e}); }      // right associative: a^b^c is a^(b^c)
+       _val(ctx) = e;
+     } ) ];
+
  static auto const product_rule=expr_rule_t{}=
    //   (pre_rule >> *(char_("*/")>> pre_rule))
-      (pre_rule > *(char_("*/")> pre_rule))
+      (pow_rule > *(char_("*/")> pow_rule))
      [ ([](auto& ctx){ 	
      using boost::fusion::at_c;
 	NOTRACE( std::cerr << "product_rule: " << __LINE__ << "\n"; )
@@ -818,6 +852,12 @@ static auto const cmp_rule=expr_rule_t{}=
     ;
 
 #if 1
+ // The prefix of a NOT-level expression (looser than a comparison, as the table says of complement and logical_not): the keyword NOT and `~` both build complement, `!` builds logical_not (a truth negation: on a
+ // true or false operand the two agree; on a non-boolean one complement is the set "everything else" and logical_not is null; DESIGN_NOTES 77). `!=` is a comparison, not a prefix.
+ static auto const not_prefix=x3::rule<struct not_prefix, std::vector<char>>{}=
+   *(  (x3::lexeme[x3::no_case[x3::lit("not")] >> !id_char] >> x3::attr('N'))
+     | (x3::lit('~') >> x3::attr('N'))
+     | (x3::lit('!') >> !x3::lit('=') >> x3::attr('!')) );
  static auto const not_count=x3::rule<struct not_count, int>{}=
    (*lexeme[x3::no_case[x3::string("not")] >> !id_char])[
 	       ([](auto& ctx){
@@ -834,7 +874,7 @@ static auto const cmp_rule=expr_rule_t{}=
   static auto const not_rule=
  expr_rule_t{}=
     (
-     (  not_count  >> cmp_rule  )
+     (  not_prefix  >> cmp_rule  )
   [
    ([](auto& ctx){
      using boost::fusion::at_c;
@@ -860,10 +900,14 @@ static auto const cmp_rule=expr_rule_t{}=
      NOTRACE( std::cerr << "type(at<0>_attr): " << qtl::type_name<decltype(at_c<0>(_attr(ctx)))>() << "\n"; )
      NOTRACE( std::cerr << "type(at<1>_attr): " << qtl::type_name<decltype(at_c<1>(_attr(ctx)))>() << "\n"; )
      NOTRACE( std::cerr << "at<0>_attr= " << at_c<0>(_attr(ctx)) << "\n"; )
-     if( at_c<0>(_attr(ctx))&1 ){
-       _val(ctx)=fold(op::complement,{{at_c<1>(_attr(ctx))}});
-     }else{
-       _val(ctx)=at_c<1>(_attr(ctx));
+     {
+       // the prefix, read from the right: each `!` is logical_not; a run of NOT and `~` is complement, and an even run cancels (NOT NOT a is a, as before 2027-01-01)
+       const std::vector<char> &t = at_c<0>(_attr(ctx)); qtl::expr e = at_c<1>(_attr(ctx));
+       for( std::size_t i = t.size(); i > 0; ){
+         if( t[i - 1] == '!' ){ e = fold(op::logical_not, {{e}}); --i; }
+         else{ std::size_t k = 0; while( i > 0 && t[i - 1] == 'N' ){ ++k; --i; } if( k & 1 ){ e = fold(op::complement, {{e}}); } }
+       }
+       _val(ctx) = e;
      }
    })
   ]
@@ -1216,6 +1260,90 @@ using namespace std::string_literals;
   built.print_form=1;
   if( built.stringify_natural()!="5" || built.stringify()==built.stringify_natural() ){ ++bad; std::cerr << "stringify_natural FAIL: print_form 1 printed " << built.stringify_natural() << "\n"; }
   std::cerr << "stringify_natural: " << n << " statements, " << wrote_back << " printed as written and parsed back to the same tree, " << bad << " wrong\n";
+  if( bad ){ return 1; }
+}
+{ // OP_TABLE against the parser and the printer (DESIGN_NOTES 77): for EVERY row of the operator table that has a symbol the parser reads, `a SYMBOL b` (or SYMBOL a) parses to that operator at the root, the natural
+  // print of it contains the symbol, and the print parses back to the same tree. The table and the parser are written separately (operators.h; CMP_TABLE and the hand-written rules here), so this is what notices when
+  // one is changed without the other. The rows it cannot test this way are listed, with the reason, so that a new kind of row does not slip through unnoticed.
+  struct oprow{ const char *name; int arity; const char *sym; qtl::op o; };
+  std::vector<oprow> rows;
+#define X(n,a,o_,f,pr,c) rows.push_back(oprow{#n, (int)(a), #o_, qtl::op::n});
+  OP_TABLE
+#undef X
+  auto text=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r;
+    bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  int bad=0, checked=0; std::string skipped;
+  for( auto const &rw : rows ){
+    const std::string sym=rw.sym;
+    if( sym.empty() || sym=="col" || sym=="()" || sym.find(' ')!=std::string::npos || rw.arity==0 ){ skipped+=std::string(" ")+rw.name; continue; }   // a leaf, a function call, or the set-builder interval: not an infix or prefix symbol
+    const bool keyword=std::isalpha((unsigned char)sym[0]);
+    std::string in;
+    if( rw.arity==2 ){ in = keyword ? "a "+sym+" 'b'" : "a "+sym+" b"; } else { in = sym+"a"; }
+    auto [ok,r]=text(in); ++checked;
+    if( !ok ){ ++bad; std::cerr << "operator table FAIL: " << rw.name << ": \"" << in << "\" does not parse\n"; continue; }
+    if( r.o!=rw.o ){ ++bad; std::cerr << "operator table FAIL: " << rw.name << ": \"" << in << "\" parses to operator " << (int)r.o << ", the table says " << (int)rw.o << "\n"; continue; }
+    const std::string nat=r.stringify_natural(); auto [ok2,r2]=text(nat);
+    if( nat.find(sym)==std::string::npos ){ ++bad; std::cerr << "operator table FAIL: " << rw.name << ": printed as " << nat << ", without its symbol " << sym << "\n"; }
+    else if( !ok2 || r2.stringify()!=r.stringify() ){ ++bad; std::cerr << "operator table FAIL: " << rw.name << ": printed as " << nat << ", which does not parse back to the same tree\n"; }
+  }
+  // the aliases the parser takes beyond the table's symbol
+  for( auto const &al : std::vector<std::pair<std::string,qtl::op>>{ {"a = b",qtl::op::equal_to}, {"a <> b",qtl::op::not_equal_to}, {"a != b",qtl::op::not_equal_to} } ){
+    auto [ok,r]=text(al.first); ++checked;
+    if( !ok || r.o!=al.second ){ ++bad; std::cerr << "operator table FAIL: alias " << al.first << "\n"; }
+  }
+  std::cerr << "operator table: " << checked << " rows and aliases parse to their operator and print back, " << bad << " wrong; not testable this way:" << skipped << "\n";
+  if( bad ){ return 1; }
+}
+{ // the portable print (DESIGN_NOTES 77): a random expression BUILT in code prints in the syntax both the C++ compiler and this parser read (numbers as 9.8_d, other literals as "..."_s of their encoded bytes, columns as N_column);
+  // parsing that text and printing it again gives the same text; and the literals keep their bytes (9.8_d is the decimal 9.8, not the double). Control: a literal whose bytes were altered in the printed text is caught by the byte check.
+  std::mt19937_64 g(75);
+  auto col=[&](){ return qtl::expr(qtl::op::column,std::to_string(g()%4)); };
+  const std::vector<std::string> numbers{"0","5","-4","9.8","0.1","1e3","123456789012345678","0.000001","3.25","-0.5","100"};
+  const std::vector<std::string> strings{"apple","a\"b","back\\slash","","12","x y","\x01\xff","\x8a","tab\there","q'uote"};
+  std::function<qtl::expr(int)> make=[&](int depth)->qtl::expr{
+    const unsigned k=(unsigned)(g()%(depth<=0?3:9));
+    switch( k ){
+    case 0: return col();
+    case 1: return qtl::expr(qtl::op::lit,qtl::interval(lex::scalar(lex::number(numbers[g()%numbers.size()]))));
+    case 2: return qtl::expr(qtl::op::lit,qtl::interval(lex::scalar(strings[g()%strings.size()])));
+    case 3: { static const qtl::op cmp[]={qtl::op::less,qtl::op::greater,qtl::op::less_equal,qtl::op::greater_equal,qtl::op::equal_to,qtl::op::not_equal_to}; return qtl::expr(cmp[g()%6],{make(depth-1),make(depth-1)}); }
+    case 4: { static const qtl::op ar[]={qtl::op::plus,qtl::op::minus,qtl::op::multiplies,qtl::op::divides,qtl::op::pow}; return qtl::expr(ar[g()%5],{make(depth-1),make(depth-1)}); }
+    case 5: return qtl::expr((g()%2)?qtl::op::logical_and:qtl::op::logical_or,{make(depth-1),make(depth-1)});
+    case 6: return qtl::expr(qtl::op::logical_not,{make(depth-1)});
+    case 7: return qtl::expr(qtl::op::complement,{make(depth-1)});
+    default: return qtl::expr(qtl::op::negate,{make(depth-1)});
+    } };
+  auto parse=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r; bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  int bad=0, n=0;
+  for( int i=0;i<3000;++i ){
+    qtl::expr e=make(3); const std::string t=e.stringify_portable(); ++n;
+    auto [ok,r]=parse(t);
+    if( !ok ){ if( ++bad<=5 ){ std::cerr << "portable print FAIL: does not parse: " << t << "\n"; } continue; }
+    const std::string t2=r.stringify_portable();
+    if( t2!=t ){ if( ++bad<=5 ){ std::cerr << "portable print FAIL: not a fixed point:\n  " << t << "\n  " << t2 << "\n"; } }
+  }
+  // the decimal is the decimal, not the double
+  { auto [ok,r]=parse("a > 9.8_d"); const bool exact = ok && r.stringify_portable()=="a>9.8_d"; if( !exact ){ ++bad; std::cerr << "portable print FAIL: 9.8_d read back as " << (ok ? r.stringify_portable() : std::string("nothing")) << "\n"; } }
+  // the literals' bytes: a string of awkward bytes survives a trip through the text
+  { const std::string raw("a\"\\\x01\x8a\xff\n",7); qtl::expr e(qtl::op::lit,qtl::interval(lex::scalar(lex::raw(raw)))); auto [ok,r]=parse(e.stringify_portable()); const bool same = ok && r.cachevalue && r.cachevalue->is_point() && std::string(std::string_view(r.cachevalue->l().value()._this._this))==raw;
+    if( !same ){ ++bad; std::cerr << "portable print FAIL: bytes changed in " << e.stringify_portable() << "\n"; } }
+  std::cerr << "portable print: " << n << " random expressions built in code parse back and print the same, " << bad << " wrong\n";
+  if( bad ){ return 1; }
+}
+{ // NOT of unknown is unknown (owner, 2027-01-01): both negations, on true, false and unknown, and on a comparison that a range operand leaves undecided. Unknown is null here (an undecided comparison and a kleen U literal both evaluate to it).
+  int bad=0; std::vector<qtl::interval> row{qtl::interval(lex::scalar(lex::number(1.0)),qtl::infi,lex::scalar(lex::number(9.0)),qtl::supre)};   // column 0 is the range [1,9]
+  auto col0=qtl::expr(qtl::op::column,std::string("0")); auto num=[](double v){ return qtl::expr(qtl::op::lit,qtl::interval(v)); };
+  auto ev=[&](const qtl::expr &e){ return e.eval({},qtl::intvec<lex::scalar>(row)); };
+  auto word=[&](const qtl::expr &e){ auto v=ev(e); if( v.is_null() ){ return std::string("unknown"); } const qtl::kleen k=(qtl::kleen)v; return std::string(k==qtl::kleen::T?"true":k==qtl::kleen::F?"false":"unknown"); };
+  struct C{ const char *what; qtl::expr e; const char *want; };
+  const std::vector<C> cs{ {"a true comparison", col0<num(20), "true"}, {"a false comparison", col0>num(20), "false"}, {"a comparison the range leaves undecided", col0<num(5), "unknown"},
+                           {"a kleen U literal", qtl::expr(qtl::op::lit,qtl::interval(qtl::kleen::U)), "unknown"} };
+  for( auto const &c : cs ){
+    if( word(c.e)!=c.want ){ ++bad; std::cerr << "NOT unknown FAIL: " << c.what << " is " << word(c.e) << ", not " << c.want << "\n"; continue; }
+    const std::string want = std::string(c.want)=="true" ? "false" : std::string(c.want)=="false" ? "true" : "unknown";
+    for( auto o : {qtl::op::complement, qtl::op::logical_not} ){ const std::string got=word(qtl::expr(o,{c.e})); if( got!=want ){ ++bad; std::cerr << "NOT unknown FAIL: " << (o==qtl::op::complement?"complement":"logical_not") << " of " << c.what << " is " << got << ", not " << want << "\n"; } }
+  }
+  std::cerr << "NOT of unknown is unknown, of true false and of false true, for complement and logical_not (" << cs.size() << " operands): " << bad << " wrong\n";
   if( bad ){ return 1; }
 }
 { // evaluation: negation, null, number text (spec sections 4, 5.4, 5.6)
