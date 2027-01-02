@@ -1223,12 +1223,12 @@ using namespace std::string_literals;
   auto text=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r; bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
   struct T{ const char *in; const char *want; };
   const std::vector<T> ts{
-    {"SQRT(4)","2"}, {"SQRT(0)","0"}, {"SQRT(2)","1.4142135623731"}, {"SQRT(-1)","null"}, {"CBRT(27)","3"}, {"CBRT(-8)","-2"},
-    {"EXP(0)","1"}, {"EXP(1)","2.71828182845905"}, {"EXPM1(0)","0"}, {"EXP(1000)","inf"},
+    {"SQRT(4)","2"}, {"SQRT(0)","0"}, {"SQRT(2)","a range"}, {"SQRT(-1)","null"}, {"CBRT(27)","3"}, {"CBRT(-8)","-2"},
+    {"EXP(0)","1"}, {"EXP(1)","a range"}, {"EXPM1(0)","0"}, {"EXP(1000)","inf"},
     {"LN(1)","0"}, {"LN(0)","null"}, {"LN(-1)","null"}, {"LOG10(1000)","3"}, {"LOG10(0)","null"}, {"LOG2(8)","3"}, {"LOG2(-2)","null"}, {"LOG(2,8)","3"}, {"LOG(1,8)","null"}, {"LOG(0,8)","null"}, {"LOG(10,0)","null"},
-    {"SIN(0)","0"}, {"COS(0)","1"}, {"TAN(0)","0"}, {"ASIN(1)","1.5707963267949"}, {"ASIN(2)","null"}, {"ACOS(1)","0"}, {"ACOS(-1)","3.14159265358979"}, {"ACOS(-2)","null"},
-    {"ATAN(1)","0.785398163397448"}, {"ATAN2(1,1)","0.785398163397448"}, {"ATAN2(0,-1)","3.14159265358979"}, {"ATAN2(0,0)","0"},
-    {"SINH(0)","0"}, {"COSH(0)","1"}, {"TANH(0)","0"}, {"HYPOT(3,4)","5"}, {"PI()","3.14159265358979"},
+    {"SIN(0)","0"}, {"COS(0)","1"}, {"TAN(0)","0"}, {"ASIN(1)","a range"}, {"ASIN(2)","null"}, {"ACOS(1)","0"}, {"ACOS(-1)","a range"}, {"ACOS(-2)","null"},
+    {"ATAN(1)","a range"}, {"ATAN2(1,1)","0.785398163397448"}, {"ATAN2(0,-1)","3.14159265358979"}, {"ATAN2(0,0)","0"},
+    {"SINH(0)","0"}, {"COSH(0)","1"}, {"TANH(0)","0"}, {"HYPOT(3,4)","5"}, {"PI()","a range"},
     {"SQRT(1,2)","null"}, {"SQRT()","null"}, {"PI(1)","null"}, {"LOG(2)","null"}, {"SQRT('abc')","null"}, {"SQRT(column(0))","a range"}, {"SIN(column(0))","null"}, {"LN(column(0)-5)","a range"}, {"SQRT(SQRT(16))","2"}, {"SQRT(9)+1","4"} };
   int bad=0;
   for( auto const &t : ts ){
@@ -1316,12 +1316,12 @@ using namespace std::string_literals;
       if( v.is_null() || v.is_point() || v.unbounded() ){ ++bad; if( bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over [" << lo << "," << hi << "] is not a bounded range\n"; } continue; }
       // the answers of the evaluator at the two ends and at 6 interior points, and the 50-digit truth at each
       std::vector<std::string> xs{lot,hot}; for( int k=1; k<=6; ++k ){ const mp xm=lo_m+(hi_m-lo_m)*k/7; const std::string xt=xm.str(17,std::ios::scientific); const mp xr(xt); if( xr>lo_m && xr<hi_m ){ xs.push_back(xt); } }
-      mp tmin=0, tmax=0; bool first=true; std::vector<lex::scalar> pts; std::vector<mp> tvs;
+      mp tmin=0, tmax=0; bool first=true; std::vector<std::pair<mp,mp>> pts; std::vector<mp> tvs;   // the evaluator's answers at the sample points: a point or (not exact) a range, as (low, high)
       for( auto const &x : xs ){
         const mp tv=f.oracle(mp(x)); tvs.push_back(tv); if( first || tv<tmin ){ tmin=tv; } if( first || tv>tmax ){ tmax=tv; } first=false;
         std::vector<qtl::interval> pr{qtl::interval(numt(x))}; const qtl::interval pv=e.eval({},qtl::intvec<lex::scalar>(pr));
-        if( !pv.is_point() ){ ++bad; std::cerr << "cmath range FAIL: " << call << " at " << x << " is not a point\n"; continue; }
-        pts.push_back(pv.l().value());
+        if( pv.is_null() || pv.unbounded() ){ ++bad; std::cerr << "cmath range FAIL: " << call << " at " << x << " is not a number or a bounded range\n"; pts.push_back({mp(0),mp(0)}); continue; }
+        pts.push_back({as_mp(pv.l().value()),as_mp(pv.u().value())});
       }
       const bool olc=(int)v.l().ma()<0, ouc=(int)v.u().ma()>0;   // the answer's ends: closed lower / upper
       auto violations=[&](const mp &L,const mp &Up,bool report){
@@ -1329,12 +1329,13 @@ using namespace std::string_literals;
         auto inside=[&](const mp &z){ const bool a=olc ? z>=L : z>L, b=ouc ? z<=Up : z<Up; return L<=Up ? (a && b) : (a || b); };   // an open end of the answer excludes its value
         bool all_in=true; for( auto const &z : tvs ){ if( !inside(z) ){ all_in=false; } }
         if( !all_in ){ ++n; if( report && bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over [" << lo << "," << hi << "]: the answer [" << L << "," << Up << "] misses the true values [" << tmin << "," << tmax << "]\n"; } }
-        for( auto const &p : pts ){ const mp pm=as_mp(p); if( !inside(pm) ){ ++n; if( report && bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over [" << lo << "," << hi << "]: a point answer " << pm << " is outside [" << L << "," << Up << "]\n"; } break; } }
+        for( auto const &pq : pts ){ const mp slack=abs(pq.first)*mp("2e-14"), slack2=abs(pq.second)*mp("2e-14"); const mp pm=pq.first; auto closed=[&](const mp &z){ return L<=Up ? (z>=L && z<=Up) : (z>=L || z<=Up); };   /* the point answer's ends against the CLOSED range: an open end of the answer may end where the point answer does */
+          if( !(closed(pq.first) || closed(pq.first+slack)) || !(closed(pq.second) || closed(pq.second-slack2)) ){ ++n; if( report && bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over [" << lo << "," << hi << "]: a point answer " << pm << " is outside [" << L << "," << Up << "]\n"; } break; } }
         return n; };
       const mp L=as_mp(v.l().value()), Up=as_mp(v.u().value());
       if( violations(L,Up,true) ){ ++bad; continue; }
       { const bool want_l = f.decreasing ? uc : lc, want_u = f.decreasing ? lc : uc;   // an open end stays open, a closed end closed (ACOS turns the ends over)
-        if( olc!=want_l || ouc!=want_u ){ if( as_mp(pts[0])==as_mp(pts[1]) && olc && ouc ){ ++ends_tied; } else{ ++bad; if( bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over " << (lc?"[":"(") << lo << "," << hi << (uc?"]":")") << ": the answer's ends are " << (olc?"closed":"open") << "/" << (ouc?"closed":"open") << "\n"; } } }   // closed both is the safe answer when the ends cannot be told apart
+        if( olc!=want_l || ouc!=want_u ){ if( pts[0]==pts[1] && olc && ouc ){ ++ends_tied; } else{ ++bad; if( bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over " << (lc?"[":"(") << lo << "," << hi << (uc?"]":")") << ": the answer's ends are " << (olc?"closed":"open") << "/" << (ouc?"closed":"open") << "\n"; } } }   // closed both is the safe answer when the ends cannot be told apart
         else{ ++ends_checked; if( false || ouc!=want_u ){ ++bad; if( bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over " << (lc?"[":"(") << lo << "," << hi << (uc?"]":")") << ": the answer's ends are " << (olc?"closed":"open") << "/" << (ouc?"closed":"open") << "\n"; } } } }
       if( f.dom==4 ){   // a comparison of TAN over this range: T only if every true value satisfies it, F only if none does (unknown is always allowed)
         for( auto const &c : tan_cmps ){
@@ -1349,7 +1350,7 @@ using namespace std::string_literals;
       if( f.dom==4 && std::fabs(lo)>1e6 ){ ++tan_large_answered; }
       if( L>Up ){   // wrapped through infinity (TAN only): it must really hold a pole, and the unwrapped hull of the two ends is the control (it must miss values)
         if( f.dom!=4 ){ ++bad; std::cerr << "cmath range FAIL: " << call << " gave a wrapped range\n"; continue; }
-        ++tan_wrapped; const mp pa=as_mp(pts[0]), pb=as_mp(pts[1]); ++tan_naive_tried; if( violations(pa<pb?pa:pb, pa<pb?pb:pa, false) ){ ++tan_control; }
+        ++tan_wrapped; const mp pa=(pts[0].first+pts[0].second)/2, pb=(pts[1].first+pts[1].second)/2; ++tan_naive_tried; if( violations(pa<pb?pa:pb, pa<pb?pb:pa, false) ){ ++tan_control; }
         continue; }
       if( f.dom==4 ){ ++tan_plain; }
       // tightness: the answer is no wider than the true answer at the ends stepped TWO doubles outward (it steps one, for the decimal's distance from its double), plus 2e-14 of the value (2e-14 absolute at zero)
@@ -1363,7 +1364,7 @@ using namespace std::string_literals;
       worst_gap=std::max(worst_gap,std::max(rl,ru)); ++widest_checked;
       if( rl>1 || ru>1 ){ ++bad; if( bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over [" << lo << "," << hi << "] is looser than the answer at the double bounds of its ends plus 2e-14: gaps " << gl << ", " << gu << "\n"; } }
       // control: the hull of the two point answers, without the widening
-      const mp pa=as_mp(pts[0]), pb=as_mp(pts[1]); if( violations(pa<pb?pa:pb, pa<pb?pb:pa, false) ){ ++caught_by_control; }
+      const mp pa=(pts[0].first+pts[0].second)/2, pb=(pts[1].first+pts[1].second)/2; if( violations(pa<pb?pa:pb, pa<pb?pb:pa, false) ){ ++caught_by_control; }
     }
   }
   { // tan over (pi/4, 3pi/4), open: the answer is the range that wraps through infinity, 1 < x :: x < -1, to 2e-14, with both ends open
@@ -1376,6 +1377,52 @@ using namespace std::string_literals;
   if( tan_wrapped==0 || tan_plain==0 || tan_universal==0 || tan_control==0 ){ ++bad; std::cerr << "cmath range FAIL: TAN cases not all reached (wrapped " << tan_wrapped << ", plain " << tan_plain << ", universal " << tan_universal << ", control caught " << tan_control << ")\n"; }
   if( caught_by_control==0 ){ ++bad; std::cerr << "cmath range FAIL: the control (the hull of the two point answers, unwidened) was never caught; the check is too weak\n"; }
   std::cerr << "cmath over ranges: 12 monotone functions and TAN, " << trials << " random ranges (a third of them narrow, ends at 1e-13 of the value), each checked against a 50-digit oracle at 8 points and against the evaluator's point answers, " << bad << " wrong (each end of the input open or closed at random; " << ends_checked << " answers' ends checked to follow them, " << ends_tied << " more whose two ends gave the same 15 digits and so are closed; TAN over the open (pi/4, 3pi/4) is the wrapped 1<x::x<-1 to 2e-14); of the TAN ranges " << tan_plain << " inside one branch, " << tan_wrapped << " wrapped through infinity (the unwrapped hull of their ends missed true values in " << tan_control << "), " << tan_universal << " universal (beyond 1e6: " << tan_large_answered << " answered, " << tan_large_universal << " universal); " << tan_cmp_n << " comparisons of TAN over its ranges (thresholds -5 to 100, four operators): " << tan_cmp_true << " decided true, " << tan_cmp_false << " decided false, " << tan_cmp_unknown << " unknown (" << tan_cmp_wrapped_decided << " of the decided ones over a wrapped answer); widest gap " << worst_gap << " of the allowed 2e-14; the unwidened hull was caught in " << caught_by_control << " of " << widest_checked << "\n";
+  if( bad ){ return 1; }
+}
+{ // A computed float is an implied range (DESIGN_NOTES 76c): the answer for a POINT argument is a point only where it is exact, else the range over the decimal's double bounds. Checked against the 50-digit oracle on
+  // the decimal itself: containment (a point must be exact, equal to the truth to 1e-30), tightness, and what it is FOR: TAN(x) = 5 is false for nearly every decimal x and unknown only near atan(5) + n pi, never true.
+  using mp=boost::multiprecision::number<boost::multiprecision::cpp_dec_float<50>>;
+  auto text=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r; bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  auto verdict=[&](const std::string &in){ auto [ok,e]=text(in); if( !ok ){ return std::string("PARSE"); } const qtl::interval v=e.eval({},qtl::intvec<lex::scalar>(std::vector<qtl::interval>{})); if( v.is_null() ){ return std::string("U"); } const qtl::kleen k=(qtl::kleen)v; return std::string(k==qtl::kleen::T?"T":k==qtl::kleen::F?"F":"U"); };
+  int bad=0;
+  struct F{ const char *name; int dom; mp(*oracle)(const mp&); };   // dom 0 all reals to 30, 1 x > 0, 3 -1..1
+  using namespace boost::multiprecision;
+  const std::vector<F> fs{ {"SQRT",1,[](const mp&x){return mp(sqrt(x));}}, {"EXP",0,[](const mp&x){return mp(exp(x));}}, {"LN",1,[](const mp&x){return mp(log(x));}}, {"ATAN",0,[](const mp&x){return mp(atan(x));}},
+    {"ASIN",3,[](const mp&x){return mp(asin(x));}}, {"SIN",0,[](const mp&x){return mp(sin(x));}}, {"COS",0,[](const mp&x){return mp(cos(x));}}, {"COSH",0,[](const mp&x){return mp(cosh(x));}}, {"TANH",0,[](const mp&x){return mp(tanh(x));}}, {"TAN",0,[](const mp&x){return mp(tan(x));}} };
+  std::mt19937_64 rng(5);
+  auto U=[&](double a,double b){ return a+(b-a)*std::uniform_real_distribution<double>(0,1)(rng); };
+  int n=0, points=0, ranges=0;
+  for( auto const &f : fs ){
+    auto [ok,e]=text(std::string(f.name)+"(column(0))"); if( !ok ){ ++bad; continue; }
+    for( int t=0; t<300; ++t ){
+      const double d= f.dom==1 ? std::pow(10.0,U(-6,6)) : f.dom==3 ? U(-1,1) : U(-30,30);
+      char b[40]; std::snprintf(b,sizeof b,"%.*g",(t%2)?17:9,d); const std::string xt(b); const mp xm(xt);
+      if( (f.dom==1 && !(xm>0)) || (f.dom==3 && abs(xm)>1) ){ continue; }
+      ++n;
+      const qtl::interval v=e.eval({},qtl::intvec<lex::scalar>(std::vector<qtl::interval>{qtl::interval(lex::scalar(lex::number(xt)))}));
+      const mp truth=f.oracle(xm);
+      auto as_mp=[](const lex::scalar &z){ return mp(qtl::operation<>::decimal_text((lex::number)z)); };
+      if( v.is_null() ){ ++bad; std::cerr << "cmath point FAIL: " << f.name << "(" << xt << ") is null\n"; continue; }
+      if( v.is_point() ){ ++points; const mp pv=as_mp(v.l().value()); if( abs(pv-truth) > abs(truth)*mp("1e-30") + mp("1e-30") ){ ++bad; if( bad<6 ){ std::cerr << "cmath point FAIL: " << f.name << "(" << xt << ") is the point " << pv << " but the truth is " << truth << "\n"; } } continue; }
+      ++ranges; const mp L=as_mp(v.l().value()), Up=as_mp(v.u().value());
+      const bool inside = L<=Up ? (truth>=L && truth<=Up) : (truth>=L || truth<=Up);
+      if( !inside ){ ++bad; if( bad<6 ){ std::cerr << "cmath point FAIL: " << f.name << "(" << xt << ") is the range [" << L << "," << Up << "], which misses the truth " << truth << "\n"; } continue; }
+      if( L<=Up && (double)(Up-L) > 1e-13*(double)abs(truth)+1e-13 && f.dom!=99 ){ // tightness: a few 1e-14 of the value, more only where the function is steep at this double (a large argument to SIN)
+        const double slope=std::max({1.0,std::fabs((double)(f.oracle(xm*(1+mp("1e-9")))-truth)/ (1e-9*std::max(1e-300,std::fabs(d))))}); if( (double)(Up-L) > 1e-13*(double)abs(truth)+1e-13+4.5e-16*std::fabs(d)*slope ){ ++bad; if( bad<6 ){ std::cerr << "cmath point FAIL: " << f.name << "(" << xt << ") is looser than a double's worth: width " << (double)(Up-L) << "\n"; } } }
+    }
+  }
+  // what it is for
+  int t_false=0, t_unknown=0, t_true=0, tries=0;
+  for( int i=0; i<2000; ++i ){ char b[40]; std::snprintf(b,sizeof b,"%.17g",U(-40,40)); ++tries; const std::string v=verdict(std::string("TAN(")+b+") = 5"); if( v=="F" ){ ++t_false; }else if( v=="U" ){ ++t_unknown; }else if( v=="T" ){ ++t_true; }else{ ++bad; } }
+  int sol_unknown=0, sol_other=0;
+  { const mp a5=atan(mp(5)), pi=mp("3.14159265358979323846264338327950288419716939937510582097494459230781640628620899");
+    for( int k=-6; k<=6; ++k ){ const mp x=a5+k*pi; const std::string xt=x.str(17,std::ios::scientific); const std::string vd=verdict("TAN("+xt+") = 5"); if( vd=="U" ){ ++sol_unknown; }else{ ++sol_other; ++bad; std::cerr << "cmath point FAIL: TAN(" << xt << ") = 5 is " << vd << ", near atan(5) + " << k << " pi it must be unknown\n"; } } }
+  if( t_true || t_unknown ){ ++bad; std::cerr << "cmath point FAIL: TAN(x) = 5 for random decimals: " << t_true << " true and " << t_unknown << " unknown of " << tries << " (must be false)\n"; }
+  const std::vector<std::pair<const char*,const char*>> sem{ {"SQRT(4) = 2","T"}, {"SQRT(2) = 1.4142135623731","U"}, {"SQRT(2)*SQRT(2) = 2","U"}, {"SQRT(2)*SQRT(2) > 1.9","T"}, {"SQRT(2)*SQRT(2) < 1.9","F"},
+    {"EXP(LN(5)) = 5","U"}, {"EXP(LN(5)) > 4","T"}, {"EXP(LN(5)) < 4","F"}, {"SQRT(SQRT(16)) = 2","T"}, {"LOG10(1000) = 3","T"}, {"TAN(0) = 0","T"}, {"COS(0) = 1","T"}, {"PI() > 3.14","T"}, {"PI() = 3.14159265358979","U"},
+    {"SIN(1) > 0.84","T"}, {"SIN(1) < 0.84","F"}, {"SIN(1) = 0.841470984807897","U"}, {"SIN(1) = 0.84147098480789","F"} };
+  for( auto const &c : sem ){ const std::string got=verdict(c.first); if( got!=c.second ){ ++bad; std::cerr << "cmath point FAIL: " << c.first << " is " << got << ", wanted " << c.second << "\n"; } }
+  std::cerr << "cmath points as ranges: " << n << " decimals over " << fs.size() << " functions, " << points << " exact points (equal to the 50-digit truth to 1e-30) and " << ranges << " ranges holding the truth, " << bad << " wrong; TAN(x) = 5 over " << tries << " random decimals: " << t_false << " false, " << t_unknown << " unknown, " << t_true << " true; at atan(5) + n pi for n = -6..6: " << sol_unknown << " unknown, " << sol_other << " other; " << sem.size() << " hand-checked verdicts\n";
   if( bad ){ return 1; }
 }
 { // evaluation: negation, null, number text (spec sections 4, 5.4, 5.6)

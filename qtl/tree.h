@@ -657,6 +657,40 @@ static inline operand_t cmath_range_tan(const operand_t &x){
   return cmath_bounded(L,(int)x.l().ma()<0,U,(int)x.u().ma()>0);
 }
 
+// A POINT argument (DESIGN_NOTES 76c). A computed float is an implied range: the answer is a point only where it is exact (SQRT(4) = 2, EXP(0) = 1, LOG10(1000) = 3), which is checked at 50 digits against the decimal
+// itself (and only when the 15-digit answer has 12 or fewer significant digits: a transcendental value almost never looks that short). Every other answer is the range of what the function can be over the decimal's
+// own double bounds, widened one unit in the 15th digit, closed at both ends. So TAN(x) = 5 is false for nearly every decimal and unknown only where 5 lies in that range, near 1.3734008 + n*pi.
+using cmath_big = boost::multiprecision::number<boost::multiprecision::cpp_dec_float<50>>;
+static inline int cmath_significant_digits(const char *b){   // significant digits of a %.15g text, trailing zeros not counted
+  std::string d; for( const char *c=b; *c && *c!='e'; ++c ){ if( *c>='0' && *c<='9' ){ d+=*c; } }
+  std::size_t f=0; while( f<d.size() && d[f]=='0' ){ ++f; }
+  std::size_t e=d.size(); while( e>f && d[e-1]=='0' ){ --e; }
+  return (int)(e-f);
+}
+// the range over the decimal's double cell of a function that need not be monotone (the cell is one double wide, so the hull of the answers at its two ends and at the nearest double holds the answer over it)
+template<class F,class D> static inline operand_t cmath_hull(const lex::number &n,double a,double r,F f,D ok){
+  double lo, hi, dummy; cmath_bounds(n,lo,dummy); cmath_bounds(n,dummy,hi);
+  double lower=r, upper=r;
+  for( double z : {lo,hi} ){ if( !ok(z) ){ continue; } const double y=f(z); if( std::isnan(y) ){ continue; } lower=std::min(lower,y); upper=std::max(upper,y); }
+  (void)a;
+  const lex::number L = std::isinf(lower) ? lex::number(lower) : cmath_step(lower,-1);
+  const lex::number U = std::isinf(upper) ? lex::number(upper) : cmath_step(upper,+1);
+  return cmath_bounded(L,true,U,true);
+}
+// the answer for a point argument: exact as a point, else as a range (by `inexact`, which is the range answer for a monotone function and the hull for the others)
+template<class F,class D,class M,class R> static inline operand_t cmath_point(const std::vector<operand_t> &v,F f,D ok,M mpf,R inexact){
+  double a; if( !cmath_number(v,0,a) || !ok(a) ){ return operand_t(nullptr); }
+  const double r=f(a); if( std::isnan(r) ){ return operand_t(nullptr); }
+  if( std::isinf(r) ){ return cmath_result(r); }
+  char b[40]; std::snprintf(b,sizeof b,"%.15g",r);
+  if( cmath_significant_digits(b)<=12 ){
+    const cmath_big truth=mpf(cmath_big(decimal_text((lex::number)v[0].l().value()))), shown(b);
+    const cmath_big gap=boost::multiprecision::abs(truth-shown);
+    if( shown==0 ? gap<cmath_big("1e-40") : gap<boost::multiprecision::abs(shown)*cmath_big("1e-40") ){ return cmath_result(r); }
+  }
+  return inexact(a,r);
+}
+
 inline static const std::map<std::string,functab_entry>functab={
        {"ABS",{[](const std::vector<operand_t> &v){
           if( v.size()==0 ){
@@ -752,30 +786,34 @@ inline static const std::map<std::string,functab_entry>functab={
        // LN of zero or less, ASIN outside -1..1, ...). A result beyond about 1e308 is the overflow code, as for POWER. Angles are in radians. SIN COS TAN COSH (not monotone over the domain), LOG ATAN2 HYPOT PI are not range_exact: a comparison reads the leaves it cannot rule out (as POWER does).
        // The twelve that are monotone over all their domain (CMATH1M) ARE range_exact: a range gives the range between the answers at its ends, widened one unit in the 15th digit (cmath_range, DESIGN_NOTES 76b).
        // SQRT CBRT EXP EXPM1 LN LOG10 LOG2 SIN COS TAN ASIN ACOS ATAN SINH COSH TANH (one argument); LOG(base, x) ATAN2(y, x) HYPOT(x, y) (two); PI() (none).
-#define CMATH1(NAME,OK,CALL) {#NAME,{[](const std::vector<operand_t> &v)->operand_t{ double a; if( !cmath_number(v,0,a) || v.size()!=1 || !(OK) ){ return operand_t(nullptr); } return cmath_result(CALL); }, /*pure=*/true}},
-// the same, for a function that is monotone over all of its domain (OK): range_exact, by cmath_range above
-#define CMATH1M(NAME,OK,CALL) {#NAME,{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=1 ){ return operand_t(nullptr); } if( !v[0].is_point() ){ return cmath_range(v[0],[](double a){ return (double)(CALL); },[](double a){ return (bool)(OK); }); } double a; if( !cmath_number(v,0,a) || !(OK) ){ return operand_t(nullptr); } return cmath_result(CALL); }, /*pure=*/true, /*range_exact=*/true}},
-       CMATH1M(SQRT, a>=0, std::sqrt(a))
-       CMATH1M(CBRT, true, std::cbrt(a))
-       CMATH1M(EXP, true, std::exp(a))
-       CMATH1M(EXPM1, true, std::expm1(a))
-       CMATH1M(LN, a>0, std::log(a))
-       CMATH1M(LOG10, a>0, std::log10(a))
-       CMATH1M(LOG2, a>0, std::log2(a))
-       CMATH1(SIN, true, std::sin(a))
-       CMATH1(COS, true, std::cos(a))
-       {"TAN",{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=1 ){ return operand_t(nullptr); } if( !v[0].is_point() ){ return cmath_range_tan(v[0]); } double a; if( !cmath_number(v,0,a) ){ return operand_t(nullptr); } return cmath_result(std::tan(a)); }, /*pure=*/true, /*range_exact=*/true}},
-       CMATH1M(ASIN, a>=-1 && a<=1, std::asin(a))
-       CMATH1M(ACOS, a>=-1 && a<=1, std::acos(a))
-       CMATH1M(ATAN, true, std::atan(a))
-       CMATH1M(SINH, true, std::sinh(a))
-       CMATH1(COSH, true, std::cosh(a))
-       CMATH1M(TANH, true, std::tanh(a))
+#define CMATH1(NAME,OK,CALL,MCALL) {#NAME,{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=1 ){ return operand_t(nullptr); } auto f=[](double a){ return (double)(CALL); }; auto ok=[](double a){ return (bool)(OK); }; \
+  return cmath_point(v,f,ok,[](const cmath_big &m){ return cmath_big(MCALL); },[&](double a,double r){ return cmath_hull((lex::number)v[0].l().value(),a,r,f,ok); }); }, /*pure=*/true}},
+// the same, for a function that is monotone over all of its domain (OK): range_exact, by cmath_range above; a point that is not exact is the range over its double bounds
+#define CMATH1M(NAME,OK,CALL,MCALL) {#NAME,{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=1 ){ return operand_t(nullptr); } auto f=[](double a){ return (double)(CALL); }; auto ok=[](double a){ return (bool)(OK); }; \
+  if( !v[0].is_point() ){ return cmath_range(v[0],f,ok); } \
+  return cmath_point(v,f,ok,[](const cmath_big &m){ return cmath_big(MCALL); },[&](double,double){ return cmath_range(v[0],f,ok); }); }, /*pure=*/true, /*range_exact=*/true}},
+       CMATH1M(SQRT, a>=0, std::sqrt(a), boost::multiprecision::sqrt(m))
+       CMATH1M(CBRT, true, std::cbrt(a), (m<0 ? cmath_big(-boost::multiprecision::pow(cmath_big(-m),cmath_big(1)/3)) : cmath_big(boost::multiprecision::pow(m,cmath_big(1)/3))))
+       CMATH1M(EXP, true, std::exp(a), boost::multiprecision::exp(m))
+       CMATH1M(EXPM1, true, std::expm1(a), boost::multiprecision::exp(m)-1)
+       CMATH1M(LN, a>0, std::log(a), boost::multiprecision::log(m))
+       CMATH1M(LOG10, a>0, std::log10(a), boost::multiprecision::log10(m))
+       CMATH1M(LOG2, a>0, std::log2(a), boost::multiprecision::log(m)/boost::multiprecision::log(cmath_big(2)))
+       CMATH1(SIN, true, std::sin(a), boost::multiprecision::sin(m))
+       CMATH1(COS, true, std::cos(a), boost::multiprecision::cos(m))
+       {"TAN",{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=1 ){ return operand_t(nullptr); } if( !v[0].is_point() ){ return cmath_range_tan(v[0]); }
+          return cmath_point(v,[](double a){ return std::tan(a); },[](double){ return true; },[](const cmath_big &m){ return boost::multiprecision::tan(m); },[&](double,double){ return cmath_range_tan(v[0]); }); }, /*pure=*/true, /*range_exact=*/true}},
+       CMATH1M(ASIN, a>=-1 && a<=1, std::asin(a), boost::multiprecision::asin(m))
+       CMATH1M(ACOS, a>=-1 && a<=1, std::acos(a), boost::multiprecision::acos(m))
+       CMATH1M(ATAN, true, std::atan(a), boost::multiprecision::atan(m))
+       CMATH1M(SINH, true, std::sinh(a), boost::multiprecision::sinh(m))
+       CMATH1(COSH, true, std::cosh(a), boost::multiprecision::cosh(m))
+       CMATH1M(TANH, true, std::tanh(a), boost::multiprecision::tanh(m))
 #undef CMATH1
        {"LOG",{[](const std::vector<operand_t> &v)->operand_t{ double b, x; if( v.size()!=2 || !cmath_number(v,0,b) || !cmath_number(v,1,x) || !(b>0) || b==1 || !(x>0) ){ return operand_t(nullptr); } return cmath_result(std::log(x)/std::log(b)); }, /*pure=*/true}},
        {"ATAN2",{[](const std::vector<operand_t> &v)->operand_t{ double y, x; if( v.size()!=2 || !cmath_number(v,0,y) || !cmath_number(v,1,x) ){ return operand_t(nullptr); } return cmath_result(std::atan2(y,x)); }, /*pure=*/true}},
        {"HYPOT",{[](const std::vector<operand_t> &v)->operand_t{ double x, y; if( v.size()!=2 || !cmath_number(v,0,x) || !cmath_number(v,1,y) ){ return operand_t(nullptr); } return cmath_result(std::hypot(x,y)); }, /*pure=*/true}},
-       {"PI",{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=0 ){ return operand_t(nullptr); } return cmath_result(3.14159265358979323846); }, /*pure=*/true}},
+       {"PI",{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=0 ){ return operand_t(nullptr); } return operand_t(lex::scalar(cmath_step(3.14159265358979323846,-1)),qtl::infi,lex::scalar(cmath_step(3.14159265358979323846,+1)),qtl::supre); }, /*pure=*/true}},
        // PACK(a, b, ...): one value holding the components in order. It is a string scalar whose content is lex::vector<lex::scalar>'s
        // own framing (each component's encoding and its terminator), so it sorts like the components compared one after another (a
        // shorter pack first when it is a prefix), equality is equality of the components, and it needs no new value kind. Costs one
