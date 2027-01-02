@@ -732,6 +732,17 @@ inline static const std::map<std::string,functab_entry>functab={
           if( v.size()!=1 ){ return operand_t(); }
           return operand_t(v[0].is_null() ? kleen::T : kleen::F);
 	 }, /*pure=*/true}},
+       // IS_VALID_NUMBER(x): T when x is a valid number: bytes that are a number's encoding (lex::is_canonical_number), the two overflow codes and the computed infinity included; F for anything else, which is text, bytes
+       // that merely sort among the numbers (the byte string 03adfefefcff lies between -1e10 and -1e5 and is not a number), and an unknown (null is not a number, and the function never answers unknown for it, as
+       // ISNULL does not). A range is unknown: it may hold both kinds. Arithmetic on a value that is not a valid number is the range between the numbers it lies between (interval.h, DESIGN_NOTES 77), so a column
+       // that holds both can be split with this: `IS_VALID_NUMBER(col) AND col*2 > 5` reads numbers only, `NOT IS_VALID_NUMBER(col)` the rest. Not range_exact.
+       {"IS_VALID_NUMBER",{[](const std::vector<operand_t> &v){
+          if( v.size()!=1 ){ return operand_t(); }
+          if( v[0].is_null() ){ return operand_t(kleen::F); }
+          if( v[0].is_inf_point() ){ return operand_t(kleen::T); }
+          if( !v[0].is_point() ){ return operand_t(kleen::U); }
+          return operand_t(lex::is_canonical_number((lex::number)v[0].l().value()) ? kleen::T : kleen::F);
+	 }, /*pure=*/true}},
        // STRING_TO_NUMBER(s): the number written in the string s, or unknown when s is not a plain decimal number
        // (optional sign, digits with an optional point, optional exponent; no spaces, no inf, nothing else) or does not
        // fit the number type. A range of strings is unknown. Not range_exact: string order is not number order.

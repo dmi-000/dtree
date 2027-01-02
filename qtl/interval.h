@@ -419,6 +419,52 @@ namespace qtl{
       if( !qtl::use_canonical_range_guard || unbounded() || is_point() ){ return false; }
       return !lex::is_plain_number((lex::number)l().value()) || !lex::is_plain_number((lex::number)u().value());
     }
+
+    // A value that is not a number has no numeric value, only a place in byte order: it lies between the plain numbers it lies between (owner, 2027-01-01). As an operand of arithmetic it is therefore
+    // the RANGE (below + epsilon, above - epsilon), `below` and `above` being the closest plain numbers either side (lex::plain_neighbours). A POINT is tamed when it is not a canonical number (a canonical
+    // number keeps its value even when it has more digits than a double); a RANGE when an end is not a plain number (byte order is value order among plain numbers only), each such end by itself. With no plain
+    // number on one side (bytes under the low overflow code) the answer is the universal range. Until then a non-number point was read by the number decoder as whatever digits its bytes make (the bytes
+    // 03adfefefcff read as -4.997, though they sort near -1e7), which the store's seeks, working in byte order, could not agree with (store section 66).
+    bool taming_needed()const{
+      if( !qtl::use_canonical_range_guard || unbounded() || is_inf_point() ){ return false; }
+      if( is_point() ){ return !lex::is_canonical_number((lex::number)l().value()); }
+      return noncanonical_range();
+    }
+    // The neighbours of a non-number are exact (no widening: a row's range must lie inside the range of the leaf that holds it). Neighbours that are adjacent doubles can meet under the 15-digit rounding of
+    // arithmetic (-16 and -15.999999999999998 both times 2 give -32): the result then has equal ends (or is a point, or inverts into a range that wraps through infinity), which says only that the answer is
+    // within the rounding of that value. It is given as that: one unit in the 15th digit either side of it, closed. Far better than Unknown (the universal range, always sound: owner, 2027-01-01, "Unknown
+    // should be fine ... but we should try to be more accurate if the cost is not too high"): every comparison with a threshold further than 1e-14 from the value is still decided.
+    static basic_interval tame_collapsed(const basic_interval &t){
+      if( t.unbounded() ){ return t; }
+      if( !(t.is_point() || t.l().value()==t.u().value()) ){ return t; }
+      const lex::number v=(lex::number)t.l().value();
+      const lex::number lo=lex::widened_one_unit(v,-1), hi=lex::widened_one_unit(v,+1);
+      const std::string rl(std::string_view(lo.raw()._this)), rh(std::string_view(hi.raw()._this));
+      if( rl=="\x01\x01" || rh=="\xff\xff" ){ return basic_interval(); }
+      return basic_interval(b_t(S(lo),infi),b_t(S(hi),supre));
+    }
+    basic_interval tamed()const{
+      if( !taming_needed() ){ return *this; }
+      if( bipole() ){ return basic_interval(); }
+      auto neighbours=[](const S &v){
+        static thread_local std::unordered_map<std::string,std::pair<std::optional<lex::number>,std::optional<lex::number>>> cache;
+        const std::string key(std::string_view(((lex::number)v).raw()._this));
+        auto at=cache.find(key);
+        if( at==cache.end() ){ if( cache.size()>4096 ){ cache.clear(); } std::pair<std::optional<lex::number>,std::optional<lex::number>> nb; lex::plain_neighbours(key,nb.first,nb.second); at=cache.emplace(key,nb).first; }
+        return at->second;
+      };
+      // a neighbour that is an overflow code, or widens to one, means the bytes lie beyond the largest doubles (or below the least): arithmetic on the codes is unknown, so the answer is the universal range
+      auto coded=[](const lex::number &n){ const std::string r(std::string_view(n.raw()._this)); return r=="\xff\xff" || r=="\x01\x01"; };
+      if( is_point() ){
+        const auto nb=neighbours(l().value());
+        if( !nb.first || !nb.second || coded(*nb.first) || coded(*nb.second) ){ return basic_interval(); }
+        return basic_interval(b_t(S(*nb.first),supre),b_t(S(*nb.second),infi));
+      }
+      basic_interval r=*this;
+      if( !lex::is_plain_number((lex::number)l().value()) ){ const auto nb=neighbours(l().value()); if( !nb.first || coded(*nb.first) ){ return basic_interval(); } r.l()=b_t(S(*nb.first),supre); }
+      if( !lex::is_plain_number((lex::number)u().value()) ){ const auto nb=neighbours(u().value()); if( !nb.second || coded(*nb.second) ){ return basic_interval(); } r.u()=b_t(S(*nb.second),infi); }
+      return r;
+    }
     // The projective infinity as a value: the point whose value is the pole. (The universal
     // interval is the pole with both ends equal; the point differs in the end's sign.)
     // The projective infinity, as the result of arithmetic (1/0, inf*2). Its value is the empty
@@ -757,7 +803,8 @@ namespace qtl{
    basic_interval operator+(const basic_interval &b)const{
     NOTRACE( std::cout << __PRETTY_FUNCTION__ << "(" << *this << ", " << r << ")" << std::endl; )      
     { basic_interval sp; if( special_add(b,sp) ){ return sp; } }
-    if( unbounded() || b.unbounded() || noncanonical_range() || b.noncanonical_range() ){ return basic_interval(); }
+    if( taming_needed() || b.taming_needed() ){ const basic_interval t=tamed()+b.tamed(); return tame_collapsed(t); }
+    if( unbounded() || b.unbounded() ){ return basic_interval(); }
     if( !bipole() && !b.bipole() ){
 	basic_interval ret={b_<supre>(l()+b.l()),
                           b_<infi> (u()+b.u())};
@@ -878,7 +925,8 @@ bool contains0()const{
    basic_interval operator o(const basic_interval &B)const{ \
      NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << *this << ", " << B << ")" << '\n'; ) \
      { basic_interval sp_; if( special(B,sp_) ){ return sp_; } } \
-     if( unbounded() || B.unbounded() || noncanonical_range() || B.noncanonical_range() ){ return basic_interval(); } \
+     if( taming_needed() || B.taming_needed() ){ const basic_interval t_=tamed() o B.tamed(); return tame_collapsed(t_); } \
+     if( unbounded() || B.unbounded() ){ return basic_interval(); } \
      d0; \
      if( a.bipole() || B.bipole() d1 ){				     \
        NOTRACE( std::cerr << ((sign)a.u()) << "<" << (sign)a.l() << " && " << (sign)b.u() << "<" <<  (sign)b.l() << '\n'; ) \
