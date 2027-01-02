@@ -1,7 +1,9 @@
 // Queries that hint at SEVERAL columns at once, for the experiments on how a split is chosen (DESIGN_NOTES 73b): a table of 8 columns of different shapes and 14 kinds of query that bound two or three of
 // them, ROUNDS times each with new constants, one lattice per process (split on read). Prints, per kind, the deterministic counters (vertices visited, rows evaluated, rows yielded, an order-free checksum of the
 // rows returned) and for the whole run the leaves and vertices. Answers must be identical between settings; what changes is the counters.
-//   build/multicol ROWS ROUNDS SEED          environment: RANKED=1 (use_ranked_hinted_splits)
+//   build/multicol ROWS ROUNDS SEED          environment: RANKED=mode (use_ranked_hinted_splits), WASTE_FACTOR=f (store::split_waste_factor: split a leaf only once the rows read from it in vain reach f times the cost of the split),
+//                                            REPEAT=k (the constants of a kind repeat every k rounds: k=1 asks the same query every round; default: new constants every round),
+//                                            MIN_ROWS=n (store::split_min_rows), VERTEX_ROWS=r (store::split_vertex_rows); prints the query time too (single timings: advisory)
 //   columns: c0 unique (in order), c1 permutation, c2 uniform 0..999, c3 skewed (squares: many small values), c4 = c2/10 + noise (correlated with c2), c5 ten values, c6 a string of 3 letters, c7 0..99 in runs (sorted blocks)
 #include "qtl/store.h"
 #include <chrono>
@@ -13,7 +15,11 @@ using namespace qtl;
 static void shuffle_portable(std::vector<int> &v, std::mt19937_64 &g){ for( std::size_t i = v.size(); i > 1; --i ){ std::swap(v[i - 1], v[(std::size_t)(g() % i)]); } }
 int main(int argc, char **argv){
   const int N = argc > 1 ? std::atoi(argv[1]) : 10000, R = argc > 2 ? std::atoi(argv[2]) : 20; const unsigned seed = argc > 3 ? std::atoi(argv[3]) : 1;
+  if( auto e = std::getenv("MIN_ROWS") ){ store::split_min_rows = std::atoi(e); }
+  if( auto e = std::getenv("WASTE_FACTOR") ){ store::split_waste_factor = std::atof(e); }
+  if( auto e = std::getenv("VERTEX_ROWS") ){ store::split_vertex_rows = std::atof(e); }
   if( auto e = std::getenv("RANKED") ){ qtl::use_ranked_hinted_splits = std::atoi(e); }
+  const int repeat = std::getenv("REPEAT") ? std::atoi(std::getenv("REPEAT")) : 0;
   std::mt19937_64 rng(seed);
   auto col = [](int i){ return expr(op::column, std::to_string(i)); };
   auto lit = [](long v){ return expr(op::lit, interval(lex::scalar((int)v))); };
@@ -46,12 +52,14 @@ int main(int argc, char **argv){
   };
   struct Stat { unsigned long long visited = 0, evaluated = 0, yielded = 0, sum = 0; };
   std::vector<Stat> st(kinds.size());
+  double qtime = 0;
   for( int round = 0; round < R; ++round ){
     for( std::size_t k = 0; k < kinds.size(); ++k ){
-      std::mt19937_64 g(seed * 1000003ull + round * 101 + k);
+      std::mt19937_64 g(seed * 1000003ull + (repeat ? round % repeat : round) * 101 + k);
       expr e = kinds[k].make(g);
-      traversal_stats::reset(); unsigned long long sum = 0;
+      traversal_stats::reset(); unsigned long long sum = 0; const auto t0 = std::chrono::steady_clock::now();
       for( auto r : s[e] ){ unsigned long long h = 1469598103934665603ull; for( auto const &c : r ){ for( unsigned char b : std::string_view(c._this._this) ){ h = (h ^ b) * 1099511628211ull; } } sum += h; }
+      qtime += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       st[k].visited += traversal_stats::vertices_visited; st[k].evaluated += traversal_stats::leaf_rows_evaluated; st[k].yielded += traversal_stats::rows_yielded; st[k].sum += sum;
     }
   }
@@ -59,5 +67,5 @@ int main(int argc, char **argv){
   for( auto &kv : *store::root.m ){ if( kv.second ){ ++vertices; if( kv.second->is_leaf() ){ ++leaves; } } }
   unsigned long long tv = 0, te = 0;
   for( std::size_t k = 0; k < kinds.size(); ++k ){ std::printf("K%02zu %-36s visited %10llu evaluated %10llu yielded %9llu checksum %016llx\n", k + 1, kinds[k].name, st[k].visited, st[k].evaluated, st[k].yielded, st[k].sum); tv += st[k].visited; te += st[k].evaluated; }
-  std::printf("TOTAL visited %llu evaluated %llu leaves %zu vertices %zu\n", tv, te, leaves, vertices);
+  std::printf("TOTAL visited %llu evaluated %llu leaves %zu vertices %zu time %.3f\n", tv, te, leaves, vertices, qtime);
 }
