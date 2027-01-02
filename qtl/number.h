@@ -1814,6 +1814,7 @@ static void nearest_number_tests(){
   std::cerr << "nearest_shortest_between tests PASSED (" << compared << " ranges, " << preferred << " taking the preferred number; the rest nearest the target among every number of up to three digits of the fewest bytes)\n";
 }
 int main(int argc, char *argv[]){
+  if( !std::getenv("DTREE_NO_SELFTEST") ){   // see sql.h
   byte_string_tests();
   shortest_between_tests();
   nearest_number_tests();
@@ -1825,6 +1826,7 @@ int main(int argc, char *argv[]){
   plain_neighbours_tests();
   rounding_tests();
   number_scalar_comparison_tests();
+  }
 if( argc==1 || argv[1][0] == '<' ){
   std::ifstream in;
   std::streambuf *cinbuf;

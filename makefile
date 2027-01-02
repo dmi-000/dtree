@@ -93,7 +93,7 @@ check-all: check-units check-corpora
 	@echo "check: PASSED"
 
 %.test.log: %.test.out $(FDIR)/%.in/aa
-	perl -MList::Util=shuffle -e 'print shuffle <>' $(FDIR)/$(*F).in/* | tee $(*F).test.in | ./$(*F).test.out 2>&1 | tee $@.part; \
+	perl -MList::Util=shuffle -e 'print shuffle <>' $(FDIR)/$(*F).in/* | tee $(*F).test.in | DTREE_NO_SELFTEST=1 ./$(*F).test.out 2>&1 | tee $@.part; \
 	got=$${PIPESTATUS[2]}; want=$$(awk -v n=$(*F) '$$1==n{print $$2}' tests-manifest); \
 	if [ $$got != $${want:-0} ]; then echo "$(*F): exit $$got, expected $${want:-0} (output in $@.part)" >&2; rm -f $@; exit 1; fi; \
 	mv $@.part $@
@@ -133,7 +133,7 @@ check-all: check-units check-corpora
 # per-line corpus files. fuzz/store.in/cut (restored from upstream) is a
 # hand-picked seed that sits alongside these generated files.
 $(FDIR)/%.in/aa: %.test.out
-	mkdir -p $(FDIR)/$(*F).in/ && ./$(*F).test.out fuzz < /dev/null | $(SPLIT) $(FDIR)/$(*F).in/
+	mkdir -p $(FDIR)/$(*F).in/ && DTREE_NO_SELFTEST=1 ./$(*F).test.out fuzz < /dev/null | $(SPLIT) $(FDIR)/$(*F).in/
 
 %.out: %.cpp
 	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -o $@ -g3 $<
@@ -194,6 +194,8 @@ soak: build/soak build/soak_release
 	set -o pipefail; build/soak --mixed 144 1 100 2>&1 | grep -a '^SOAK\|^soak: [0-9]\|^    '
 	python3 tools/soak/guard_control.py build/soak 144
 	python3 tools/soak/seek_control.py $(CXX)
+	# the counters close the soak (owner, 2027-01-02): one command for the behaviour checks, about a minute more
+	$(MAKE) counters
 
 # counters: the engine's traversal counters on the seeded mixed benchmark, compared EXACTLY with tools/bench/counters.baseline.json (TEST_SUITE_DESIGN.md 8.3; a difference is a change in what the engine does, not noise)
 counters:
@@ -223,8 +225,14 @@ build/soak_hard: tools/soak/soak.cpp $(wildcard qtl/*.h)
 	$(CXX) $(HARDEN_FLAGS) -o $@ tools/soak/soak.cpp
 harden: build/store_hard build/soak_hard
 	ASAN_OPTIONS=detect_leaks=0:handle_abort=1 build/store_hard < /dev/null > build/store_hard.out 2>&1; test $$? -eq 0 && echo "harden: store test OK" || { tail -5 build/store_hard.out; exit 1; }
-	set -o pipefail; ASAN_OPTIONS=detect_leaks=0:handle_abort=1 build/soak_hard 1 10 60 2>&1 | grep -a '^SOAK\|^soak\|ERROR: Addr'
-	set -o pipefail; ASAN_OPTIONS=detect_leaks=0:handle_abort=1 build/soak_hard --mixed 1 10 60 2>&1 | grep -a '^SOAK\|^soak\|ERROR: Addr'
+	# the soak at the size of `make soak` (owner, 2027-01-02: "can soak be hardened?"; it was 10 seeds of 60 rounds, a third of the pinned profile): the PINNED profiles (the digest of the inputs is checked, so the inputs are the
+	# same as the plain soak's) and the EXPLORE profiles, under the sanitizers and the library's checks. The control seeds (guard_control.py, seek_control.py) test the tests, not memory safety, and stay in `make soak`.
+	ASAN_OPTIONS=detect_leaks=0:handle_abort=1 python3 tools/soak/digest_check.py build/soak_hard plain
+	ASAN_OPTIONS=detect_leaks=0:handle_abort=1 python3 tools/soak/digest_check.py build/soak_hard mixed
+	set -o pipefail; ASAN_OPTIONS=detect_leaks=0:handle_abort=1 build/soak_hard --explore 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|ERROR: Addr\|^    '
+	set -o pipefail; ASAN_OPTIONS=detect_leaks=0:handle_abort=1 build/soak_hard --explore --mixed 1 $(SOAK_SEEDS) $(SOAK_ROUNDS) 2>&1 | grep -a '^SOAK\|^soak\|ERROR: Addr\|^    '
+	# the counters benchmarks, which nothing else sanitizes, built with the same flags: the counts must equal the recorded baseline exactly (a difference is undefined behaviour changing a result)
+	COUNTERS_FLAGS="$(HARDEN_FLAGS)" ASAN_OPTIONS=detect_leaks=0:handle_abort=1 python3 tools/bench/counters.py
 
 -include $(wildcard *.d)
 

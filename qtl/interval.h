@@ -1879,7 +1879,8 @@ static void rounded_tests(){
 }
 int main(int argc, char *argv[]){
 if( argc==1 || argv [1][0] == '<' ){
-  rounded_tests();
+  // DTREE_NO_SELFTEST: see sql.h (the corpus replay runs this binary again; the self-test is in the plain run)
+  if( !std::getenv("DTREE_NO_SELFTEST") ){ rounded_tests(); }
   std::ifstream in;
   std::streambuf *cinbuf;
   if( argc>1 && argv[1][0] == '<' ){

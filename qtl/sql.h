@@ -1854,7 +1854,8 @@ static void statement_tests(){
   std::cerr << "statement tests PASSED\n";
 }
 int main(int argc, char *argv[]){
-  statement_tests();
+  // DTREE_NO_SELFTEST (set by the makefile for the corpus generation and the corpus replay, which run this binary a second and third time): the self-test above runs in the plain run; repeating it is 5 minutes each
+  if( !std::getenv("DTREE_NO_SELFTEST") ){ statement_tests(); }
 if( argc==1 || argv [1][0] == '<' ){
   std::ifstream in;
   std::streambuf *cinbuf;

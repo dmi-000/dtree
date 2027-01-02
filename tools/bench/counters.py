@@ -5,8 +5,11 @@ Runs tools/bench/mixed.cpp (19 kinds with ARITH=1, 10,000 rows, 10 rounds, seed 
 returned, and for the whole run the number of leaves and vertices. The counters do not depend on the machine's speed or load, so a difference is a change in what the engine DOES, never noise: the run exits 1 and
 prints each difference. Times are not recorded (they are advisory and live in tools/bench/BASELINE.md). --update rewrites tools/bench/counters.baseline.json: do that only when the change is meant, and say why in the commit.
 Determinism is itself checked: the workload is run twice and the two outputs must be identical, or the gate refuses to compare."""
-import json, os, re, subprocess, sys, tempfile
+import json, os, re, shlex, subprocess, sys, tempfile
 ROOT = os.getcwd(); BASE = os.path.join(ROOT, "tools/bench/counters.baseline.json")
+# COUNTERS_FLAGS: extra compiler flags, e.g. the sanitizers and the library's checks (make harden passes HARDEN_FLAGS): the counts must come out exactly the same, and the benchmark programs, which nothing else
+# sanitizes, are then run under them (owner's request, 2027-01-02). Note the counters are compared with the baseline either way; a difference under the sanitizers is undefined behaviour changing a result.
+EXTRA = shlex.split(os.environ.get("COUNTERS_FLAGS", ""))
 CXX = os.environ.get("CXX", "clang++"); INC = ["-isystem", "/opt/homebrew/include"] if os.path.isdir("/opt/homebrew/include") else []
 # name: (program, arguments, environment). `mixed` prints four counters per query kind; `all` (counters_all.cpp) prints all thirteen for a few queries that mixed
 # does not have (composite seek, tail prefilter, COUNT, nested arithmetic): the random mutants rand8_1, rand8_8, rand8_9 survived every test until it existed.
@@ -16,7 +19,7 @@ SOURCES = {"mixed": "tools/bench/mixed.cpp", "all": "tools/bench/counters_all.cp
 def build(d):
     exes = {}
     for k in sorted({w[0] for w in WORKLOADS.values()}):
-        exes[k] = os.path.join(d, k); subprocess.run([CXX, "-std=c++20", "-O1", "-w"] + INC + ["-iquote", ".", SOURCES[k], "-o", exes[k]], check=True, cwd=ROOT)
+        exes[k] = os.path.join(d, k); subprocess.run([CXX, "-std=c++20", "-O1", "-w"] + EXTRA + INC + ["-iquote", ".", SOURCES[k], "-o", exes[k]], check=True, cwd=ROOT)
     return exes
 LINE = re.compile(r"^\s*(\d+)\s.*?visited (\d+) pruned (\d+) evaluated (\d+) yielded (\d+)\s+checksum (\w+)")
 ALLLINE = re.compile(r"^C (\d+) .*? \| (.*)$")

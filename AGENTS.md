@@ -14,8 +14,9 @@ dtree is a C++20 query template library providing fast DAG-based string searchin
 make all                              # Build the test targets
 make check                            # The incremental gate: only the units a change touches, on clang++ and g++ (tools/gates/run.py; TEST_SUITE_DESIGN.md 8.5)
 make -B check-all                     # Build and run every test in tests-manifest, units in parallel (CHECK_JOBS, default 6; 1 = one at a time): the complete run for QA and before a push. Over half an hour one at a time, `sql` alone about 5 min of CPU. Per push: the gate on both compilers, the full run on ONE compiler (alternate), see TEST_SUITE_DESIGN.md 8.5
-make soak                             # Randomized store-against-model run; see CODEBASE_GUIDE.md
-make harden                           # Store test + short soak under ASan/UBSan and the library's checks
+make soak                             # Randomized store-against-model run (about 4 min), ends with `make counters`; see CODEBASE_GUIDE.md
+make harden                           # Store test + the soak at full size (pinned and explore profiles) + the counters benchmarks, all under ASan/UBSan and the library's checks (about 45 min on a loaded machine; clang++ or g++ by the library's own hardening)
+make counters                         # The engine's traversal counters against the recorded baseline, exactly (about 1 min); `COUNTERS_FLAGS=...` adds compiler flags
 make out.test.out                     # Build single test
 ```
 

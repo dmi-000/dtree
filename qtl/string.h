@@ -1145,8 +1145,11 @@ static void nearest_bytes_tests(){
   std::cerr << "nearest_shortest_bytes_between tests PASSED (" << compared << " ranges, " << preferred << " taking the preferred value; the rest nearest to the target among every value of the fewest bytes)\n";
 }
 int main( int argc, char *argv[] ){
+// DTREE_NO_SELFTEST: see sql.h
+if( !std::getenv("DTREE_NO_SELFTEST") ){
 shortest_bytes_tests();
 nearest_bytes_tests();
+}
 if( argc==1 || argv[1][0] == '<' ){
   std::vector<std::string> i0;
   std::vector<std::array<int,2>> t;
