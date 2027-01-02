@@ -1,4 +1,7 @@
 #pragma once
+#include <cstring>
+#include <cfenv>
+#include <cstdlib>
 //#define _LIBCPP_BEGIN_NAMESPACE_STD namespace std{
 //#define _LIBCPP_END_NAMESPACE_STD }
 #include "out.h"
@@ -589,6 +592,71 @@ static inline operand_t cmath_result(double r){
   return operand_t(lex::scalar(lex::number(std::string(b))));
 }
 
+// A monotone cmath function over a RANGE of numbers (DESIGN_NOTES 76b). Over a domain where the function never decreases or never increases, its values on [lo,hi] lie between f(lo) and f(hi). A C library is
+// not guaranteed monotone in the last digit, and the answer is rounded to 15 digits, so each end of the answer is moved outward by ONE unit in its 15th significant digit: that is at least 5 times a double's
+// spacing, so it covers the library's error, a last-digit non-monotonicity and the rounding. An end that is the overflow code is left as it is. Anything that is not a bounded range of numbers inside the domain
+// (an unbounded end, a wrapped range, text, a domain edge crossed) is the universal range: never too narrow.
+static inline lex::number cmath_step(double r,int dir){        // the 15-digit decimal of r, moved dir (+1 or -1) units in the 15th digit
+  char b[48]; std::snprintf(b,sizeof b,"%.14e",r);              // d.dddddddddddddde+XX
+  const char *e=std::strchr(b,'e'); const int ex=std::atoi(e+1);
+  long long d=0; for( const char *c=b; c<e; ++c ){ if( *c>='0' && *c<='9' ){ d=d*10+(*c-'0'); } }
+  if( r<0 ){ d=-d; }
+  d+=dir;
+  return lex::number(std::to_string(d)+"e"+std::to_string(ex-14));
+}
+// the range between two numbers, each end closed or open as the input's end it comes from was (an open end stays open: the answer's end is already strictly outside the true value, by the widening)
+static inline operand_t cmath_bounded(const lex::number &L,bool lower_closed,const lex::number &U,bool upper_closed){
+  return operand_t(lex::scalar(L),lower_closed?qtl::infi:qtl::supre,lex::scalar(U),upper_closed?qtl::supre:qtl::infi);
+}
+// The exact double bounds of a decimal: the largest double at or below it and the smallest at or above it (strtod under the directed rounding modes; the same double, twice, when the decimal IS a double, as 1e20 is).
+// The function is evaluated at these, so the answer bounds the answer at the decimal itself with nothing added for the conversion (DESIGN_NOTES 76b).
+static inline void cmath_bounds(const lex::number &n,double &down,double &up){
+  const std::string t=decimal_text(n); const int was=std::fegetround();
+  std::fesetround(FE_DOWNWARD); down=std::strtod(t.c_str(),nullptr);
+  std::fesetround(FE_UPWARD);   up=std::strtod(t.c_str(),nullptr);
+  std::fesetround(was);
+}
+template<class F,class D> static inline operand_t cmath_range(const operand_t &x,F f,D ok){
+  if( x.is_null() ){ return x; }
+  if( x.is_inf_point() || x.is_universal() || x.unbounded() || x.bipole() ){ return operand_t(); }
+  const lex::number nl=(lex::number)x.l().value(), nu=(lex::number)x.u().value();
+  if( !lex::is_canonical_number(nl) || !lex::is_canonical_number(nu) ){ return operand_t(); }
+  const double lo0=(double)nl, hi0=(double)nu;
+  if( std::isnan(lo0) || std::isnan(hi0) || !ok(lo0) || !ok(hi0) ){ return operand_t(); }
+  // The ends are decimals and the function is evaluated at a double, which can be half a double away: for a large argument or a steep function that is many digits of the answer (TAN(10000000000.1) is wrong
+  // from the 7th digit, EXP(700.1) from the 14th), far more than the unit below. So the lower end is the largest double at or below its decimal and the upper end the smallest at or above (cmath_bounds): the
+  // function is monotone, so the answer there bounds the answer at the decimal, and an end that is a double (1e20) gets nothing added. At the edge of the domain the end falls back to the nearest double.
+  double lo, hi, dummy; cmath_bounds(nl,lo,dummy); cmath_bounds(nu,dummy,hi);
+  if( !ok(lo) ){ lo=lo0; } if( !ok(hi) ){ hi=hi0; }
+  const double a=f(lo), b=f(hi);
+  if( std::isnan(a) || std::isnan(b) ){ return operand_t(); }
+  const double lower=a<b?a:b, upper=a<b?b:a;
+  const lex::number L = std::isinf(lower) ? lex::number(lower) : cmath_step(lower,-1);
+  const lex::number U = std::isinf(upper) ? lex::number(upper) : cmath_step(upper,+1);
+  const bool lc=(int)x.l().ma()<0, uc=(int)x.u().ma()>0;      // closed lower / upper end of the input
+  if( a==b ){ return cmath_bounded(L,true,U,true); }
+  return a<b ? cmath_bounded(L,lc,U,uc) : cmath_bounded(L,uc,U,lc);   // a decreasing function (ACOS) turns the ends over
+}
+
+// TAN over a range: it rises between its poles (at pi/2 + k*pi) and is +-infinity at each. Over the exact double bounds of the decimals (cmath_bounds), the answer is [tan lo, tan hi], each end moved outward one unit
+// in the 15th digit (cmath_step); when a pole lies between the ends that interval has its lower end above its upper end, which IS the range that wraps through the projective infinity (from tan lo up through infinity
+// and on from minus infinity to tan hi). No branch needs to be found: with the ends less than pi apart there is at most one pole between them, tan lo is then above tan hi exactly when there is one, and tan is accurate
+// relative to its value even beside a pole. What is needed is that the ends are less than pi apart by a margin (1e-6): closer to pi than that, tan lo and tan hi differ by less than the widening could hide and the two
+// ends of a wrapped answer could overlap into an ordinary range, so the answer is universal, as it is for a range of pi or more, an unbounded or non-number range. Far from zero it is as narrow as the doubles allow:
+// beyond 2^54 the spacing of doubles is over pi, so any range with two different decimals is universal, and one that is a single double is a point, answered as a point.
+static inline operand_t cmath_range_tan(const operand_t &x){
+  if( x.is_null() ){ return x; }
+  if( x.is_inf_point() || x.is_universal() || x.unbounded() || x.bipole() ){ return operand_t(); }
+  const lex::number nl=(lex::number)x.l().value(), nu=(lex::number)x.u().value();
+  if( !lex::is_canonical_number(nl) || !lex::is_canonical_number(nu) ){ return operand_t(); }
+  double lo, hi, dummy; cmath_bounds(nl,lo,dummy); cmath_bounds(nu,dummy,hi);   // exact double bounds of the decimals (see cmath_range)
+  if( std::isnan(lo) || std::isnan(hi) || std::isinf(lo) || std::isinf(hi) || hi<lo || hi-lo > 3.14159 ){ return operand_t(); }
+  const double a=std::tan(lo), b=std::tan(hi);
+  if( std::isnan(a) || std::isnan(b) ){ return operand_t(); }
+  const lex::number L=cmath_step(a,-1), U=cmath_step(b,+1);
+  return cmath_bounded(L,(int)x.l().ma()<0,U,(int)x.u().ma()>0);
+}
+
 inline static const std::map<std::string,functab_entry>functab={
        {"ABS",{[](const std::vector<operand_t> &v){
           if( v.size()==0 ){
@@ -681,26 +749,28 @@ inline static const std::map<std::string,functab_entry>functab={
        }, /*pure=*/true}},
        // The <cmath> functions (2027-01-01; DESIGN_NOTES 76). Each takes plain numbers, computes in double arithmetic and gives the answer to 15 significant digits, as a decimal (so SQRT(4) is 2 and EXP(0) is 1 and
        // no stray digits of the binary value appear; 15 digits is also what differs least between C libraries). Unknown when an argument is not a single number or the function has no real value there (SQRT of a negative,
-       // LN of zero or less, ASIN outside -1..1, ...). A result beyond about 1e308 is the overflow code, as for POWER. Angles are in radians. Not range_exact: a C library's function is not guaranteed monotone to the last
-       // digit, and a leaf skipped wrongly is a wrong answer, so a comparison of one of these reads the leaves it cannot rule out (as POWER does).
+       // LN of zero or less, ASIN outside -1..1, ...). A result beyond about 1e308 is the overflow code, as for POWER. Angles are in radians. SIN COS TAN COSH (not monotone over the domain), LOG ATAN2 HYPOT PI are not range_exact: a comparison reads the leaves it cannot rule out (as POWER does).
+       // The twelve that are monotone over all their domain (CMATH1M) ARE range_exact: a range gives the range between the answers at its ends, widened one unit in the 15th digit (cmath_range, DESIGN_NOTES 76b).
        // SQRT CBRT EXP EXPM1 LN LOG10 LOG2 SIN COS TAN ASIN ACOS ATAN SINH COSH TANH (one argument); LOG(base, x) ATAN2(y, x) HYPOT(x, y) (two); PI() (none).
 #define CMATH1(NAME,OK,CALL) {#NAME,{[](const std::vector<operand_t> &v)->operand_t{ double a; if( !cmath_number(v,0,a) || v.size()!=1 || !(OK) ){ return operand_t(nullptr); } return cmath_result(CALL); }, /*pure=*/true}},
-       CMATH1(SQRT, a>=0, std::sqrt(a))
-       CMATH1(CBRT, true, std::cbrt(a))
-       CMATH1(EXP, true, std::exp(a))
-       CMATH1(EXPM1, true, std::expm1(a))
-       CMATH1(LN, a>0, std::log(a))
-       CMATH1(LOG10, a>0, std::log10(a))
-       CMATH1(LOG2, a>0, std::log2(a))
+// the same, for a function that is monotone over all of its domain (OK): range_exact, by cmath_range above
+#define CMATH1M(NAME,OK,CALL) {#NAME,{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=1 ){ return operand_t(nullptr); } if( !v[0].is_point() ){ return cmath_range(v[0],[](double a){ return (double)(CALL); },[](double a){ return (bool)(OK); }); } double a; if( !cmath_number(v,0,a) || !(OK) ){ return operand_t(nullptr); } return cmath_result(CALL); }, /*pure=*/true, /*range_exact=*/true}},
+       CMATH1M(SQRT, a>=0, std::sqrt(a))
+       CMATH1M(CBRT, true, std::cbrt(a))
+       CMATH1M(EXP, true, std::exp(a))
+       CMATH1M(EXPM1, true, std::expm1(a))
+       CMATH1M(LN, a>0, std::log(a))
+       CMATH1M(LOG10, a>0, std::log10(a))
+       CMATH1M(LOG2, a>0, std::log2(a))
        CMATH1(SIN, true, std::sin(a))
        CMATH1(COS, true, std::cos(a))
-       CMATH1(TAN, true, std::tan(a))
-       CMATH1(ASIN, a>=-1 && a<=1, std::asin(a))
-       CMATH1(ACOS, a>=-1 && a<=1, std::acos(a))
-       CMATH1(ATAN, true, std::atan(a))
-       CMATH1(SINH, true, std::sinh(a))
+       {"TAN",{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=1 ){ return operand_t(nullptr); } if( !v[0].is_point() ){ return cmath_range_tan(v[0]); } double a; if( !cmath_number(v,0,a) ){ return operand_t(nullptr); } return cmath_result(std::tan(a)); }, /*pure=*/true, /*range_exact=*/true}},
+       CMATH1M(ASIN, a>=-1 && a<=1, std::asin(a))
+       CMATH1M(ACOS, a>=-1 && a<=1, std::acos(a))
+       CMATH1M(ATAN, true, std::atan(a))
+       CMATH1M(SINH, true, std::sinh(a))
        CMATH1(COSH, true, std::cosh(a))
-       CMATH1(TANH, true, std::tanh(a))
+       CMATH1M(TANH, true, std::tanh(a))
 #undef CMATH1
        {"LOG",{[](const std::vector<operand_t> &v)->operand_t{ double b, x; if( v.size()!=2 || !cmath_number(v,0,b) || !cmath_number(v,1,x) || !(b>0) || b==1 || !(x>0) ){ return operand_t(nullptr); } return cmath_result(std::log(x)/std::log(b)); }, /*pure=*/true}},
        {"ATAN2",{[](const std::vector<operand_t> &v)->operand_t{ double y, x; if( v.size()!=2 || !cmath_number(v,0,y) || !cmath_number(v,1,x) ){ return operand_t(nullptr); } return cmath_result(std::atan2(y,x)); }, /*pure=*/true}},
