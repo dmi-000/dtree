@@ -1106,6 +1106,13 @@ TABLE_CMP
  // (in the boundary notation: below + epsilon, above - epsilon). Plain numbers are the shortest decimals of doubles, and byte order among them is the order of the doubles, so the greatest plain number under
  // `bytes` is found by binary search over the doubles (64 encodings), `above` being the next double. The two overflow codes (\x01\x01 below every number, \xff\xff above) are the ends of the ladder. `below` is empty
  // when nothing is under the bytes, `above` when nothing is over them. Returns false, with both set to the number itself, when the bytes ARE a plain number.
+ // COST: 64 encodings per call (about 9 us at -O1; one encoding is 0.24 us), found by bisecting all 2^64 keys. A search that narrows first by the exponent and then by interpolation would need about 3 to 10.
+ // TRIED AND NOT KEPT (measured 2027-01-02): replacing the bisection by an interpolation search on the encodings read as big-endian fractions (every second step bisecting, so never worse than twice) gave the
+ // same answers on 3,000 inputs and was SLOWER, 11.6 us against 9.6 us: the keys are IEEE bit patterns, whose exponent bits make them strongly non-linear in the encoded digits, so the guesses land badly. What
+ // might work: a table of the encodings of 10^e (1,264 of them, built once), a binary search of that table by the bytes (about 11 comparisons, no encoding) to find the decade, then the mantissa digits by
+ // interpolation inside the decade, where the keys ARE close to linear in the value. Not built.
+ // Left as it is on purpose (owner, 2027-01-01: "if it matters little in actual run time, the fix is low priority"): interval.h caches the answer per byte string, and the unit that meets the most such values,
+ // sql.test.out, costs the same with it as without (311 s against 304 s CPU, clang++ -O0, noise).
  inline bool plain_neighbours(std::string_view bytes,std::optional<number> &below,std::optional<number> &above){
    below.reset(); above.reset();
    const std::string b(bytes), neg_inf("\x01\x01",2), pos_inf("\xff\xff",2);
