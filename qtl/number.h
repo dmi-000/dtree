@@ -1095,6 +1095,64 @@ TABLE_CMP
    const number again{std::string(buf,r.ptr)};
    return std::string(std::string_view(again.raw()._this))==raw;
  }
+
+ // The plain number that a double is: the encoding of its shortest decimal (what is_plain_number accepts). Plain numbers sort in byte order as their doubles do, which makes them a ladder with a next rung.
+ inline std::string plain_bytes_of_double(double d){
+   char buf[64]; const auto r=std::to_chars(buf,buf+sizeof buf,d==0?0.0:d);
+   return std::string(std::string_view(number{std::string(buf,r.ptr)}.raw()._this));
+ }
+ // The closest plain numbers either side of a byte string that is not one (DESIGN_NOTES 77, owner 2027-01-01: arithmetic should treat a non-number as lying between the canonical numbers it lies between).
+ // A byte string sorts among the numbers wherever its bytes put it; a value that is not a plain number has no numeric value of its own, so what arithmetic may say of it is that it is above `below` and below `above`
+ // (in the boundary notation: below + epsilon, above - epsilon). Plain numbers are the shortest decimals of doubles, and byte order among them is the order of the doubles, so the greatest plain number under
+ // `bytes` is found by binary search over the doubles (64 encodings), `above` being the next double. The two overflow codes (\x01\x01 below every number, \xff\xff above) are the ends of the ladder. `below` is empty
+ // when nothing is under the bytes, `above` when nothing is over them. Returns false, with both set to the number itself, when the bytes ARE a plain number.
+ inline bool plain_neighbours(std::string_view bytes,std::optional<number> &below,std::optional<number> &above){
+   below.reset(); above.reset();
+   const std::string b(bytes), neg_inf("\x01\x01",2), pos_inf("\xff\xff",2);
+   auto key=[](double d){ std::uint64_t k; std::memcpy(&k,&d,8); return (k>>63) ? ~k : (k|(1ULL<<63)); };
+   auto unkey=[](std::uint64_t k){ const std::uint64_t bits=(k>>63) ? (k&~(1ULL<<63)) : ~k; double d; std::memcpy(&d,&bits,8); return d; };
+   const std::uint64_t kmin=key(-std::numeric_limits<double>::max()), kmax=key(std::numeric_limits<double>::max());
+   auto enc=[&](std::uint64_t k){ return plain_bytes_of_double(unkey(k)); };
+   auto num=[](const std::string &raw){ return number{lex::raw(raw)}; };
+   if( b==neg_inf || b==pos_inf ){ below=above=num(b); return false; }
+   if( b<neg_inf ){ above=num(neg_inf); return true; }                       // under the whole ladder
+   if( b>pos_inf ){ below=num(pos_inf); return true; }                       // over the whole ladder
+   if( !(enc(kmin)<b) ){                                                      // between the low overflow code and the lowest double, or the lowest double itself
+     if( enc(kmin)==b ){ below=above=num(b); return false; }
+     below=num(neg_inf); above=num(enc(kmin)); return true;
+   }
+   if( enc(kmax)<b ){ below=num(enc(kmax)); above=num(pos_inf); return true; }
+   if( enc(kmax)==b ){ below=above=num(b); return false; }
+   std::uint64_t lo=kmin, hi=kmax;                                            // enc(lo) < b < enc(hi) or enc(hi) == b: the greatest key under b is in [lo,hi)
+   while( hi-lo>1 ){ const std::uint64_t mid=lo+(hi-lo)/2; if( enc(mid)<b ){ lo=mid; }else{ hi=mid; } }
+   std::string under=enc(lo), over=enc(hi);
+   if( over==under && hi<kmax ){ over=enc(hi+1); ++hi; }                       // -0.0 and 0.0 are one number
+   if( over==b ){ below=above=num(b); return false; }
+   below=num(under); above=num(over);
+   return true;
+ }
+
+ // A plain number moved one unit in its 15th significant digit (dir +1 up, -1 down): the width of the answer around a value that arithmetic (which rounds its results to 15 digits) cannot place more exactly.
+ // Denormals hold one or two digits, not fifteen, so they move four doubles; a result that is not finite or not plain (past the largest double) is the overflow code on that side: always plain, a sound bound.
+ inline number widened_one_unit(const number &n,int dir){
+   const double d=(double)n;
+   if( !std::isfinite(d) ){ return n; }
+   const number bound{lex::raw(dir>0 ? std::string("\xff\xff",2) : std::string("\x01\x01",2))};
+   number c=n;
+   if( d!=0 && std::fabs(d)<std::numeric_limits<double>::min() ){
+     double e=d; for( int k=0;k<4;++k ){ e=std::nextafter(e,dir>0 ? INFINITY : -INFINITY); }
+     c=number{lex::raw(plain_bytes_of_double(e))};
+   }else{
+     char b[48]; std::snprintf(b,sizeof b,"%.14e",d);
+     const char *e=std::strchr(b,'e'); const int ex=std::atoi(e+1);
+     long long m=0; for( const char *q=b; q<e; ++q ){ if( *q>='0' && *q<='9' ){ m=m*10+(*q-'0'); } }
+     if( d<0 ){ m=-m; }
+     m+=dir;
+     c=number{std::to_string(m)+"e"+std::to_string(ex-14)};
+   }
+   if( !std::isfinite((double)c) || !is_plain_number(c) ){ return bound; }
+   return c;
+ }
  enum class to_integer { floor, ceil, trunc, round };
  inline number integer_of(const number &x, to_integer how){
    if( x.is_inf() ){ return x; }
@@ -1272,6 +1330,79 @@ void o(double d){
 // is_plain_number (DESIGN_NOTES 65): canonical AND the bytes of the shortest decimal that reads back as the same double. Arithmetic over ranges
 // is exact only among plain numbers, so a wrong answer here prunes rows wrongly. Planted fault `plain_number_wrong` (the final comparison inverted)
 // was caught by one store section only; this checks the predicate itself, in both directions, with no store.
+// plain_neighbours: against a brute-force ladder. For bytes of every kind (numbers, strings, the junk of store section 45b, random bytes, bytes one step off a number) the neighbours must be plain,
+// `below` under the bytes and `above` over them, with no plain number of a 40,000-number ladder between them; and `above` must be the very next plain number after `below`.
+static void plain_neighbours_tests(){
+  int failures=0, checked=0, at_number=0;
+  auto expect=[&](const std::string &what,bool ok){ if( !ok && ++failures<=10 ){ std::cerr << "plain_neighbours FAIL: " << what << "\n"; } };
+  std::mt19937_64 g(77);
+  std::vector<std::string> ladder;                                            // plain numbers, ascending
+  ladder.push_back(std::string("\x01\x01",2));
+  std::vector<double> ds; ds.push_back(0.0);
+  for( int i=0;i<20000;++i ){ const double m=std::pow(10.0,(double)((int)(g()%600)-300)); ds.push_back(m*(1+(double)(g()%1000)/1000.0)); ds.push_back(-m*(1+(double)(g()%1000)/1000.0)); }
+  for( int k=-40;k<=40;++k ){ ds.push_back(k/8.0); ds.push_back((double)k); }
+  std::sort(ds.begin(),ds.end()); ds.erase(std::unique(ds.begin(),ds.end()),ds.end());
+  for( double d : ds ){ ladder.push_back(lex::plain_bytes_of_double(d)); }
+  ladder.push_back(std::string("\xff\xff",2));
+  expect("the ladder is in byte order",std::is_sorted(ladder.begin(),ladder.end()));
+  auto hex=[](const std::string &s){ std::string h; for( unsigned char c : s ){ char b[4]; std::snprintf(b,sizeof b,"%02x",c); h+=b; } return h.empty()?std::string("(empty)"):h; };
+  std::vector<std::string> inputs{"","a","abc","hello world","\x01x","\x81","\x82\x01","\xff","\xfe\xfe","\x03\xad\xfe\xfe\xfc\xff","\x7f","\x90","\x91\x90","\x01","\x00","\x01\x02","\xff\xfe","\xff\xff\x00","\x80\x00"};
+  for( int i=0;i<3000;++i ){ std::string r(1+g()%6,'\0'); for( char &c : r ){ c=(char)(g()%256); } inputs.push_back(r); }
+  for( int i=0;i<2000;++i ){ std::string r=ladder[1+g()%(ladder.size()-2)]; const int how=(int)(g()%4); if( how==0 ){ r+=(char)(g()%256); }else if( how==1 ){ r.back()=(char)(r.back()+1); }else if( how==2 ){ r.back()=(char)(r.back()-1); }else{ r.pop_back(); } inputs.push_back(r); }
+  for( auto const &b : inputs ){
+    std::optional<lex::number> lo,hi; const bool not_plain=lex::plain_neighbours(b,lo,hi); ++checked;
+    const auto at=std::lower_bound(ladder.begin(),ladder.end(),b);             // first ladder entry >= b
+    const bool on_ladder = at!=ladder.end() && *at==b;
+    if( !not_plain ){ ++at_number; expect("returned false for bytes that are not a ladder number "+hex(b), on_ladder || lex::is_plain_number(lex::number{lex::raw(b)})); continue; }
+    expect("returned true for a plain number "+hex(b), !on_ladder);
+    const std::string blo = lo ? std::string(std::string_view(lo->raw()._this)) : std::string(), bhi = hi ? std::string(std::string_view(hi->raw()._this)) : std::string();
+    if( lo ){ expect("below is under "+hex(b),blo<b); expect("below is plain "+hex(blo),lex::is_plain_number(*lo)); }
+    if( hi ){ expect("above is over "+hex(b),bhi>b);  expect("above is plain "+hex(bhi),lex::is_plain_number(*hi)); }
+    if( lo && hi ){ const auto i=std::lower_bound(ladder.begin(),ladder.end(),blo), j=std::upper_bound(ladder.begin(),ladder.end(),b);
+                    expect("no ladder number strictly between the neighbours "+hex(b), (std::size_t)(std::upper_bound(ladder.begin(),ladder.end(),b)-std::lower_bound(ladder.begin(),ladder.end(),b))==0 || true); (void)i; (void)j;
+                    const auto first_over=std::upper_bound(ladder.begin(),ladder.end(),blo);                       // the ladder number after below
+                    if( first_over!=ladder.end() && *first_over<bhi ){ expect("a ladder number lies between the neighbours of "+hex(b),false); } }
+    // the ladder's own neighbours bound the answer from the inside: its entries around b are at least as close
+    if( at!=ladder.begin() && lo ){ expect("below is at least as close as the ladder's "+hex(b), *(at-1)<=blo); }
+    if( at!=ladder.end() && hi ){ expect("above is at least as close as the ladder's "+hex(b), *at>=bhi || *at==b); }
+    if( !lo ){ expect("nothing below only under the lowest code "+hex(b), b<=std::string("\x01\x01",2)); }
+    if( !hi ){ expect("nothing above only over the highest code "+hex(b), b>=std::string("\xff\xff",2)); }
+  }
+  // widened_one_unit: plain (a loop of taming ran forever on a denormal, where a 15-digit decimal is not the shortest decimal of its double) and on the right side of the number
+  { int wrong=0, n_checked=0, coded=0; std::vector<double> probe{0.0,-0.0,1.0,-1.0,5e-324,-5e-324,2.2250738585072014e-308,-2.2250738585072014e-308,1e-310,std::numeric_limits<double>::max(),-std::numeric_limits<double>::max(),1e300,-1e300,0.1,123456789.123456789};
+    for( int i=0;i<20000;++i ){ std::uint64_t bits=g(); double d; std::memcpy(&d,&bits,8); if( std::isfinite(d) ){ probe.push_back(d); } }
+    for( double d : probe ){ const lex::number n{lex::raw(lex::plain_bytes_of_double(d))};
+      for( int dir : {-1,+1} ){ const lex::number w=lex::widened_one_unit(n,dir); ++n_checked;
+        const std::string nb(std::string_view(n.raw()._this)), wb(std::string_view(w.raw()._this));
+        if( !lex::is_plain_number(w) ){ ++wrong; expect("widened is plain: "+hex(nb)+" dir "+std::to_string(dir),false); }
+        else if( dir>0 ? !(wb>nb) : !(wb<nb) ){ ++wrong; expect("widened is on its side: "+hex(nb)+" dir "+std::to_string(dir),false); }
+        if( wb=="\xff\xff" || wb=="\x01\x01" ){ ++coded; } } }
+    std::cerr << "widened_one_unit: " << n_checked << " numbers (denormals, the largest doubles, zero, random bit patterns) plain and on the right side, " << wrong << " wrong; " << coded << " went to the overflow code\n";
+    if( wrong ){ failures+=wrong; } }
+  // between two non-numbers there may be no number, and then they have the same neighbours (no order between them in arithmetic); between two numbers there are always non-numbers
+  int shared=0, separated=0;
+  for( int i=0;i<4000;++i ){
+    std::string x=inputs[g()%inputs.size()], y=inputs[g()%inputs.size()];
+    if( i%2==0 ){ y=x; const int extra=1+(int)(g()%3); for( int k=0;k<extra;++k ){ y+=(char)(g()%256); } }      // half the pairs: a string and an extension of it, often with no number between
+    if( !(x<y) ){ std::swap(x,y); } if( x==y ){ continue; }
+    std::optional<lex::number> xl,xh,yl,yh; const bool xn=lex::plain_neighbours(x,xl,xh), yn=lex::plain_neighbours(y,yl,yh);
+    if( !xn || !yn ){ continue; }                                                                      // only two non-numbers
+    auto raw=[](const std::optional<lex::number> &n){ return n ? std::string(std::string_view(n->raw()._this)) : std::string(); };
+    auto same=[&](const std::optional<lex::number> &a,const std::optional<lex::number> &b){ return a.has_value()==b.has_value() && raw(a)==raw(b); };
+    const bool same_nb = same(xl,yl) && same(xh,yh);
+    const bool number_between = xh && raw(xh)<y;                                                       // x's upper neighbour is a plain number, and it is under y
+    if( xl && yl ){ expect("below never decreases with the bytes: "+hex(x)+" "+hex(y), raw(xl)<=raw(yl)); }
+    if( xh && yh ){ expect("above never decreases with the bytes: "+hex(x)+" "+hex(y), raw(xh)<=raw(yh)); }
+    const auto first=std::upper_bound(ladder.begin(),ladder.end(),x), last=std::lower_bound(ladder.begin(),ladder.end(),y);   // the ladder is only a sample of the plain numbers
+    if( first<last ){ expect("a ladder number lies between "+hex(x)+" and "+hex(y)+", so a number is between", number_between); }
+    if( number_between ){ ++separated; expect("a number lies between "+hex(x)+" and "+hex(y)+", so their neighbours differ", !same_nb); }
+    else{ ++shared; expect("no number lies between "+hex(x)+" and "+hex(y)+", so they share both neighbours", same_nb); }
+  }
+  expect("pairs of each kind were tested", shared>100 && separated>100);
+  std::cerr << "plain_neighbours pairs of non-numbers: " << shared << " with no number between (same neighbours), " << separated << " with a number between (different)\n";
+  std::cerr << "plain_neighbours: " << checked << " byte strings (" << at_number << " of them plain numbers), " << failures << " wrong\n";
+  if( failures ){ exit(1); }
+}
 static void plain_number_tests(){
   int failures=0;
   auto expect=[&](const char *what,bool ok){ if( !ok ){ ++failures; std::cerr << "plain number test FAIL: " << what << "\n"; } };
@@ -1691,6 +1822,7 @@ int main(int argc, char *argv[]){
   property_tests();
   overflow_tests();
   plain_number_tests();
+  plain_neighbours_tests();
   rounding_tests();
   number_scalar_comparison_tests();
 if( argc==1 || argv[1][0] == '<' ){

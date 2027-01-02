@@ -1,4 +1,7 @@
 #pragma once
+#include <cstring>
+#include <cfenv>
+#include <cstdlib>
 //#define _LIBCPP_BEGIN_NAMESPACE_STD namespace std{
 //#define _LIBCPP_END_NAMESPACE_STD }
 #include "out.h"
@@ -289,6 +292,19 @@ friend std::ostream& operator<<(std::ostream& os, const tree &o){
 // stringify() prints a literal as its encoded bytes (`"\x82"_s`). While this is set (stringify_natural(), below, sets it for the length of one call)
 // a literal prints as it would be WRITTEN: a number as decimal text, a string in quotes. Default off: nothing that prints today changes.
 inline thread_local bool print_natural=false;
+// While this is set (stringify_portable(), below) an expression prints in a syntax that the C++ compiler (with the literals of qtl::literals and lex::literals) AND the parser both read: a number literal as decimal text
+// with the suffix _d (`9.8_d`), any other literal as a double-quoted C++ string of its encoded bytes with the suffix _s (`"\141pple"_s`, every byte that is not a printable character as a three-digit octal escape),
+// a column as N_column. Default off (DESIGN_NOTES 77).
+inline thread_local bool print_portable=false;
+inline std::string cpp_escape(std::string_view bytes){
+  std::string q="\"";
+  for( unsigned char c : bytes ){
+    if( c=='"' || c=='\\' ){ q+='\\'; q+=(char)c; }
+    else if( c>=0x20 && c<0x7f ){ q+=(char)c; }
+    else{ char b[8]; std::snprintf(b,sizeof b,"\\%03o",(unsigned)c); q+=b; }
+  }
+  return q+"\"";
+}
      template<class V=qtl::interval, class V1=/*std::vector<V>*/intvec<lex::scalar>>
 class operation{
   public:
@@ -575,6 +591,119 @@ static inline std::string decimal_text(const lex::number &x){
   return sign+d.m.substr(0,1)+(digits>1?"."+d.m.substr(1):"")+"e"+std::to_string(d.e);
 }
 
+// for the <cmath> functions below: argument i as a double (false when it is not a single canonical number), and a double result as a number with 15 significant digits (unknown for NaN)
+static inline bool cmath_number(const std::vector<operand_t> &v,std::size_t i,double &out){
+  if( i>=v.size() || !v[i].is_point() ){ return false; }
+  const lex::number n=(lex::number)v[i].l().value();
+  if( !lex::is_canonical_number(n) ){ return false; }
+  out=(double)n; return !std::isnan(out);
+}
+static inline operand_t cmath_result(double r){
+  if( std::isnan(r) ){ return operand_t(nullptr); }
+  if( std::isinf(r) ){ return operand_t(lex::scalar(lex::number(r))); }
+  char b[40]; std::snprintf(b,sizeof b,"%.15g",r);
+  return operand_t(lex::scalar(lex::number(std::string(b))));
+}
+
+// A monotone cmath function over a RANGE of numbers (DESIGN_NOTES 76b). Over a domain where the function never decreases or never increases, its values on [lo,hi] lie between f(lo) and f(hi). A C library is
+// not guaranteed monotone in the last digit, and the answer is rounded to 15 digits, so each end of the answer is moved outward by ONE unit in its 15th significant digit: that is at least 5 times a double's
+// spacing, so it covers the library's error, a last-digit non-monotonicity and the rounding. An end that is the overflow code is left as it is. Anything that is not a bounded range of numbers inside the domain
+// (an unbounded end, a wrapped range, text, a domain edge crossed) is the universal range: never too narrow.
+static inline lex::number cmath_step(double r,int dir){        // the 15-digit decimal of r, moved dir (+1 or -1) units in the 15th digit
+  char b[48]; std::snprintf(b,sizeof b,"%.14e",r);              // d.dddddddddddddde+XX
+  const char *e=std::strchr(b,'e'); const int ex=std::atoi(e+1);
+  long long d=0; for( const char *c=b; c<e; ++c ){ if( *c>='0' && *c<='9' ){ d=d*10+(*c-'0'); } }
+  if( r<0 ){ d=-d; }
+  d+=dir;
+  return lex::number(std::to_string(d)+"e"+std::to_string(ex-14));
+}
+// the range between two numbers, each end closed or open as the input's end it comes from was (an open end stays open: the answer's end is already strictly outside the true value, by the widening)
+static inline operand_t cmath_bounded(const lex::number &L,bool lower_closed,const lex::number &U,bool upper_closed){
+  return operand_t(lex::scalar(L),lower_closed?qtl::infi:qtl::supre,lex::scalar(U),upper_closed?qtl::supre:qtl::infi);
+}
+// The exact double bounds of a decimal: the largest double at or below it and the smallest at or above it (strtod under the directed rounding modes; the same double, twice, when the decimal IS a double, as 1e20 is).
+// The function is evaluated at these, so the answer bounds the answer at the decimal itself with nothing added for the conversion (DESIGN_NOTES 76b).
+static inline void cmath_bounds(const lex::number &n,double &down,double &up){
+  const std::string t=decimal_text(n); const int was=std::fegetround();
+  std::fesetround(FE_DOWNWARD); down=std::strtod(t.c_str(),nullptr);
+  std::fesetround(FE_UPWARD);   up=std::strtod(t.c_str(),nullptr);
+  std::fesetround(was);
+}
+template<class F,class D> static inline operand_t cmath_range(const operand_t &x,F f,D ok){
+  if( x.is_null() ){ return x; }
+  if( x.is_inf_point() || x.is_universal() || x.unbounded() || x.bipole() ){ return operand_t(); }
+  const lex::number nl=(lex::number)x.l().value(), nu=(lex::number)x.u().value();
+  if( !lex::is_canonical_number(nl) || !lex::is_canonical_number(nu) ){ return operand_t(); }
+  const double lo0=(double)nl, hi0=(double)nu;
+  if( std::isnan(lo0) || std::isnan(hi0) || !ok(lo0) || !ok(hi0) ){ return operand_t(); }
+  // The ends are decimals and the function is evaluated at a double, which can be half a double away: for a large argument or a steep function that is many digits of the answer (TAN(10000000000.1) is wrong
+  // from the 7th digit, EXP(700.1) from the 14th), far more than the unit below. So the lower end is the largest double at or below its decimal and the upper end the smallest at or above (cmath_bounds): the
+  // function is monotone, so the answer there bounds the answer at the decimal, and an end that is a double (1e20) gets nothing added. At the edge of the domain the end falls back to the nearest double.
+  double lo, hi, dummy; cmath_bounds(nl,lo,dummy); cmath_bounds(nu,dummy,hi);
+  if( !ok(lo) ){ lo=lo0; } if( !ok(hi) ){ hi=hi0; }
+  const double a=f(lo), b=f(hi);
+  if( std::isnan(a) || std::isnan(b) ){ return operand_t(); }
+  const double lower=a<b?a:b, upper=a<b?b:a;
+  const lex::number L = std::isinf(lower) ? lex::number(lower) : cmath_step(lower,-1);
+  const lex::number U = std::isinf(upper) ? lex::number(upper) : cmath_step(upper,+1);
+  const bool lc=(int)x.l().ma()<0, uc=(int)x.u().ma()>0;      // closed lower / upper end of the input
+  if( a==b ){ return cmath_bounded(L,true,U,true); }
+  return a<b ? cmath_bounded(L,lc,U,uc) : cmath_bounded(L,uc,U,lc);   // a decreasing function (ACOS) turns the ends over
+}
+
+// TAN over a range: it rises between its poles (at pi/2 + k*pi) and is +-infinity at each. Over the exact double bounds of the decimals (cmath_bounds), the answer is [tan lo, tan hi], each end moved outward one unit
+// in the 15th digit (cmath_step); when a pole lies between the ends that interval has its lower end above its upper end, which IS the range that wraps through the projective infinity (from tan lo up through infinity
+// and on from minus infinity to tan hi). No branch needs to be found: with the ends less than pi apart there is at most one pole between them, tan lo is then above tan hi exactly when there is one, and tan is accurate
+// relative to its value even beside a pole. What is needed is that the ends are less than pi apart by a margin (1e-6): closer to pi than that, tan lo and tan hi differ by less than the widening could hide and the two
+// ends of a wrapped answer could overlap into an ordinary range, so the answer is universal, as it is for a range of pi or more, an unbounded or non-number range. Far from zero it is as narrow as the doubles allow:
+// beyond 2^54 the spacing of doubles is over pi, so any range with two different decimals is universal, and one that is a single double is a point, answered as a point.
+static inline operand_t cmath_range_tan(const operand_t &x){
+  if( x.is_null() ){ return x; }
+  if( x.is_inf_point() || x.is_universal() || x.unbounded() || x.bipole() ){ return operand_t(); }
+  const lex::number nl=(lex::number)x.l().value(), nu=(lex::number)x.u().value();
+  if( !lex::is_canonical_number(nl) || !lex::is_canonical_number(nu) ){ return operand_t(); }
+  double lo, hi, dummy; cmath_bounds(nl,lo,dummy); cmath_bounds(nu,dummy,hi);   // exact double bounds of the decimals (see cmath_range)
+  if( std::isnan(lo) || std::isnan(hi) || std::isinf(lo) || std::isinf(hi) || hi<lo || hi-lo > 3.14159 ){ return operand_t(); }
+  const double a=std::tan(lo), b=std::tan(hi);
+  if( std::isnan(a) || std::isnan(b) ){ return operand_t(); }
+  const lex::number L=cmath_step(a,-1), U=cmath_step(b,+1);
+  return cmath_bounded(L,(int)x.l().ma()<0,U,(int)x.u().ma()>0);
+}
+
+// A POINT argument (DESIGN_NOTES 76c). A computed float is an implied range: the answer is a point only where it is exact (SQRT(4) = 2, EXP(0) = 1, LOG10(1000) = 3), which is checked at 50 digits against the decimal
+// itself (and only when the 15-digit answer has 12 or fewer significant digits: a transcendental value almost never looks that short). Every other answer is the range of what the function can be over the decimal's
+// own double bounds, widened one unit in the 15th digit, closed at both ends. So TAN(x) = 5 is false for nearly every decimal and unknown only where 5 lies in that range, near 1.3734008 + n*pi.
+using cmath_big = boost::multiprecision::number<boost::multiprecision::cpp_dec_float<50>>;
+static inline int cmath_significant_digits(const char *b){   // significant digits of a %.15g text, trailing zeros not counted
+  std::string d; for( const char *c=b; *c && *c!='e'; ++c ){ if( *c>='0' && *c<='9' ){ d+=*c; } }
+  std::size_t f=0; while( f<d.size() && d[f]=='0' ){ ++f; }
+  std::size_t e=d.size(); while( e>f && d[e-1]=='0' ){ --e; }
+  return (int)(e-f);
+}
+// the range over the decimal's double cell of a function that need not be monotone (the cell is one double wide, so the hull of the answers at its two ends and at the nearest double holds the answer over it)
+template<class F,class D> static inline operand_t cmath_hull(const lex::number &n,double a,double r,F f,D ok){
+  double lo, hi, dummy; cmath_bounds(n,lo,dummy); cmath_bounds(n,dummy,hi);
+  double lower=r, upper=r;
+  for( double z : {lo,hi} ){ if( !ok(z) ){ continue; } const double y=f(z); if( std::isnan(y) ){ continue; } lower=std::min(lower,y); upper=std::max(upper,y); }
+  (void)a;
+  const lex::number L = std::isinf(lower) ? lex::number(lower) : cmath_step(lower,-1);
+  const lex::number U = std::isinf(upper) ? lex::number(upper) : cmath_step(upper,+1);
+  return cmath_bounded(L,true,U,true);
+}
+// the answer for a point argument: exact as a point, else as a range (by `inexact`, which is the range answer for a monotone function and the hull for the others)
+template<class F,class D,class M,class R> static inline operand_t cmath_point(const std::vector<operand_t> &v,F f,D ok,M mpf,R inexact){
+  double a; if( !cmath_number(v,0,a) || !ok(a) ){ return operand_t(nullptr); }
+  const double r=f(a); if( std::isnan(r) ){ return operand_t(nullptr); }
+  if( std::isinf(r) ){ return cmath_result(r); }
+  char b[40]; std::snprintf(b,sizeof b,"%.15g",r);
+  if( cmath_significant_digits(b)<=12 ){
+    const cmath_big truth=mpf(cmath_big(decimal_text((lex::number)v[0].l().value()))), shown(b);
+    const cmath_big gap=boost::multiprecision::abs(truth-shown);
+    if( shown==0 ? gap<cmath_big("1e-40") : gap<boost::multiprecision::abs(shown)*cmath_big("1e-40") ){ return cmath_result(r); }
+  }
+  return inexact(a,r);
+}
+
 inline static const std::map<std::string,functab_entry>functab={
        {"ABS",{[](const std::vector<operand_t> &v){
           if( v.size()==0 ){
@@ -602,6 +731,17 @@ inline static const std::map<std::string,functab_entry>functab={
        {"ISNULL",{[](const std::vector<operand_t> &v){
           if( v.size()!=1 ){ return operand_t(); }
           return operand_t(v[0].is_null() ? kleen::T : kleen::F);
+	 }, /*pure=*/true}},
+       // IS_VALID_NUMBER(x): T when x is a valid number: bytes that are a number's encoding (lex::is_canonical_number), the two overflow codes and the computed infinity included; F for anything else, which is text, bytes
+       // that merely sort among the numbers (the byte string 03adfefefcff lies between -1e10 and -1e5 and is not a number), and an unknown (null is not a number, and the function never answers unknown for it, as
+       // ISNULL does not). A range is unknown: it may hold both kinds. Arithmetic on a value that is not a valid number is the range between the numbers it lies between (interval.h, DESIGN_NOTES 77), so a column
+       // that holds both can be split with this: `IS_VALID_NUMBER(col) AND col*2 > 5` reads numbers only, `NOT IS_VALID_NUMBER(col)` the rest. Not range_exact.
+       {"IS_VALID_NUMBER",{[](const std::vector<operand_t> &v){
+          if( v.size()!=1 ){ return operand_t(); }
+          if( v[0].is_null() ){ return operand_t(kleen::F); }
+          if( v[0].is_inf_point() ){ return operand_t(kleen::T); }
+          if( !v[0].is_point() ){ return operand_t(kleen::U); }
+          return operand_t(lex::is_canonical_number((lex::number)v[0].l().value()) ? kleen::T : kleen::F);
 	 }, /*pure=*/true}},
        // STRING_TO_NUMBER(s): the number written in the string s, or unknown when s is not a plain decimal number
        // (optional sign, digits with an optional point, optional exponent; no spaces, no inf, nothing else) or does not
@@ -665,6 +805,39 @@ inline static const std::map<std::string,functab_entry>functab={
           if( std::isnan(r) ){ return operand_t(nullptr); }
           return operand_t(lex::scalar(lex::number(r)));
        }, /*pure=*/true}},
+       // The <cmath> functions (2027-01-01; DESIGN_NOTES 76). Each takes plain numbers, computes in double arithmetic and gives the answer to 15 significant digits, as a decimal (so SQRT(4) is 2 and EXP(0) is 1 and
+       // no stray digits of the binary value appear; 15 digits is also what differs least between C libraries). Unknown when an argument is not a single number or the function has no real value there (SQRT of a negative,
+       // LN of zero or less, ASIN outside -1..1, ...). A result beyond about 1e308 is the overflow code, as for POWER. Angles are in radians. SIN COS TAN COSH (not monotone over the domain), LOG ATAN2 HYPOT PI are not range_exact: a comparison reads the leaves it cannot rule out (as POWER does).
+       // The twelve that are monotone over all their domain (CMATH1M) ARE range_exact: a range gives the range between the answers at its ends, widened one unit in the 15th digit (cmath_range, DESIGN_NOTES 76b).
+       // SQRT CBRT EXP EXPM1 LN LOG10 LOG2 SIN COS TAN ASIN ACOS ATAN SINH COSH TANH (one argument); LOG(base, x) ATAN2(y, x) HYPOT(x, y) (two); PI() (none).
+#define CMATH1(NAME,OK,CALL,MCALL) {#NAME,{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=1 ){ return operand_t(nullptr); } auto f=[](double a){ return (double)(CALL); }; auto ok=[](double a){ return (bool)(OK); }; \
+  return cmath_point(v,f,ok,[](const cmath_big &m){ return cmath_big(MCALL); },[&](double a,double r){ return cmath_hull((lex::number)v[0].l().value(),a,r,f,ok); }); }, /*pure=*/true}},
+// the same, for a function that is monotone over all of its domain (OK): range_exact, by cmath_range above; a point that is not exact is the range over its double bounds
+#define CMATH1M(NAME,OK,CALL,MCALL) {#NAME,{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=1 ){ return operand_t(nullptr); } auto f=[](double a){ return (double)(CALL); }; auto ok=[](double a){ return (bool)(OK); }; \
+  if( !v[0].is_point() ){ return cmath_range(v[0],f,ok); } \
+  return cmath_point(v,f,ok,[](const cmath_big &m){ return cmath_big(MCALL); },[&](double,double){ return cmath_range(v[0],f,ok); }); }, /*pure=*/true, /*range_exact=*/true}},
+       CMATH1M(SQRT, a>=0, std::sqrt(a), boost::multiprecision::sqrt(m))
+       CMATH1M(CBRT, true, std::cbrt(a), (m<0 ? cmath_big(-boost::multiprecision::pow(cmath_big(-m),cmath_big(1)/3)) : cmath_big(boost::multiprecision::pow(m,cmath_big(1)/3))))
+       CMATH1M(EXP, true, std::exp(a), boost::multiprecision::exp(m))
+       CMATH1M(EXPM1, true, std::expm1(a), boost::multiprecision::exp(m)-1)
+       CMATH1M(LN, a>0, std::log(a), boost::multiprecision::log(m))
+       CMATH1M(LOG10, a>0, std::log10(a), boost::multiprecision::log10(m))
+       CMATH1M(LOG2, a>0, std::log2(a), boost::multiprecision::log(m)/boost::multiprecision::log(cmath_big(2)))
+       CMATH1(SIN, true, std::sin(a), boost::multiprecision::sin(m))
+       CMATH1(COS, true, std::cos(a), boost::multiprecision::cos(m))
+       {"TAN",{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=1 ){ return operand_t(nullptr); } if( !v[0].is_point() ){ return cmath_range_tan(v[0]); }
+          return cmath_point(v,[](double a){ return std::tan(a); },[](double){ return true; },[](const cmath_big &m){ return boost::multiprecision::tan(m); },[&](double,double){ return cmath_range_tan(v[0]); }); }, /*pure=*/true, /*range_exact=*/true}},
+       CMATH1M(ASIN, a>=-1 && a<=1, std::asin(a), boost::multiprecision::asin(m))
+       CMATH1M(ACOS, a>=-1 && a<=1, std::acos(a), boost::multiprecision::acos(m))
+       CMATH1M(ATAN, true, std::atan(a), boost::multiprecision::atan(m))
+       CMATH1M(SINH, true, std::sinh(a), boost::multiprecision::sinh(m))
+       CMATH1(COSH, true, std::cosh(a), boost::multiprecision::cosh(m))
+       CMATH1M(TANH, true, std::tanh(a), boost::multiprecision::tanh(m))
+#undef CMATH1
+       {"LOG",{[](const std::vector<operand_t> &v)->operand_t{ double b, x; if( v.size()!=2 || !cmath_number(v,0,b) || !cmath_number(v,1,x) || !(b>0) || b==1 || !(x>0) ){ return operand_t(nullptr); } return cmath_result(std::log(x)/std::log(b)); }, /*pure=*/true}},
+       {"ATAN2",{[](const std::vector<operand_t> &v)->operand_t{ double y, x; if( v.size()!=2 || !cmath_number(v,0,y) || !cmath_number(v,1,x) ){ return operand_t(nullptr); } return cmath_result(std::atan2(y,x)); }, /*pure=*/true}},
+       {"HYPOT",{[](const std::vector<operand_t> &v)->operand_t{ double x, y; if( v.size()!=2 || !cmath_number(v,0,x) || !cmath_number(v,1,y) ){ return operand_t(nullptr); } return cmath_result(std::hypot(x,y)); }, /*pure=*/true}},
+       {"PI",{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=0 ){ return operand_t(nullptr); } return operand_t(lex::scalar(cmath_step(3.14159265358979323846,-1)),qtl::infi,lex::scalar(cmath_step(3.14159265358979323846,+1)),qtl::supre); }, /*pure=*/true}},
        // PACK(a, b, ...): one value holding the components in order. It is a string scalar whose content is lex::vector<lex::scalar>'s
        // own framing (each component's encoding and its terminator), so it sorts like the components compared one after another (a
        // shorter pack first when it is a prefix), equality is equality of the components, and it needs no new value kind. Costs one
@@ -975,6 +1148,11 @@ static inline ps stri_lit(const operation &o, const std::string &s,const Vp &v){
 #if 0
 }
 #endif
+  if( print_portable && o.cachevalue && o.cachevalue->is_point() ){
+    const lex::scalar sv=o.cachevalue->l().value();
+    if( lex::is_canonical_number((lex::number)sv) && (o.written_form==1 || o.print_form==1 || o.written_form==0) && !(o.written_form==2) ){ return ps(decimal_text((lex::number)sv)+"_d",o.precedence()); }
+    return ps(cpp_escape(std::string_view(sv._this._this))+"_s",o.precedence());
+  }
   if( print_natural && o.cachevalue && o.cachevalue->is_point() ){
     const unsigned form=o.written_form ? o.written_form : o.print_form;
     const lex::scalar sv=o.cachevalue->l().value();
@@ -1018,6 +1196,7 @@ static inline ps stri_name(const operation &o, const std::string &s,const Vp &v)
 template<typename Vp=vec<ps>>
 static inline ps stri_column(const operation &o, const std::string &s,const Vp &v){
   //  return ps( s+"."+ *o.identifier,o.precedence());
+  if( print_portable ){ return ps( *o.identifier + "_column",o.precedence()); }
   return ps( *o.identifier + "_" + s,o.precedence());
 }
 template<typename Vp=std::vector<ps>>
@@ -1034,11 +1213,20 @@ static inline ps stri_func(const operation &o,const std::string& s,const Vp &v){
 
 template<typename Vp=std::vector<ps>>
 static inline ps stri_preop(const operation &o,const std::string& s,const Vp &v){
+  if( print_portable ){
+    if( s=="~" ){ return ps("(~("+(std::string)v[0]+"))",0); }                          // ~ binds looser than a comparison in the parser and tighter in C++: the operand and the whole node are parenthesized, so both read it alike
+    // the parser cancels a run of prefix minus signs or NOTs by parity (- -x is x), so an operand that starts with a prefix operator is parenthesized; a prefix minus in front of a number has no space (-4_d)
+    std::string a=par(o.precedence(),v[0]);
+    if( !a.empty() && (a[0]=='-' || a[0]=='~' || a[0]=='!') ){ a="("+a+")"; }
+    if( s=="-" && !a.empty() && std::isdigit((unsigned char)a[0]) ){ return ps("-"+a,o.precedence()); }
+    return ps(s + " " + a,o.precedence());
+  }
   return ps(s + " " +  par(o.precedence(),v[0]),o.precedence());
 }
 template<typename Vp=std::vector<ps>>
 static inline ps stri_lnot(const operation &o,const std::string& s,const Vp &v){
-  return ps("NOT " + par(o.precedence(),v[0]),o.precedence());
+  if( print_portable ){ return ps("(!("+(std::string)v[0]+"))",0); }                                 // see stri_preop: parenthesized for both readers
+  return ps("! " + par(o.precedence(),v[0]),o.precedence());                 // `!` parses to logical_not; the keyword NOT builds complement, so printing NOT here would change the operator on a round trip
 }
 template<typename Vp=std::vector<ps>>
 static inline ps stri_interval(const operation &o,const std::string& s,const Vp &v){
@@ -1053,7 +1241,9 @@ static inline ps stri_left_(const operation &o,const std::string& s,const Vp&v){
   std::string ret;
   std::string s0;
   for( auto x:v){
-    ret += s0+par(o.precedence(),x,true);
+    std::string t=par(o.precedence(),x,true);
+    if( print_portable && s0=="-" && !t.empty() && t[0]=='-' ){ t="("+t+")"; }     // a-(-4_d), not a--4_d: C++ reads -- as a decrement
+    ret += s0+t;
     s0=s;
   }
   return ps(ret,o.precedence());
@@ -1064,10 +1254,12 @@ static inline ps stri_logical(const operation &o,const std::string& s,const Vp&v
 }
 template<typename Vp=std::vector<ps>>
 static inline ps stri_right2(const operation &o,const std::string&s,const Vp &v){
+  if( print_portable ){ return ps("("+par(o.precedence(),v[0],true) +  s +  par(o.precedence(),v[1])+")",0); }   // C++ ^ is looser than a comparison: the node is parenthesized
   return ps(par(o.precedence(),v[0],true) +  s +  par(o.precedence(),v[1]),o.precedence());
 }
 template<typename Vp=std::vector<ps>>
 static inline ps stri_in2(const operation &o,const std::string& s,const Vp &v){
+  if( print_portable ){ return ps(par(o.precedence(),v[0],true) +  s + par(o.precedence(),v[1],true),o.precedence()); }   // a comparison inside a comparison is parenthesized: a==b<c would read back as a chained comparison
   return ps(par(o.precedence(),v[0]) +  s + par(o.precedence(),v[1]),o.precedence());
 }
 template<typename Vp=std::vector<ps>>
@@ -1291,6 +1483,11 @@ class optree:public BASE_T{
    return this->template recurse<struct OP::ps>(&OP::stringify);
   }
  // as stringify(), with literals printed as written (print_natural); the flag is restored when the call ends
+ // as stringify(), in the syntax both the compiler and the parser read (print_portable)
+ std::string stringify_portable()const{
+   struct guard{ bool old; guard():old(print_portable){ print_portable=true; } ~guard(){ print_portable=old; } } g;
+   return stringify();
+ }
  std::string stringify_natural()const{
    struct guard{ bool old; guard():old(print_natural){ print_natural=true; } ~guard(){ print_natural=old; } } g;
    return stringify();
@@ -1680,6 +1877,10 @@ inline constexpr bool is_expr_value_operand =
  qtl::expr operator o(const qtl::expr &l,const qtl::expr &r){	\
    return qtl::expr(qtl::op::p,{l,r}); \
  } \
+ template<class L, typename = std::enable_if_t<is_expr_value_operand<L>>> \
+ qtl::expr operator o(const L &l,const qtl::expr &r){ return operator o(lit_expr(l),r); } \
+ template<class R, typename = std::enable_if_t<is_expr_value_operand<R>>> \
+ qtl::expr operator o(const qtl::expr &l,const R &r){ return operator o(l,lit_expr(r)); } \
  // end define
    X(*,multiplies)
    X(/,divides)
@@ -1730,7 +1931,18 @@ qtl::expr operator O(const qtl::expr &l,const R &r){ return operator O(l,lit_exp
    //  double operator|(const operation<double>&l,operation<double>&r){
    //    return (long)l | (long)r;
    //  }
+   // The prefix operators and ^ on expressions (2027-01-01): what the portable print writes (stringify_portable) must compile as written. `-a` is negate, `~a` complement, `!a` logical_not, `a ^ b` pow. Note C++
+   // gives ^ a LOWER precedence than a comparison and ! and ~ a HIGHER one than the parser's, so the portable print parenthesizes a ^ node and the operand of ~ and ! (DESIGN_NOTES 77).
+   inline qtl::expr operator-(const qtl::expr &a){ return qtl::expr(qtl::op::negate,{a}); }
+   inline qtl::expr operator~(const qtl::expr &a){ return qtl::expr(qtl::op::complement,{a}); }
+   inline qtl::expr operator!(const qtl::expr &a){ return qtl::expr(qtl::op::logical_not,{a}); }
+   inline qtl::expr operator^(const qtl::expr &l,const qtl::expr &r){ return qtl::expr(qtl::op::pow,{l,r}); }
  namespace literals{
+     // a decimal number literal as an expression: the source text is parsed, not converted through a double, so 9.8_d is the decimal 9.8 (lex::number(9.8) is the binary value nearest it). Both `5_d` and `9.8_d` reach this raw operator.
+     expr operator""_d(const char *c){
+       expr e(qtl::op::lit,qtl::interval(lex::scalar(lex::number(std::string(c)))));
+       e.print_form=1; return e;
+     }
      expr operator""_name(const char *c){
        return expr(qtl::op::name,std::string(c));
      }

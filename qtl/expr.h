@@ -184,7 +184,29 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
   })
    ]
  ;
-      static auto const lit_rule=expr_rule_t{} = ((num_rule|quoted_lit_rule)/**/>>-lit("_s")/**/)
+      // "..."_s: a double-quoted C++ string of ENCODED bytes (what stringify() and stringify_portable() print). The suffix is required: a double-quoted word without it is a name, as before. The escapes are C++'s
+      // (\\ \" \n ... octal of up to three digits, \xHH...).
+      static auto const dq_lit_rule=expr_rule_t{}=
+        ( x3::raw[ x3::lexeme[ x3::lit('"') >> *( (x3::lit('\\') >> x3::char_) | (x3::char_ - x3::char_("\"\\")) ) >> x3::lit('"') ] ] >> x3::lit("_s") )[ ([](auto& ctx){
+            std::string raw(_attr(ctx).begin(), _attr(ctx).end()); std::string out;
+            for( std::size_t i = 1; i + 1 < raw.size(); ++i ){
+              if( raw[i] != '\\' ){ out += raw[i]; continue; }
+              const char c = raw[++i];
+              switch( c ){
+              case 'n': out += '\n'; break; case 't': out += '\t'; break; case 'r': out += '\r'; break; case 'a': out += '\a'; break; case 'b': out += '\b'; break;
+              case 'f': out += '\f'; break; case 'v': out += '\v'; break;
+              case 'x':{ unsigned v = 0; while( i + 1 < raw.size() - 1 && std::isxdigit((unsigned char)raw[i + 1]) ){ const char h = raw[++i]; v = v * 16 + (h <= '9' ? h - '0' : (h | 32) - 'a' + 10); } out += (char)v; } break;
+              default:
+                if( c >= '0' && c <= '7' ){ unsigned v = c - '0'; int n = 1; while( n < 3 && i + 1 < raw.size() - 1 && raw[i + 1] >= '0' && raw[i + 1] <= '7' ){ v = v * 8 + (raw[++i] - '0'); ++n; } out += (char)v; }
+                else{ out += c; }
+              }
+            }
+            _val(ctx) = expr(op::lit, interval(lex::scalar(lex::raw(out))));
+        } ) ];
+      // N_column: the column N (the C++ literal qtl::literals::operator""_column, and what stringify_portable() prints)
+      static auto const ucol_rule=expr_rule_t{}=
+        ( x3::lexeme[ +x3::char_("0-9") >> x3::lit("_column") >> !(x3::alnum | x3::char_("_.")) ] )[ ([](auto& ctx){ _val(ctx) = qtl::expr(op::column, std::string(_attr(ctx).begin(), _attr(ctx).end())); } ) ];
+      static auto const lit_rule=expr_rule_t{} = ((dq_lit_rule|num_rule|quoted_lit_rule)/**/>>-(lit("_s")|lit("_d"))/**/)
 #if 0
       [([](auto& ctx){
 	TRACE( std::cerr << "lit_rule "<< "\n"; )
@@ -277,7 +299,7 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
 #if 1
  static auto const atom_rule=
    expr_rule_t{}=
-   (col_rule | lit_rule | id_rule | '(' > expr_rule > ')')
+   (col_rule | ucol_rule | lit_rule | id_rule | '(' > expr_rule > ')')
 #if 0
   [ ([](auto& ctx){
 	 NOTRACE( std::cerr << "atom_rule " << __LINE__ << "\n"; )
@@ -493,9 +515,21 @@ template<char C>
 );
 #endif
 
+ // `a ^ b`: exponentiation (the table's pow row: right associative, tighter than * and /, looser than a prefix minus, so -a^b is (-a)^b). It had no syntax before 2027-01-01; only POW(a,b) (DESIGN_NOTES 77).
+ static auto const pow_rule=expr_rule_t{}=
+   (pre_rule > *( x3::lit('^') > pre_rule ))
+     [ ([](auto& ctx){
+       using boost::fusion::at_c;
+       auto const &rest = at_c<1>(_attr(ctx));
+       if( rest.empty() ){ _val(ctx) = at_c<0>(_attr(ctx)); return; }
+       std::vector<qtl::expr> v; v.push_back(at_c<0>(_attr(ctx))); for( auto const &x : rest ){ v.push_back(x); }
+       qtl::expr e = v.back(); for( std::size_t i = v.size() - 1; i-- > 0; ){ e = qtl::expr(op::pow, {v[i], e}); }      // right associative: a^b^c is a^(b^c)
+       _val(ctx) = e;
+     } ) ];
+
  static auto const product_rule=expr_rule_t{}=
    //   (pre_rule >> *(char_("*/")>> pre_rule))
-      (pre_rule > *(char_("*/")> pre_rule))
+      (pow_rule > *(char_("*/")> pow_rule))
      [ ([](auto& ctx){ 	
      using boost::fusion::at_c;
 	NOTRACE( std::cerr << "product_rule: " << __LINE__ << "\n"; )
@@ -818,6 +852,12 @@ static auto const cmp_rule=expr_rule_t{}=
     ;
 
 #if 1
+ // The prefix of a NOT-level expression (looser than a comparison, as the table says of complement and logical_not): the keyword NOT and `~` both build complement, `!` builds logical_not (a truth negation: on a
+ // true or false operand the two agree; on a non-boolean one complement is the set "everything else" and logical_not is null; DESIGN_NOTES 77). `!=` is a comparison, not a prefix.
+ static auto const not_prefix=x3::rule<struct not_prefix, std::vector<char>>{}=
+   *(  (x3::lexeme[x3::no_case[x3::lit("not")] >> !id_char] >> x3::attr('N'))
+     | (x3::lit('~') >> x3::attr('N'))
+     | (x3::lit('!') >> !x3::lit('=') >> x3::attr('!')) );
  static auto const not_count=x3::rule<struct not_count, int>{}=
    (*lexeme[x3::no_case[x3::string("not")] >> !id_char])[
 	       ([](auto& ctx){
@@ -834,7 +874,7 @@ static auto const cmp_rule=expr_rule_t{}=
   static auto const not_rule=
  expr_rule_t{}=
     (
-     (  not_count  >> cmp_rule  )
+     (  not_prefix  >> cmp_rule  )
   [
    ([](auto& ctx){
      using boost::fusion::at_c;
@@ -860,10 +900,14 @@ static auto const cmp_rule=expr_rule_t{}=
      NOTRACE( std::cerr << "type(at<0>_attr): " << qtl::type_name<decltype(at_c<0>(_attr(ctx)))>() << "\n"; )
      NOTRACE( std::cerr << "type(at<1>_attr): " << qtl::type_name<decltype(at_c<1>(_attr(ctx)))>() << "\n"; )
      NOTRACE( std::cerr << "at<0>_attr= " << at_c<0>(_attr(ctx)) << "\n"; )
-     if( at_c<0>(_attr(ctx))&1 ){
-       _val(ctx)=fold(op::complement,{{at_c<1>(_attr(ctx))}});
-     }else{
-       _val(ctx)=at_c<1>(_attr(ctx));
+     {
+       // the prefix, read from the right: each `!` is logical_not; a run of NOT and `~` is complement, and an even run cancels (NOT NOT a is a, as before 2027-01-01)
+       const std::vector<char> &t = at_c<0>(_attr(ctx)); qtl::expr e = at_c<1>(_attr(ctx));
+       for( std::size_t i = t.size(); i > 0; ){
+         if( t[i - 1] == '!' ){ e = fold(op::logical_not, {{e}}); --i; }
+         else{ std::size_t k = 0; while( i > 0 && t[i - 1] == 'N' ){ ++k; --i; } if( k & 1 ){ e = fold(op::complement, {{e}}); } }
+       }
+       _val(ctx) = e;
      }
    })
   ]
@@ -1216,6 +1260,318 @@ using namespace std::string_literals;
   built.print_form=1;
   if( built.stringify_natural()!="5" || built.stringify()==built.stringify_natural() ){ ++bad; std::cerr << "stringify_natural FAIL: print_form 1 printed " << built.stringify_natural() << "\n"; }
   std::cerr << "stringify_natural: " << n << " statements, " << wrote_back << " printed as written and parsed back to the same tree, " << bad << " wrong\n";
+  if( bad ){ return 1; }
+}
+{ // OP_TABLE against the parser and the printer (DESIGN_NOTES 77): for EVERY row of the operator table that has a symbol the parser reads, `a SYMBOL b` (or SYMBOL a) parses to that operator at the root, the natural
+  // print of it contains the symbol, and the print parses back to the same tree. The table and the parser are written separately (operators.h; CMP_TABLE and the hand-written rules here), so this is what notices when
+  // one is changed without the other. The rows it cannot test this way are listed, with the reason, so that a new kind of row does not slip through unnoticed.
+  struct oprow{ const char *name; int arity; const char *sym; qtl::op o; };
+  std::vector<oprow> rows;
+#define X(n,a,o_,f,pr,c) rows.push_back(oprow{#n, (int)(a), #o_, qtl::op::n});
+  OP_TABLE
+#undef X
+  auto text=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r;
+    bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  int bad=0, checked=0; std::string skipped;
+  for( auto const &rw : rows ){
+    const std::string sym=rw.sym;
+    if( sym.empty() || sym=="col" || sym=="()" || sym.find(' ')!=std::string::npos || rw.arity==0 ){ skipped+=std::string(" ")+rw.name; continue; }   // a leaf, a function call, or the set-builder interval: not an infix or prefix symbol
+    const bool keyword=std::isalpha((unsigned char)sym[0]);
+    std::string in;
+    if( rw.arity==2 ){ in = keyword ? "a "+sym+" 'b'" : "a "+sym+" b"; } else { in = sym+"a"; }
+    auto [ok,r]=text(in); ++checked;
+    if( !ok ){ ++bad; std::cerr << "operator table FAIL: " << rw.name << ": \"" << in << "\" does not parse\n"; continue; }
+    if( r.o!=rw.o ){ ++bad; std::cerr << "operator table FAIL: " << rw.name << ": \"" << in << "\" parses to operator " << (int)r.o << ", the table says " << (int)rw.o << "\n"; continue; }
+    const std::string nat=r.stringify_natural(); auto [ok2,r2]=text(nat);
+    if( nat.find(sym)==std::string::npos ){ ++bad; std::cerr << "operator table FAIL: " << rw.name << ": printed as " << nat << ", without its symbol " << sym << "\n"; }
+    else if( !ok2 || r2.stringify()!=r.stringify() ){ ++bad; std::cerr << "operator table FAIL: " << rw.name << ": printed as " << nat << ", which does not parse back to the same tree\n"; }
+  }
+  // the aliases the parser takes beyond the table's symbol
+  for( auto const &al : std::vector<std::pair<std::string,qtl::op>>{ {"a = b",qtl::op::equal_to}, {"a <> b",qtl::op::not_equal_to}, {"a != b",qtl::op::not_equal_to} } ){
+    auto [ok,r]=text(al.first); ++checked;
+    if( !ok || r.o!=al.second ){ ++bad; std::cerr << "operator table FAIL: alias " << al.first << "\n"; }
+  }
+  std::cerr << "operator table: " << checked << " rows and aliases parse to their operator and print back, " << bad << " wrong; not testable this way:" << skipped << "\n";
+  if( bad ){ return 1; }
+}
+{ // the portable print (DESIGN_NOTES 77): a random expression BUILT in code prints in the syntax both the C++ compiler and this parser read (numbers as 9.8_d, other literals as "..."_s of their encoded bytes, columns as N_column);
+  // parsing that text and printing it again gives the same text; and the literals keep their bytes (9.8_d is the decimal 9.8, not the double). Control: a literal whose bytes were altered in the printed text is caught by the byte check.
+  std::mt19937_64 g(75);
+  auto col=[&](){ return qtl::expr(qtl::op::column,std::to_string(g()%4)); };
+  const std::vector<std::string> numbers{"0","5","-4","9.8","0.1","1e3","123456789012345678","0.000001","3.25","-0.5","100"};
+  const std::vector<std::string> strings{"apple","a\"b","back\\slash","","12","x y","\x01\xff","\x8a","tab\there","q'uote"};
+  std::function<qtl::expr(int)> make=[&](int depth)->qtl::expr{
+    const unsigned k=(unsigned)(g()%(depth<=0?3:9));
+    switch( k ){
+    case 0: return col();
+    case 1: return qtl::expr(qtl::op::lit,qtl::interval(lex::scalar(lex::number(numbers[g()%numbers.size()]))));
+    case 2: return qtl::expr(qtl::op::lit,qtl::interval(lex::scalar(strings[g()%strings.size()])));
+    case 3: { static const qtl::op cmp[]={qtl::op::less,qtl::op::greater,qtl::op::less_equal,qtl::op::greater_equal,qtl::op::equal_to,qtl::op::not_equal_to}; return qtl::expr(cmp[g()%6],{make(depth-1),make(depth-1)}); }
+    case 4: { static const qtl::op ar[]={qtl::op::plus,qtl::op::minus,qtl::op::multiplies,qtl::op::divides,qtl::op::pow}; return qtl::expr(ar[g()%5],{make(depth-1),make(depth-1)}); }
+    case 5: return qtl::expr((g()%2)?qtl::op::logical_and:qtl::op::logical_or,{make(depth-1),make(depth-1)});
+    case 6: return qtl::expr(qtl::op::logical_not,{make(depth-1)});
+    case 7: return qtl::expr(qtl::op::complement,{make(depth-1)});
+    default: return qtl::expr(qtl::op::negate,{make(depth-1)});
+    } };
+  auto parse=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r; bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  int bad=0, n=0;
+  for( int i=0;i<3000;++i ){
+    qtl::expr e=make(3); const std::string t=e.stringify_portable(); ++n;
+    auto [ok,r]=parse(t);
+    if( !ok ){ if( ++bad<=5 ){ std::cerr << "portable print FAIL: does not parse: " << t << "\n"; } continue; }
+    const std::string t2=r.stringify_portable();
+    if( t2!=t ){ if( ++bad<=5 ){ std::cerr << "portable print FAIL: not a fixed point:\n  " << t << "\n  " << t2 << "\n"; } }
+  }
+  // the decimal is the decimal, not the double
+  { auto [ok,r]=parse("a > 9.8_d"); const bool exact = ok && r.stringify_portable()=="a>9.8_d"; if( !exact ){ ++bad; std::cerr << "portable print FAIL: 9.8_d read back as " << (ok ? r.stringify_portable() : std::string("nothing")) << "\n"; } }
+  // the literals' bytes: a string of awkward bytes survives a trip through the text
+  { const std::string raw("a\"\\\x01\x8a\xff\n",7); qtl::expr e(qtl::op::lit,qtl::interval(lex::scalar(lex::raw(raw)))); auto [ok,r]=parse(e.stringify_portable()); const bool same = ok && r.cachevalue && r.cachevalue->is_point() && std::string(std::string_view(r.cachevalue->l().value()._this._this))==raw;
+    if( !same ){ ++bad; std::cerr << "portable print FAIL: bytes changed in " << e.stringify_portable() << "\n"; } }
+  std::cerr << "portable print: " << n << " random expressions built in code parse back and print the same, " << bad << " wrong\n";
+  if( bad ){ return 1; }
+}
+{ // NOT of unknown is unknown (owner, 2027-01-01): both negations, on true, false and unknown, and on a comparison that a range operand leaves undecided. Unknown is null here (an undecided comparison and a kleen U literal both evaluate to it).
+  int bad=0; std::vector<qtl::interval> row{qtl::interval(lex::scalar(lex::number(1.0)),qtl::infi,lex::scalar(lex::number(9.0)),qtl::supre)};   // column 0 is the range [1,9]
+  auto col0=qtl::expr(qtl::op::column,std::string("0")); auto num=[](double v){ return qtl::expr(qtl::op::lit,qtl::interval(v)); };
+  auto ev=[&](const qtl::expr &e){ return e.eval({},qtl::intvec<lex::scalar>(row)); };
+  auto word=[&](const qtl::expr &e){ auto v=ev(e); if( v.is_null() ){ return std::string("unknown"); } const qtl::kleen k=(qtl::kleen)v; return std::string(k==qtl::kleen::T?"true":k==qtl::kleen::F?"false":"unknown"); };
+  struct C{ const char *what; qtl::expr e; const char *want; };
+  const std::vector<C> cs{ {"a true comparison", col0<num(20), "true"}, {"a false comparison", col0>num(20), "false"}, {"a comparison the range leaves undecided", col0<num(5), "unknown"},
+                           {"a kleen U literal", qtl::expr(qtl::op::lit,qtl::interval(qtl::kleen::U)), "unknown"} };
+  for( auto const &c : cs ){
+    if( word(c.e)!=c.want ){ ++bad; std::cerr << "NOT unknown FAIL: " << c.what << " is " << word(c.e) << ", not " << c.want << "\n"; continue; }
+    const std::string want = std::string(c.want)=="true" ? "false" : std::string(c.want)=="false" ? "true" : "unknown";
+    for( auto o : {qtl::op::complement, qtl::op::logical_not} ){ const std::string got=word(qtl::expr(o,{c.e})); if( got!=want ){ ++bad; std::cerr << "NOT unknown FAIL: " << (o==qtl::op::complement?"complement":"logical_not") << " of " << c.what << " is " << got << ", not " << want << "\n"; } }
+  }
+  std::cerr << "NOT of unknown is unknown, of true false and of false true, for complement and logical_not (" << cs.size() << " operands): " << bad << " wrong\n";
+  if( bad ){ return 1; }
+}
+{ // the <cmath> functions (DESIGN_NOTES 76): exact values where the answer is exact, 15 significant digits where it is not, unknown where there is no real value, for a wrong number of arguments, for text, and for a range.
+  std::vector<qtl::interval> row{qtl::interval(lex::scalar(lex::number(1.0)),qtl::infi,lex::scalar(lex::number(9.0)),qtl::supre)};   // column 0 is the range [1,9]
+  auto text=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r; bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  struct T{ const char *in; const char *want; };
+  const std::vector<T> ts{
+    {"SQRT(4)","2"}, {"SQRT(0)","0"}, {"SQRT(2)","a range"}, {"SQRT(-1)","null"}, {"CBRT(27)","3"}, {"CBRT(-8)","-2"},
+    {"EXP(0)","1"}, {"EXP(1)","a range"}, {"EXPM1(0)","0"}, {"EXP(1000)","inf"},
+    {"LN(1)","0"}, {"LN(0)","null"}, {"LN(-1)","null"}, {"LOG10(1000)","3"}, {"LOG10(0)","null"}, {"LOG2(8)","3"}, {"LOG2(-2)","null"}, {"LOG(2,8)","3"}, {"LOG(1,8)","null"}, {"LOG(0,8)","null"}, {"LOG(10,0)","null"},
+    {"SIN(0)","0"}, {"COS(0)","1"}, {"TAN(0)","0"}, {"ASIN(1)","a range"}, {"ASIN(2)","null"}, {"ACOS(1)","0"}, {"ACOS(-1)","a range"}, {"ACOS(-2)","null"},
+    {"ATAN(1)","a range"}, {"ATAN2(1,1)","0.785398163397448"}, {"ATAN2(0,-1)","3.14159265358979"}, {"ATAN2(0,0)","0"},
+    {"SINH(0)","0"}, {"COSH(0)","1"}, {"TANH(0)","0"}, {"HYPOT(3,4)","5"}, {"PI()","a range"},
+    {"SQRT(1,2)","null"}, {"SQRT()","null"}, {"PI(1)","null"}, {"LOG(2)","null"}, {"SQRT('abc')","null"}, {"SQRT(column(0))","a range"}, {"SIN(column(0))","null"}, {"LN(column(0)-5)","a range"}, {"SQRT(SQRT(16))","2"}, {"SQRT(9)+1","4"} };
+  int bad=0;
+  for( auto const &t : ts ){
+    auto [ok,r]=text(t.in); if( !ok ){ ++bad; std::cerr << "cmath FAIL: " << t.in << " does not parse\n"; continue; }
+    std::string got; try{ auto v=r.eval({},qtl::intvec<lex::scalar>(row)); if( v.is_null() ){ got="null"; } else if( !v.is_point() ){ got="a range"; } else{ const lex::number n=(lex::number)v.l().value(); got=lex::is_canonical_number(n) ? qtl::operation<>::decimal_text(n) : std::string("not a number"); } }catch( std::exception &x ){ got=std::string("throws ")+x.what(); }
+    if( got!=t.want ){ ++bad; std::cerr << "cmath FAIL: " << t.in << " is " << got << ", wanted " << t.want << "\n"; }
+  }
+  std::cerr << "cmath functions: " << ts.size() << " cases, " << bad << " wrong\n";
+  if( bad ){ return 1; }
+}
+{ // the monotone <cmath> functions over a RANGE (DESIGN_NOTES 76b). The answer for a range must hold the answer for every value in it: checked against a 50-digit oracle (Boost cpp_dec_float, not the C library the
+  // function uses) at both ends and at interior points, against the evaluator's own point answers, and for tightness (at most 2e-14 of the value wider than the true hull). CONTROL: the hull of the two POINT answers (what
+  // a range answer would be without the widening) must be caught by the same check.
+  using mp=boost::multiprecision::number<boost::multiprecision::cpp_dec_float<50>>;
+  auto text=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r; bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  auto num=[](double d){ return lex::scalar(lex::number(d)); };
+  auto numt=[](const std::string &t){ return lex::scalar(lex::number(t)); };
+  struct F{ const char *name; int dom; bool decreasing; mp(*oracle)(const mp&); };   // dom: 0 all reals (|x| up to 50), 1 x > 0, 2 x >= 0, 3 -1..1
+  using namespace boost::multiprecision;
+  const std::vector<F> fs{
+    {"SQRT",2,false,[](const mp&x){return mp(sqrt(x));}}, {"CBRT",0,false,[](const mp&x){ const mp t=pow(abs(x),mp(1)/3); return x<0?mp(-t):t; }},
+    {"EXP",0,false,[](const mp&x){return mp(exp(x));}}, {"EXPM1",0,false,[](const mp&x){return mp(exp(x)-1);}},
+    {"LN",1,false,[](const mp&x){return mp(log(x));}}, {"LOG10",1,false,[](const mp&x){return mp(log10(x));}}, {"LOG2",1,false,[](const mp&x){return mp(log(x)/log(mp(2)));}},
+    {"ASIN",3,false,[](const mp&x){return mp(asin(x));}}, {"ACOS",3,true,[](const mp&x){return mp(acos(x));}}, {"ATAN",0,false,[](const mp&x){return mp(atan(x));}},
+    {"SINH",0,false,[](const mp&x){return mp(sinh(x));}}, {"TANH",0,false,[](const mp&x){return mp(tanh(x));}},
+    {"TAN",4,false,[](const mp&x){return mp(tan(x));}} };   // TAN: poles inside the range give a range that wraps through infinity, or the universal range where that cannot be placed
+  int oracle_bad=0;
+  { // the oracle itself at the sizes TAN is asked about (values from mpmath at 60 digits)
+    const mp t10=tan(mp("1e10")), t15=tan(mp("1e15")); const bool ok10=abs(t10-mp("-0.55834963781124185"))<mp("1e-15"), ok15=abs(t15-mp("-1.672414782127583"))<mp("1e-14");
+    if( !ok10 || !ok15 ){ oracle_bad=1; std::cerr << "cmath range FAIL: the 50-digit oracle's TAN(1e10) = " << t10 << ", TAN(1e15) = " << t15 << " are wrong\n"; } }
+  std::mt19937_64 rng(20270101);
+  // doubles beyond 1e14 that lie 2e-6 .. 3e-4 (in units of pi) from a pole of TAN: the exact code places them in a branch (it answers), and a long double's pi, off by up to 1e-2 out there, may not. Found by scanning in 60 digits.
+  std::vector<double> near_poles;
+  { using big=boost::multiprecision::number<boost::multiprecision::cpp_dec_float<60>>;
+    const big pi("3.14159265358979323846264338327950288419716939937510582097494459230781640628620899");
+    std::mt19937_64 g(99);
+    for( int tries=0; tries<200000 && near_poles.size()<80; ++tries ){
+      const double x=std::floor(std::pow(10.0,14.0+2.0*std::uniform_real_distribution<double>(0,1)(g))*8)/8;   // an eighth of a unit: a double at that size
+      const big q=(big(x)-pi/2)/pi; const big fr=q-floor(q); const double d=(double)(fr<big("0.5") ? fr : 1-fr);
+      if( d>2e-6 && d<3e-4 ){ near_poles.push_back(x); } } }
+  auto U=[&](double a,double b){ return a+(b-a)*std::uniform_real_distribution<double>(0,1)(rng); };
+  auto draw=[&](int dom)->double{
+    switch( dom ){
+      case 0: { const double m=std::pow(10.0,U(-6,1.7)); return rng()&1 ? m : -m; }
+      case 1: return std::pow(10.0,U(-8,8));
+      case 2: return rng()%20==0 ? 0.0 : std::pow(10.0,U(-8,8));
+      case 4: return U(-10,10);
+      default: { if( rng()%4==0 ){ const double m=1-std::pow(10.0,U(-12,-1)); return rng()&1 ? m : -m; } return U(-1,1); } }
+  };
+  auto as_mp=[](const lex::scalar &v){ return mp(qtl::operation<>::decimal_text((lex::number)v)); };
+  struct Cmp{ std::string text; qtl::expr e; int k; mp t; };
+  std::vector<Cmp> tan_cmps;
+  for( double th : {-5.0,-1.0,0.0,0.5,3.0,100.0} ){ const char *ops[]={">","<",">=","="}; for( int k=0; k<4; ++k ){ const std::string tx=std::string("TAN(column(0)) ")+ops[k]+" "+std::to_string((int)th)+(th==0.5?".5":""); auto [ok,e]=text(tx==std::string("TAN(column(0)) ")+ops[k]+" 0" && th==0.5 ? std::string("TAN(column(0)) ")+ops[k]+" 0.5" : tx); if( ok ){ tan_cmps.push_back({tx,e,k,mp(th)}); } } }
+  unsigned long tan_cmp_wrapped_decided=0, tan_cmp_n=0, tan_cmp_unknown=0, tan_cmp_true=0, tan_cmp_false=0;
+  unsigned long ends_checked=0, ends_tied=0, tan_large_answered=0, tan_large_universal=0; int bad=oracle_bad, trials=0, caught_by_control=0, widest_checked=0, tan_wrapped=0, tan_universal=0, tan_plain=0, tan_control=0, tan_naive_tried=0; double worst_gap=0;
+  for( auto const &f : fs ){
+    const std::string call=std::string(f.name)+"(column(0))";
+    auto [ok,e]=text(call); if( !ok ){ ++bad; std::cerr << "cmath range FAIL: " << call << " does not parse\n"; continue; }
+    for( int t=0; t<400; ++t ){
+      double a=(double)lex::number(draw(f.dom)), b=(double)lex::number(draw(f.dom));
+      if( t%3==0 ){ b=a+std::fabs(a)*1e-13*U(0,1); if( f.dom==3 && std::fabs(b)>1 ){ b=a; } }   // a narrow range: where the last digits decide
+      if( f.dom==4 && t%2==1 ){ b=a+U(-3.1,3.1); }
+      if( f.dom==4 && t<216 ){   // directed: an end at, or within 1e-12..0.5 of, a pole (the double nearest pi/2 is not the pole)
+        const double ds[]={0.0,1e-15,1e-12,1e-9,1e-7,1e-3,0.5,1.0}; const int k=t/72-1, i=t%72; const long double pole=(k+0.5L)*3.14159265358979323846264338327950288L;
+        a=(double)(pole-ds[i%8]); b=(double)(pole+ds[(i/8)%8]); if( i%3==0 ){ a=(double)pole; } }   // TAN: ranges narrower than pi, most of them across a pole
+      if( f.dom==4 && t>=216 && t%2==0 ){   // TAN far from zero: 1e6 .. 1.6e16, where a double is 1e-10 .. 2 apart and the position of the poles needs more than a long double's digits of pi
+        const double base=std::pow(10.0,U(6,16.2)); a=(rng()&1) ? base : -base; b=a+U(0.001,3); }
+      if( f.dom==4 && t>=216 && t<216+2*(int)near_poles.size() && t%2==1 ){ const double x=near_poles[(t-216)/2]; const double w=U(0.3,2.0); if( rng()&1 ){ a=x; b=x+w; }else{ a=x-w; b=x; } }   // an end beside a pole, far out
+      double lo=std::min(a,b), hi=std::max(a,b);
+      // the ends are DECIMALS (DESIGN_NOTES 76b): 17 significant digits (a double's own digits, which the decimal is not exactly) or 9 (a number as a person writes it: most are not doubles). The engine reads a decimal as
+      // the nearest double, so the oracle takes the decimal itself, which the double is only near.
+      char bl[40], bh[40]; const int digs=(t%2) ? 17 : 9; std::snprintf(bl,sizeof bl,"%.*g",digs,lo); std::snprintf(bh,sizeof bh,"%.*g",digs,hi);
+      const std::string lot(bl), hot(bh); const mp lo_m(lot), hi_m(hot);
+      if( !(lo_m<hi_m) ){ continue; }
+      lo=(double)lo_m; hi=(double)hi_m;
+      ++trials;
+      const bool lc=rng()&1, uc=rng()&1;   // each end of the input range closed or open
+      std::vector<qtl::interval> row{qtl::interval(numt(lot),lc?qtl::infi:qtl::supre,numt(hot),uc?qtl::supre:qtl::infi)};
+      const qtl::interval v=e.eval({},qtl::intvec<lex::scalar>(row));
+      if( f.dom==4 && v.is_universal() ){   // allowed only where the range is wide or an end is near a pole (1e-3 of pi)
+        const double pi=3.14159265358979323846; double nearest=1e9; for( double z : {lo,hi} ){ const double q=(z-pi/2)/pi; nearest=std::min(nearest,std::fabs(q-std::round(q))); }
+        ++tan_universal; if( std::fabs(lo)>1e6 ){ ++tan_large_universal; }
+        if( std::fabs(lo)<=1e16 && hi-lo<1.0 && nearest>1e-3 && std::fabs(lo)<=1e6 ){ ++bad; if( bad<6 ){ std::cerr << "cmath range FAIL: TAN over [" << lo << "," << hi << "] is universal though it is narrow and far from a pole\n"; } }
+        continue; }
+      if( v.is_null() || v.is_point() || v.unbounded() ){ ++bad; if( bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over [" << lo << "," << hi << "] is not a bounded range\n"; } continue; }
+      // the answers of the evaluator at the two ends and at 6 interior points, and the 50-digit truth at each
+      std::vector<std::string> xs{lot,hot}; for( int k=1; k<=6; ++k ){ const mp xm=lo_m+(hi_m-lo_m)*k/7; const std::string xt=xm.str(17,std::ios::scientific); const mp xr(xt); if( xr>lo_m && xr<hi_m ){ xs.push_back(xt); } }
+      mp tmin=0, tmax=0; bool first=true; std::vector<std::pair<mp,mp>> pts; std::vector<mp> tvs;   // the evaluator's answers at the sample points: a point or (not exact) a range, as (low, high)
+      for( auto const &x : xs ){
+        const mp tv=f.oracle(mp(x)); tvs.push_back(tv); if( first || tv<tmin ){ tmin=tv; } if( first || tv>tmax ){ tmax=tv; } first=false;
+        std::vector<qtl::interval> pr{qtl::interval(numt(x))}; const qtl::interval pv=e.eval({},qtl::intvec<lex::scalar>(pr));
+        if( pv.is_null() || pv.unbounded() ){ ++bad; std::cerr << "cmath range FAIL: " << call << " at " << x << " is not a number or a bounded range\n"; pts.push_back({mp(0),mp(0)}); continue; }
+        pts.push_back({as_mp(pv.l().value()),as_mp(pv.u().value())});
+      }
+      const bool olc=(int)v.l().ma()<0, ouc=(int)v.u().ma()>0;   // the answer's ends: closed lower / upper
+      auto violations=[&](const mp &L,const mp &Up,bool report){
+        int n=0;
+        auto inside=[&](const mp &z){ const bool a=olc ? z>=L : z>L, b=ouc ? z<=Up : z<Up; return L<=Up ? (a && b) : (a || b); };   // an open end of the answer excludes its value
+        bool all_in=true; for( auto const &z : tvs ){ if( !inside(z) ){ all_in=false; } }
+        if( !all_in ){ ++n; if( report && bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over [" << lo << "," << hi << "]: the answer [" << L << "," << Up << "] misses the true values [" << tmin << "," << tmax << "]\n"; } }
+        for( auto const &pq : pts ){ const mp slack=abs(pq.first)*mp("2e-14"), slack2=abs(pq.second)*mp("2e-14"); const mp pm=pq.first; auto closed=[&](const mp &z){ return L<=Up ? (z>=L && z<=Up) : (z>=L || z<=Up); };   /* the point answer's ends against the CLOSED range: an open end of the answer may end where the point answer does */
+          if( !(closed(pq.first) || closed(pq.first+slack)) || !(closed(pq.second) || closed(pq.second-slack2)) ){ ++n; if( report && bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over [" << lo << "," << hi << "]: a point answer " << pm << " is outside [" << L << "," << Up << "]\n"; } break; } }
+        return n; };
+      const mp L=as_mp(v.l().value()), Up=as_mp(v.u().value());
+      if( violations(L,Up,true) ){ ++bad; continue; }
+      { const bool want_l = f.decreasing ? uc : lc, want_u = f.decreasing ? lc : uc;   // an open end stays open, a closed end closed (ACOS turns the ends over)
+        if( olc!=want_l || ouc!=want_u ){ if( pts[0]==pts[1] && olc && ouc ){ ++ends_tied; } else{ ++bad; if( bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over " << (lc?"[":"(") << lo << "," << hi << (uc?"]":")") << ": the answer's ends are " << (olc?"closed":"open") << "/" << (ouc?"closed":"open") << "\n"; } } }   // closed both is the safe answer when the ends cannot be told apart
+        else{ ++ends_checked; if( false || ouc!=want_u ){ ++bad; if( bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over " << (lc?"[":"(") << lo << "," << hi << (uc?"]":")") << ": the answer's ends are " << (olc?"closed":"open") << "/" << (ouc?"closed":"open") << "\n"; } } } }
+      if( f.dom==4 ){   // a comparison of TAN over this range: T only if every true value satisfies it, F only if none does (unknown is always allowed)
+        for( auto const &c : tan_cmps ){
+          const qtl::interval r=c.e.eval({},qtl::intvec<lex::scalar>(row)); const qtl::kleen kv = r.is_null() ? qtl::kleen::U : (qtl::kleen)r; const bool unk = kv==qtl::kleen::U;
+          ++tan_cmp_n; if( unk ){ ++tan_cmp_unknown; continue; }
+          const bool verdict = kv==qtl::kleen::T; bool any=false, all=true;
+          for( auto const &z : tvs ){ const bool sat = c.k==0 ? z>c.t : c.k==1 ? z<c.t : c.k==2 ? z>=c.t : z==c.t; any=any||sat; all=all&&sat; }
+          if( (verdict && !all) || (!verdict && any) ){ ++bad; if( bad<6 ){ std::cerr << "cmath range FAIL: " << c.text << " over [" << lo << "," << hi << "] is " << (verdict?"true":"false") << " but values " << (verdict?"fail":"satisfy") << " it\n"; } }
+          else{ ++(verdict ? tan_cmp_true : tan_cmp_false); if( L>Up ){ ++tan_cmp_wrapped_decided; } }
+        }
+      }
+      if( f.dom==4 && std::fabs(lo)>1e6 ){ ++tan_large_answered; }
+      if( L>Up ){   // wrapped through infinity (TAN only): it must really hold a pole, and the unwrapped hull of the two ends is the control (it must miss values)
+        if( f.dom!=4 ){ ++bad; std::cerr << "cmath range FAIL: " << call << " gave a wrapped range\n"; continue; }
+        ++tan_wrapped; const mp pa=(pts[0].first+pts[0].second)/2, pb=(pts[1].first+pts[1].second)/2; ++tan_naive_tried; if( violations(pa<pb?pa:pb, pa<pb?pb:pa, false) ){ ++tan_control; }
+        continue; }
+      if( f.dom==4 ){ ++tan_plain; }
+      // tightness: the answer is no wider than the true answer at the ends stepped TWO doubles outward (it steps one, for the decimal's distance from its double), plus 2e-14 of the value (2e-14 absolute at zero)
+      auto indom=[&](double x){ return f.dom==1 ? x>0 : f.dom==2 ? x>=0 : f.dom==3 ? std::fabs(x)<=1 : true; };
+      auto dir=[&](const std::string &tx,int mode){ const int was=std::fegetround(); std::fesetround(mode); const double d=std::strtod(tx.c_str(),nullptr); std::fesetround(was); return d; };   // the double at or below / above the decimal
+      double dl=dir(lot,FE_DOWNWARD), dh=dir(hot,FE_UPWARD); if( !indom(dl) ){ dl=lo; } if( !indom(dh) ){ dh=hi; }
+      const mp o1=f.oracle(mp(dl)), o2=f.oracle(mp(dh));
+      const mp hmin=o1<o2?o1:o2, hmax=o1<o2?o2:o1;
+      const double gl=(double)(hmin-L), gu=(double)(Up-hmax); const double sl=(double)abs(hmin), su=(double)abs(hmax);
+      const double rl= sl==0 ? gl/2e-14 : gl/(2e-14*sl), ru= su==0 ? gu/2e-14 : gu/(2e-14*su);
+      worst_gap=std::max(worst_gap,std::max(rl,ru)); ++widest_checked;
+      if( rl>1 || ru>1 ){ ++bad; if( bad<6 ){ std::cerr << "cmath range FAIL: " << call << " over [" << lo << "," << hi << "] is looser than the answer at the double bounds of its ends plus 2e-14: gaps " << gl << ", " << gu << "\n"; } }
+      // control: the hull of the two point answers, without the widening
+      const mp pa=(pts[0].first+pts[0].second)/2, pb=(pts[1].first+pts[1].second)/2; if( violations(pa<pb?pa:pb, pa<pb?pb:pa, false) ){ ++caught_by_control; }
+    }
+  }
+  { // tan over (pi/4, 3pi/4), open: the answer is the range that wraps through infinity, 1 < x :: x < -1, to 2e-14, with both ends open
+    const long double pi=3.14159265358979323846264338327950288L; std::vector<qtl::interval> row{qtl::interval(num((double)(pi/4)),qtl::supre,num((double)(3*pi/4)),qtl::infi)};
+    auto [ok,e]=text("TAN(column(0))"); const qtl::interval v=e.eval({},qtl::intvec<lex::scalar>(row));
+    const double Lv=(double)as_mp(v.l().value()), Uv=(double)as_mp(v.u().value());
+    const bool good = ok && v.bipole() && (int)v.l().ma()>0 && (int)v.u().ma()<0 && std::fabs(Lv-1)<=2e-14 && std::fabs(Uv+1)<=2e-14;
+    if( !good ){ ++bad; std::cerr << "cmath range FAIL: TAN over (pi/4,3pi/4) should be 1<x::x<-1 (open ends, wrapped), got " << v << "\n"; } }
+  if( tan_large_answered==0 ){ ++bad; std::cerr << "cmath range FAIL: no TAN range beyond 1e6 got a real answer (" << tan_large_universal << " universal)\n"; }
+  if( tan_wrapped==0 || tan_plain==0 || tan_universal==0 || tan_control==0 ){ ++bad; std::cerr << "cmath range FAIL: TAN cases not all reached (wrapped " << tan_wrapped << ", plain " << tan_plain << ", universal " << tan_universal << ", control caught " << tan_control << ")\n"; }
+  if( caught_by_control==0 ){ ++bad; std::cerr << "cmath range FAIL: the control (the hull of the two point answers, unwidened) was never caught; the check is too weak\n"; }
+  std::cerr << "cmath over ranges: 12 monotone functions and TAN, " << trials << " random ranges (a third of them narrow, ends at 1e-13 of the value), each checked against a 50-digit oracle at 8 points and against the evaluator's point answers, " << bad << " wrong (each end of the input open or closed at random; " << ends_checked << " answers' ends checked to follow them, " << ends_tied << " more whose two ends gave the same 15 digits and so are closed; TAN over the open (pi/4, 3pi/4) is the wrapped 1<x::x<-1 to 2e-14); of the TAN ranges " << tan_plain << " inside one branch, " << tan_wrapped << " wrapped through infinity (the unwrapped hull of their ends missed true values in " << tan_control << "), " << tan_universal << " universal (beyond 1e6: " << tan_large_answered << " answered, " << tan_large_universal << " universal); " << tan_cmp_n << " comparisons of TAN over its ranges (thresholds -5 to 100, four operators): " << tan_cmp_true << " decided true, " << tan_cmp_false << " decided false, " << tan_cmp_unknown << " unknown (" << tan_cmp_wrapped_decided << " of the decided ones over a wrapped answer); widest gap " << worst_gap << " of the allowed 2e-14; the unwidened hull was caught in " << caught_by_control << " of " << widest_checked << "\n";
+  if( bad ){ return 1; }
+}
+{ // A computed float is an implied range (DESIGN_NOTES 76c): the answer for a POINT argument is a point only where it is exact, else the range over the decimal's double bounds. Checked against the 50-digit oracle on
+  // the decimal itself: containment (a point must be exact, equal to the truth to 1e-30), tightness, and what it is FOR: TAN(x) = 5 is false for nearly every decimal x and unknown only near atan(5) + n pi, never true.
+  using mp=boost::multiprecision::number<boost::multiprecision::cpp_dec_float<50>>;
+  auto text=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r; bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  auto verdict=[&](const std::string &in){ auto [ok,e]=text(in); if( !ok ){ return std::string("PARSE"); } const qtl::interval v=e.eval({},qtl::intvec<lex::scalar>(std::vector<qtl::interval>{})); if( v.is_null() ){ return std::string("U"); } const qtl::kleen k=(qtl::kleen)v; return std::string(k==qtl::kleen::T?"T":k==qtl::kleen::F?"F":"U"); };
+  int bad=0;
+  struct F{ const char *name; int dom; mp(*oracle)(const mp&); };   // dom 0 all reals to 30, 1 x > 0, 3 -1..1
+  using namespace boost::multiprecision;
+  const std::vector<F> fs{ {"SQRT",1,[](const mp&x){return mp(sqrt(x));}}, {"EXP",0,[](const mp&x){return mp(exp(x));}}, {"LN",1,[](const mp&x){return mp(log(x));}}, {"ATAN",0,[](const mp&x){return mp(atan(x));}},
+    {"ASIN",3,[](const mp&x){return mp(asin(x));}}, {"SIN",0,[](const mp&x){return mp(sin(x));}}, {"COS",0,[](const mp&x){return mp(cos(x));}}, {"COSH",0,[](const mp&x){return mp(cosh(x));}}, {"TANH",0,[](const mp&x){return mp(tanh(x));}}, {"TAN",0,[](const mp&x){return mp(tan(x));}} };
+  std::mt19937_64 rng(5);
+  auto U=[&](double a,double b){ return a+(b-a)*std::uniform_real_distribution<double>(0,1)(rng); };
+  int n=0, points=0, ranges=0;
+  for( auto const &f : fs ){
+    auto [ok,e]=text(std::string(f.name)+"(column(0))"); if( !ok ){ ++bad; continue; }
+    for( int t=0; t<300; ++t ){
+      const double d= f.dom==1 ? std::pow(10.0,U(-6,6)) : f.dom==3 ? U(-1,1) : U(-30,30);
+      char b[40]; std::snprintf(b,sizeof b,"%.*g",(t%2)?17:9,d); const std::string xt(b); const mp xm(xt);
+      if( (f.dom==1 && !(xm>0)) || (f.dom==3 && abs(xm)>1) ){ continue; }
+      ++n;
+      const qtl::interval v=e.eval({},qtl::intvec<lex::scalar>(std::vector<qtl::interval>{qtl::interval(lex::scalar(lex::number(xt)))}));
+      const mp truth=f.oracle(xm);
+      auto as_mp=[](const lex::scalar &z){ return mp(qtl::operation<>::decimal_text((lex::number)z)); };
+      if( v.is_null() ){ ++bad; std::cerr << "cmath point FAIL: " << f.name << "(" << xt << ") is null\n"; continue; }
+      if( v.is_point() ){ ++points; const mp pv=as_mp(v.l().value()); if( abs(pv-truth) > abs(truth)*mp("1e-30") + mp("1e-30") ){ ++bad; if( bad<6 ){ std::cerr << "cmath point FAIL: " << f.name << "(" << xt << ") is the point " << pv << " but the truth is " << truth << "\n"; } } continue; }
+      ++ranges; const mp L=as_mp(v.l().value()), Up=as_mp(v.u().value());
+      const bool inside = L<=Up ? (truth>=L && truth<=Up) : (truth>=L || truth<=Up);
+      if( !inside ){ ++bad; if( bad<6 ){ std::cerr << "cmath point FAIL: " << f.name << "(" << xt << ") is the range [" << L << "," << Up << "], which misses the truth " << truth << "\n"; } continue; }
+      if( L<=Up && (double)(Up-L) > 1e-13*(double)abs(truth)+1e-13 && f.dom!=99 ){ // tightness: a few 1e-14 of the value, more only where the function is steep at this double (a large argument to SIN)
+        const double slope=std::max({1.0,std::fabs((double)(f.oracle(xm*(1+mp("1e-9")))-truth)/ (1e-9*std::max(1e-300,std::fabs(d))))}); if( (double)(Up-L) > 1e-13*(double)abs(truth)+1e-13+4.5e-16*std::fabs(d)*slope ){ ++bad; if( bad<6 ){ std::cerr << "cmath point FAIL: " << f.name << "(" << xt << ") is looser than a double's worth: width " << (double)(Up-L) << "\n"; } } }
+    }
+  }
+  // what it is for
+  int t_false=0, t_unknown=0, t_true=0, tries=0;
+  for( int i=0; i<2000; ++i ){ char b[40]; std::snprintf(b,sizeof b,"%.17g",U(-40,40)); ++tries; const std::string v=verdict(std::string("TAN(")+b+") = 5"); if( v=="F" ){ ++t_false; }else if( v=="U" ){ ++t_unknown; }else if( v=="T" ){ ++t_true; }else{ ++bad; } }
+  int sol_unknown=0, sol_other=0;
+  { const mp a5=atan(mp(5)), pi=mp("3.14159265358979323846264338327950288419716939937510582097494459230781640628620899");
+    for( int k=-6; k<=6; ++k ){ const mp x=a5+k*pi; const std::string xt=x.str(17,std::ios::scientific); const std::string vd=verdict("TAN("+xt+") = 5"); if( vd=="U" ){ ++sol_unknown; }else{ ++sol_other; ++bad; std::cerr << "cmath point FAIL: TAN(" << xt << ") = 5 is " << vd << ", near atan(5) + " << k << " pi it must be unknown\n"; } } }
+  if( t_true || t_unknown ){ ++bad; std::cerr << "cmath point FAIL: TAN(x) = 5 for random decimals: " << t_true << " true and " << t_unknown << " unknown of " << tries << " (must be false)\n"; }
+  const std::vector<std::pair<const char*,const char*>> sem{ {"SQRT(4) = 2","T"}, {"SQRT(2) = 1.4142135623731","U"}, {"SQRT(2)*SQRT(2) = 2","U"}, {"SQRT(2)*SQRT(2) > 1.9","T"}, {"SQRT(2)*SQRT(2) < 1.9","F"},
+    {"EXP(LN(5)) = 5","U"}, {"EXP(LN(5)) > 4","T"}, {"EXP(LN(5)) < 4","F"}, {"SQRT(SQRT(16)) = 2","T"}, {"LOG10(1000) = 3","T"}, {"TAN(0) = 0","T"}, {"COS(0) = 1","T"}, {"PI() > 3.14","T"}, {"PI() = 3.14159265358979","U"},
+    {"SIN(1) > 0.84","T"}, {"SIN(1) < 0.84","F"}, {"SIN(1) = 0.841470984807897","U"}, {"SIN(1) = 0.84147098480789","F"} };
+  for( auto const &c : sem ){ const std::string got=verdict(c.first); if( got!=c.second ){ ++bad; std::cerr << "cmath point FAIL: " << c.first << " is " << got << ", wanted " << c.second << "\n"; } }
+  std::cerr << "cmath points as ranges: " << n << " decimals over " << fs.size() << " functions, " << points << " exact points (equal to the 50-digit truth to 1e-30) and " << ranges << " ranges holding the truth, " << bad << " wrong; TAN(x) = 5 over " << tries << " random decimals: " << t_false << " false, " << t_unknown << " unknown, " << t_true << " true; at atan(5) + n pi for n = -6..6: " << sol_unknown << " unknown, " << sol_other << " other; " << sem.size() << " hand-checked verdicts\n";
+  if( bad ){ return 1; }
+}
+{ // IS_VALID_NUMBER (DESIGN_NOTES 77): T for a valid number (the overflow codes and the infinity too), F for text, for bytes that only sort among the numbers, and for an unknown; a range is unknown
+  auto text=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r; bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  auto verdict=[](const qtl::expr &e,const std::vector<qtl::interval> &row){ const qtl::interval v=e.eval({},qtl::intvec<lex::scalar>(row)); if( v.is_null() ){ return std::string("U"); } const qtl::kleen k=(qtl::kleen)v; return std::string(k==qtl::kleen::T?"T":k==qtl::kleen::F?"F":"U"); };
+  int bad=0, n=0;
+  struct T{ const char *in; const char *want; };
+  const std::vector<T> ts{ {"IS_VALID_NUMBER(5)","T"}, {"IS_VALID_NUMBER(-3.5)","T"}, {"IS_VALID_NUMBER(1e300)","T"}, {"IS_VALID_NUMBER(0)","T"}, {"IS_VALID_NUMBER('abc')","F"}, {"IS_VALID_NUMBER('hello world')","F"},
+                           {"IS_VALID_NUMBER(1/0)","T"}, {"IS_VALID_NUMBER(column(5))","F"}, {"NOT IS_VALID_NUMBER('abc')","T"}, {"NOT IS_VALID_NUMBER(5)","F"},
+                           {"IS_VALID_NUMBER(5) AND 5 > 3","T"}, {"IS_VALID_NUMBER('abc') OR 5 > 3","T"} };
+  for( auto const &t : ts ){ auto [ok,e]=text(t.in); ++n; if( !ok ){ ++bad; std::cerr << "IS_VALID_NUMBER FAIL: " << t.in << " does not parse\n"; continue; }
+    const std::string got=verdict(e,{qtl::interval(1.0)}); if( got!=t.want ){ ++bad; std::cerr << "IS_VALID_NUMBER FAIL: " << t.in << " is " << got << ", wanted " << t.want << "\n"; } }
+  for( const char *arity : {"(5,6)","()"} ){ ++n; auto [ok1,e1]=text(std::string("IS_VALID_NUMBER")+arity); auto [ok2,e2]=text(std::string("ISNULL")+arity);   // a wrong number of arguments answers as ISNULL does (the universal range)
+    if( !ok1 || !ok2 || verdict(e1,{qtl::interval(1.0)})!=verdict(e2,{qtl::interval(1.0)}) ){ ++bad; std::cerr << "IS_VALID_NUMBER FAIL: arity " << arity << " differs from ISNULL's\n"; } }
+  { auto [ok,e]=text("IS_VALID_NUMBER(column(0))"); ++n;   // a column that holds a range is unknown: it may hold numbers and strings
+    const std::string got=verdict(e,{qtl::interval(lex::scalar(lex::number(1.0)),qtl::infi,lex::scalar(lex::number(9.0)),qtl::supre)}); if( !ok || got!="U" ){ ++bad; std::cerr << "IS_VALID_NUMBER FAIL: over a range is " << got << ", wanted U\n"; } }
+  { auto [ok,e]=text("IS_VALID_NUMBER(column(0))");   // bytes: a valid number, the overflow codes, and junk that sorts among the numbers without being one
+    const std::vector<std::pair<std::string,const char*>> bytes{ {std::string("\x90"),"T"}, {std::string("\xff\xff",2),"T"}, {std::string("\x01\x01",2),"T"}, {std::string("\x80"),"T"}, {std::string("\x03\xad\xfe\xfe\xfc\xff",6),"F"}, {std::string("a"),"F"},
+                                                                  {std::string("\xfe\xfe",2),"F"}, {std::string("\x81"),"F"}, {std::string("\x91\x90",2),"T"} };
+    for( auto const &b : bytes ){ ++n; const std::string got=verdict(e,{qtl::interval(lex::scalar(lex::raw(b.first)))}); if( !ok || got!=b.second ){ ++bad; std::cerr << "IS_VALID_NUMBER FAIL: on bytes of length " << b.first.size() << " first " << (int)(unsigned char)b.first[0] << " is " << got << ", wanted " << b.second << "\n"; } } }
+  std::cerr << "IS_VALID_NUMBER: " << n << " cases (numbers, infinity, text, the overflow codes, bytes that sort among numbers, a missing column, a range, wrong argument counts, negation and connectives), " << bad << " wrong\n";
   if( bad ){ return 1; }
 }
 { // evaluation: negation, null, number text (spec sections 4, 5.4, 5.6)

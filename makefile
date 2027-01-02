@@ -53,7 +53,9 @@ tests: out.test.log string.test.log container.test.log number.test.log interval.
 # deleting one causes it to be rebuilt; a manifest entry with no matching
 # rule makes `make check` fail loudly at prerequisite-resolution time
 # ("No rule to make target ..."), before any recipe runs.
-CHECK_NAMES := $(shell cut -d' ' -f1 tests-manifest)
+MANIFEST ?= tests-manifest
+CHECK_JOBS ?= 6
+CHECK_NAMES := $(shell cut -d' ' -f1 $(MANIFEST))
 
 # check (owner's decision, 2027-01-01; TEST_SUITE_DESIGN.md 8.5 and 9): the INCREMENTAL gate. tools/gates/plan.py picks the units a change needs (every unit that executed a line the change touches, the
 # floor, and every unit that has no coverage data; with no coverage baseline, or a change it cannot place, all of them), and tools/gates/run.py builds each with clang++ AND g++ (when g++-13 is installed) and
@@ -65,22 +67,29 @@ check:
 	@for n in $(GATE_CORPUS_NAMES); do [ -e $(FDIR)/$$n.in/aa ] || $(MAKE) $(FDIR)/$$n.in/aa || exit 1; done
 	CXX="$(CXX)" python3 tools/gates/run.py
 
-check-all: $(addsuffix .test.out,$(CHECK_NAMES))
-	@fail=0; \
+# check-all = check-units + check-corpora (owner, 2027-01-02: the complete run had grown to over half an hour, sql alone about 5 minutes of CPU, and ran one unit at a time). Each part now runs its units
+# CHECK_JOBS at a time (default 6 of this machine's 12 cores; CHECK_JOBS=1 is the old one-at-a-time run). The results print in the manifest's order whatever order the units finish in.
+# check-units: every unit of the manifest on empty input, its exit code against the manifest's (each job prints one "name code" line, collected in a shell variable: no temporary files).
+# check-corpora: the stdin-driven units replayed on their fuzz corpora (the `tests` target, %.test.log).
+check-units: $(addsuffix .test.out,$(CHECK_NAMES))
+	@res=$$(grep -v '^[[:space:]]*$$' $(MANIFEST) | xargs -P $(CHECK_JOBS) -L1 sh -c './$$0.test.out < /dev/null > /dev/null 2>&1; echo "$$0 $$?"'); \
+	fail=0; \
 	while read -r name code; do \
 	  [ -z "$$name" ] && continue; \
-	  bin="$$name.test.out"; \
-	  ./$$bin < /dev/null > /dev/null 2>&1; \
-	  actual=$$?; \
+	  actual=$$(printf '%s\n' "$$res" | awk -v n="$$name" '$$1==n{print $$2}'); \
 	  if [ "$$actual" != "$$code" ]; then \
 	    echo "check: FAIL $$name expected exit $$code got $$actual" >&2; \
 	    fail=1; \
 	  else \
 	    echo "check: OK $$name (exit $$code)"; \
 	  fi; \
-	done < tests-manifest; \
+	done < $(MANIFEST); \
 	if [ $$fail -ne 0 ]; then echo "check: FAILED"; exit 1; fi
-	$(MAKE) $(addprefix -o ,$(addsuffix .test.out,$(CHECK_NAMES))) tests
+
+check-corpora: $(addsuffix .test.out,$(CHECK_NAMES))
+	$(MAKE) -j$(CHECK_JOBS) $(addprefix -o ,$(addsuffix .test.out,$(CHECK_NAMES))) tests
+
+check-all: check-units check-corpora
 	@echo "check: PASSED"
 
 %.test.log: %.test.out $(FDIR)/%.in/aa
@@ -219,4 +228,4 @@ harden: build/store_hard build/soak_hard
 
 -include $(wildcard *.d)
 
-.PHONY: all tests check check-all clean cleanlog info help soak harden
+.PHONY: all tests check check-all check-units check-corpora clean cleanlog info help soak harden
