@@ -1218,6 +1218,27 @@ using namespace std::string_literals;
   std::cerr << "stringify_natural: " << n << " statements, " << wrote_back << " printed as written and parsed back to the same tree, " << bad << " wrong\n";
   if( bad ){ return 1; }
 }
+{ // the <cmath> functions (DESIGN_NOTES 76): exact values where the answer is exact, 15 significant digits where it is not, unknown where there is no real value, for a wrong number of arguments, for text, and for a range.
+  std::vector<qtl::interval> row{qtl::interval(lex::scalar(lex::number(1.0)),qtl::infi,lex::scalar(lex::number(9.0)),qtl::supre)};   // column 0 is the range [1,9]
+  auto text=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r; bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  struct T{ const char *in; const char *want; };
+  const std::vector<T> ts{
+    {"SQRT(4)","2"}, {"SQRT(0)","0"}, {"SQRT(2)","1.4142135623731"}, {"SQRT(-1)","null"}, {"CBRT(27)","3"}, {"CBRT(-8)","-2"},
+    {"EXP(0)","1"}, {"EXP(1)","2.71828182845905"}, {"EXPM1(0)","0"}, {"EXP(1000)","inf"},
+    {"LN(1)","0"}, {"LN(0)","null"}, {"LN(-1)","null"}, {"LOG10(1000)","3"}, {"LOG10(0)","null"}, {"LOG2(8)","3"}, {"LOG2(-2)","null"}, {"LOG(2,8)","3"}, {"LOG(1,8)","null"}, {"LOG(0,8)","null"}, {"LOG(10,0)","null"},
+    {"SIN(0)","0"}, {"COS(0)","1"}, {"TAN(0)","0"}, {"ASIN(1)","1.5707963267949"}, {"ASIN(2)","null"}, {"ACOS(1)","0"}, {"ACOS(-1)","3.14159265358979"}, {"ACOS(-2)","null"},
+    {"ATAN(1)","0.785398163397448"}, {"ATAN2(1,1)","0.785398163397448"}, {"ATAN2(0,-1)","3.14159265358979"}, {"ATAN2(0,0)","0"},
+    {"SINH(0)","0"}, {"COSH(0)","1"}, {"TANH(0)","0"}, {"HYPOT(3,4)","5"}, {"PI()","3.14159265358979"},
+    {"SQRT(1,2)","null"}, {"SQRT()","null"}, {"PI(1)","null"}, {"LOG(2)","null"}, {"SQRT('abc')","null"}, {"SQRT(column(0))","null"}, {"SQRT(SQRT(16))","2"}, {"SQRT(9)+1","4"} };
+  int bad=0;
+  for( auto const &t : ts ){
+    auto [ok,r]=text(t.in); if( !ok ){ ++bad; std::cerr << "cmath FAIL: " << t.in << " does not parse\n"; continue; }
+    std::string got; try{ auto v=r.eval({},qtl::intvec<lex::scalar>(row)); if( v.is_null() ){ got="null"; } else if( !v.is_point() ){ got="a range"; } else{ const lex::number n=(lex::number)v.l().value(); got=lex::is_canonical_number(n) ? qtl::operation<>::decimal_text(n) : std::string("not a number"); } }catch( std::exception &x ){ got=std::string("throws ")+x.what(); }
+    if( got!=t.want ){ ++bad; std::cerr << "cmath FAIL: " << t.in << " is " << got << ", wanted " << t.want << "\n"; }
+  }
+  std::cerr << "cmath functions: " << ts.size() << " cases, " << bad << " wrong\n";
+  if( bad ){ return 1; }
+}
 { // evaluation: negation, null, number text (spec sections 4, 5.4, 5.6)
   auto col=[](const char *i){ return qtl::expr(qtl::op::column,std::string(i)); };
   std::vector<qtl::interval> row{qtl::interval(5.0)}; // column 1 is absent

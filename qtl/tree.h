@@ -575,6 +575,20 @@ static inline std::string decimal_text(const lex::number &x){
   return sign+d.m.substr(0,1)+(digits>1?"."+d.m.substr(1):"")+"e"+std::to_string(d.e);
 }
 
+// for the <cmath> functions below: argument i as a double (false when it is not a single canonical number), and a double result as a number with 15 significant digits (unknown for NaN)
+static inline bool cmath_number(const std::vector<operand_t> &v,std::size_t i,double &out){
+  if( i>=v.size() || !v[i].is_point() ){ return false; }
+  const lex::number n=(lex::number)v[i].l().value();
+  if( !lex::is_canonical_number(n) ){ return false; }
+  out=(double)n; return !std::isnan(out);
+}
+static inline operand_t cmath_result(double r){
+  if( std::isnan(r) ){ return operand_t(nullptr); }
+  if( std::isinf(r) ){ return operand_t(lex::scalar(lex::number(r))); }
+  char b[40]; std::snprintf(b,sizeof b,"%.15g",r);
+  return operand_t(lex::scalar(lex::number(std::string(b))));
+}
+
 inline static const std::map<std::string,functab_entry>functab={
        {"ABS",{[](const std::vector<operand_t> &v){
           if( v.size()==0 ){
@@ -665,6 +679,33 @@ inline static const std::map<std::string,functab_entry>functab={
           if( std::isnan(r) ){ return operand_t(nullptr); }
           return operand_t(lex::scalar(lex::number(r)));
        }, /*pure=*/true}},
+       // The <cmath> functions (2027-01-01; DESIGN_NOTES 76). Each takes plain numbers, computes in double arithmetic and gives the answer to 15 significant digits, as a decimal (so SQRT(4) is 2 and EXP(0) is 1 and
+       // no stray digits of the binary value appear; 15 digits is also what differs least between C libraries). Unknown when an argument is not a single number or the function has no real value there (SQRT of a negative,
+       // LN of zero or less, ASIN outside -1..1, ...). A result beyond about 1e308 is the overflow code, as for POWER. Angles are in radians. Not range_exact: a C library's function is not guaranteed monotone to the last
+       // digit, and a leaf skipped wrongly is a wrong answer, so a comparison of one of these reads the leaves it cannot rule out (as POWER does).
+       // SQRT CBRT EXP EXPM1 LN LOG10 LOG2 SIN COS TAN ASIN ACOS ATAN SINH COSH TANH (one argument); LOG(base, x) ATAN2(y, x) HYPOT(x, y) (two); PI() (none).
+#define CMATH1(NAME,OK,CALL) {#NAME,{[](const std::vector<operand_t> &v)->operand_t{ double a; if( !cmath_number(v,0,a) || v.size()!=1 || !(OK) ){ return operand_t(nullptr); } return cmath_result(CALL); }, /*pure=*/true}},
+       CMATH1(SQRT, a>=0, std::sqrt(a))
+       CMATH1(CBRT, true, std::cbrt(a))
+       CMATH1(EXP, true, std::exp(a))
+       CMATH1(EXPM1, true, std::expm1(a))
+       CMATH1(LN, a>0, std::log(a))
+       CMATH1(LOG10, a>0, std::log10(a))
+       CMATH1(LOG2, a>0, std::log2(a))
+       CMATH1(SIN, true, std::sin(a))
+       CMATH1(COS, true, std::cos(a))
+       CMATH1(TAN, true, std::tan(a))
+       CMATH1(ASIN, a>=-1 && a<=1, std::asin(a))
+       CMATH1(ACOS, a>=-1 && a<=1, std::acos(a))
+       CMATH1(ATAN, true, std::atan(a))
+       CMATH1(SINH, true, std::sinh(a))
+       CMATH1(COSH, true, std::cosh(a))
+       CMATH1(TANH, true, std::tanh(a))
+#undef CMATH1
+       {"LOG",{[](const std::vector<operand_t> &v)->operand_t{ double b, x; if( v.size()!=2 || !cmath_number(v,0,b) || !cmath_number(v,1,x) || !(b>0) || b==1 || !(x>0) ){ return operand_t(nullptr); } return cmath_result(std::log(x)/std::log(b)); }, /*pure=*/true}},
+       {"ATAN2",{[](const std::vector<operand_t> &v)->operand_t{ double y, x; if( v.size()!=2 || !cmath_number(v,0,y) || !cmath_number(v,1,x) ){ return operand_t(nullptr); } return cmath_result(std::atan2(y,x)); }, /*pure=*/true}},
+       {"HYPOT",{[](const std::vector<operand_t> &v)->operand_t{ double x, y; if( v.size()!=2 || !cmath_number(v,0,x) || !cmath_number(v,1,y) ){ return operand_t(nullptr); } return cmath_result(std::hypot(x,y)); }, /*pure=*/true}},
+       {"PI",{[](const std::vector<operand_t> &v)->operand_t{ if( v.size()!=0 ){ return operand_t(nullptr); } return cmath_result(3.14159265358979323846); }, /*pure=*/true}},
        // PACK(a, b, ...): one value holding the components in order. It is a string scalar whose content is lex::vector<lex::scalar>'s
        // own framing (each component's encoding and its terminator), so it sorts like the components compared one after another (a
        // shorter pack first when it is a prefix), equality is equality of the components, and it needs no new value kind. Costs one

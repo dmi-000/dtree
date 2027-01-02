@@ -96,7 +96,7 @@ inline std::vector<std::string> head_words(const node &e){
 
 // what a function returns; unlisted functions answer unknown
 inline kind function_kind(const std::string &f, kind first_arg){
-  static const std::set<std::string> numbers{"ABS", "FLOOR", "CEIL", "ROUND", "POWER", "SUM", "AVG", "COUNT", "STRING_TO_NUMBER"};
+  static const std::set<std::string> numbers{"ABS", "FLOOR", "CEIL", "ROUND", "POWER", "SUM", "AVG", "COUNT", "STRING_TO_NUMBER", "SQRT", "CBRT", "EXP", "EXPM1", "LN", "LOG10", "LOG2", "LOG", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH", "HYPOT", "PI"};
   if( numbers.count(f) ){ return kind::number; }
   if( f == "NUMERIC_TO_STRING" ){ return kind::string; }
   if( f == "PACK" ){ return kind::pack; }
@@ -151,7 +151,7 @@ inline kind kind_of(const node &e, const table_decl *cols, const std::string &te
 inline void annotate(node &e, kind expected, const table_decl *cols){
   using qtl::op;
   if( e.o == op::lit ){ if( e.written_form == 0 ){ e.print_form = expected == kind::number ? 1 : expected == kind::string ? 2 : 0; } return; }
-  static const std::set<std::string> number_args{"ABS", "FLOOR", "CEIL", "ROUND", "POWER", "NUMERIC_TO_STRING", "SUM", "AVG"};
+  static const std::set<std::string> number_args{"ABS", "FLOOR", "CEIL", "ROUND", "POWER", "NUMERIC_TO_STRING", "SUM", "AVG", "SQRT", "CBRT", "EXP", "EXPM1", "LN", "LOG10", "LOG2", "LOG", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH", "HYPOT", "PI"};
   for( std::size_t i = 0; i < e.branches.size(); ++i ){
     kind want = kind::unknown;
     switch( e.o ){
