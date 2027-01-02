@@ -1038,7 +1038,7 @@ static inline ps stri_preop(const operation &o,const std::string& s,const Vp &v)
 }
 template<typename Vp=std::vector<ps>>
 static inline ps stri_lnot(const operation &o,const std::string& s,const Vp &v){
-  return ps("NOT " + par(o.precedence(),v[0]),o.precedence());
+  return ps("! " + par(o.precedence(),v[0]),o.precedence());                 // `!` parses to logical_not; the keyword NOT builds complement, so printing NOT here would change the operator on a round trip
 }
 template<typename Vp=std::vector<ps>>
 static inline ps stri_interval(const operation &o,const std::string& s,const Vp &v){
