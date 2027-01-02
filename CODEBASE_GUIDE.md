@@ -10,7 +10,8 @@ approximate and may drift; use grep to confirm.*
 
 ```
 make <name>.test.out       # compile qtl/<name>.h as top-level TU via test.cpp
-make -B check              # build and run every test in tests-manifest (exit codes checked)
+make check                 # the incremental gate: the units a change touches, on clang++ and g++ (TEST_SUITE_DESIGN.md 8.5)
+make -B check-all          # build and run every test in tests-manifest (exit codes checked): the complete run
 make soak                  # randomized store-against-model run (tools/soak/soak.cpp)
 make harden                # store test + short soak under ASan, UBSan and the library's own checks
 make <name>.asan.test.out  # AddressSanitizer build of one test (also .ubsan., .san.)
@@ -37,7 +38,7 @@ compiler uses (libc++: its hardened mode; libstdc++: `-D_GLIBCXX_DEBUG -D_GLIBCX
 
 ## Test status (as of 2026-12-23)
 
-`tests-manifest` lists each test and the exit code it must return; `make -B check` compares them.
+`tests-manifest` lists each test and the exit code it must return; `make -B check-all` compares them (`make check` runs the incremental gate, which covers the same units selectively).
 
 | Target | Expected exit | Notes |
 |---|---|---|
