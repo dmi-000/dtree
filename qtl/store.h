@@ -4214,29 +4214,44 @@ using namespace lex::literals;
           preds.push_back(bin(op::greater_equal, fn(f,c0), lit(d)));
         }
       }
+      // the <cmath> functions that are monotone over their whole domain answer a range too (DESIGN_NOTES 76b): widened one unit in the 15th digit. The same comparisons, against a row-by-row evaluation;
+      // thresholds at exact answers (SQRT(4) = 2, LN(1) = 0, EXP(0) = 1, ASIN(1) = 1.5707963267949 ...) are where a range end that was one digit too narrow would drop a row.
+      const size_t first_cmath = preds.size();
+      for( const char *f : {"SQRT","CBRT","EXP","EXPM1","LN","LOG10","LOG2","ASIN","ACOS","ATAN","SINH","TANH","TAN"} ){
+        for( double d : {0.0,1.0,2.0,-1.0,0.5,5.0,1.5707963267949,3.0} ){
+          preds.push_back(bin(op::equal_to, fn(f,c0), lit(d)));
+          preds.push_back(bin(op::less, fn(f,c0), lit(d)));
+          preds.push_back(bin(op::greater_equal, fn(f,c0), lit(d)));
+        }
+      }
+      const size_t n_cmath = preds.size() - first_cmath;
       preds.push_back(bin(op::logical_and, bin(op::greater, fn("FLOOR",c0), lit(-3.0)), bin(op::less, fn("CEIL",c0), lit(4.0))));
       preds.push_back(bin(op::logical_or, bin(op::equal_to, fn("ROUND",c0), lit(0.0)), bin(op::equal_to, fn("TRUNC",c0), lit(2.0))));
+      preds.push_back(bin(op::less, fn("SQRT",fn("ABS",c0)), lit(2.0)));             // a cmath call of a range_exact call
       preds.push_back(bin(op::less, fn("FLOOR",fn("CEIL",c0)), lit(1.0)));          // a call of a call
       auto adm = [](const qtl::expr &e, const qtl::row &r){
         std::vector<qtl::interval> ivv;
         for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
         return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e).admits(qtl::intvec<lex::scalar>(ivv));
       };
-      int f45b = 0; unsigned long pruned = 0, wanted = 0;
+      int f45b = 0; unsigned long pruned = 0, wanted = 0, pruned_cmath = 0, wanted_cmath = 0;
       for( int pass=0; pass<3; ++pass ){
-        for( auto const &e : preds ){
+        for( size_t pi=0; pi<preds.size(); ++pi ){
+          auto const &e = preds[pi]; const bool is_cmath = pi>=first_cmath && pi<first_cmath+n_cmath;
           std::set<qtl::row> want, got;
           for( auto r : epl.s[std::vector<lex::scalar>{}] ){ if( adm(e, r) == qtl::kleen::T ){ want.insert(r); } }
           qtl::traversal_stats::reset();
           for( auto r : epl.s[e] ){ got.insert(r); }
           pruned += qtl::traversal_stats::vertices_pruned; wanted += want.size();
+          if( is_cmath ){ pruned_cmath += qtl::traversal_stats::vertices_pruned; wanted_cmath += want.size(); }
           if( got != want ){ ++f45b; std::cerr << "§45b FAIL pass " << pass << " " << e.stringify() << ": want " << want.size() << " rows, got " << got.size() << "\n"; }
         }
       }
       assert(f45b == 0);
       assert(wanted > 0);   // the predicates select something
       assert(pruned > 0);   // and the range answer is used
-      std::cerr << "§45b rounding functions over mixed numbers and strings PASSED (" << preds.size() << " predicates, " << wanted << " rows wanted, " << pruned << " vertices pruned)\n";
+      assert(wanted_cmath > 0 && pruned_cmath > 0);   // also for the cmath functions: they select rows, and leaves are skipped (before 76b none was)
+      std::cerr << "§45b rounding functions over mixed numbers and strings PASSED (" << preds.size() << " predicates, " << wanted << " rows wanted, " << pruned << " vertices pruned; of these the " << n_cmath << " cmath predicates: " << wanted_cmath << " rows, " << pruned_cmath << " vertices pruned)\n";
     }
 
     // §45c PACK and UNPACK are not range_exact: a comparison of a call over columns is U over a leaf's ranges, so no leaf is skipped
