@@ -1658,7 +1658,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     if( fail.size() <= threshhold ){ return; }
     if( !e.has_value() ){ return; }
     auto hints = e.value().hints();
-    if( qtl::use_ranked_hinted_splits ){
+    if( qtl::use_ranked_hinted_splits != 0 ){
       // EXPERIMENT (2027-01-01): rank the hinted candidates of ALL columns by the rows they isolate (partcount's gain; the same denominator for every column, so the ranking is by the fraction of the leaf skipped),
       // then by the shorter boundary, instead of taking the first column that has one.
       struct hc{ int gain; int col; boundary_t bnd; std::size_t len; };
@@ -1671,7 +1671,11 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
           hs.push_back({std::get<0>(b), i, bnd, std::string_view(bnd.value()._this._this).size()});
         }
       }
-      std::stable_sort(hs.begin(), hs.end(), [](const hc &a, const hc &b){ return a.gain != b.gain ? a.gain > b.gain : a.len < b.len; });
+      const int mode = qtl::use_ranked_hinted_splits;
+      if( mode == 1 ){ std::stable_sort(hs.begin(), hs.end(), [](const hc &a, const hc &b){ return a.gain != b.gain ? a.gain > b.gain : a.len < b.len; }); }
+      else if( mode == 2 ){ std::stable_sort(hs.begin(), hs.end(), [](const hc &a, const hc &b){ return a.gain > b.gain; }); }
+      else if( mode == 3 ){ std::reverse(hs.begin(), hs.end()); }
+      else if( mode == 4 ){ std::stable_sort(hs.begin(), hs.end(), [](const hc &a, const hc &b){ return (double)a.gain / (double)(a.len + 1) > (double)b.gain / (double)(b.len + 1); }); }
       for( auto const &c : hs ){ if( f(c.col, c.bnd) ){ return; } }
     }else
     for( auto [i, x] : hints ){
