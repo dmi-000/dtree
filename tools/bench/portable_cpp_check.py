@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Does what stringify_portable() prints compile as C++ with the same meaning? (DESIGN_NOTES 75.) Builds tools/bench/portable_gen.cpp, takes N random expressions as text, writes them into a C++ file as
+"""Does what stringify_portable() prints compile as C++ with the same meaning? (DESIGN_NOTES 77.) Builds tools/bench/portable_gen.cpp, takes N random expressions as text, writes them into a C++ file as
 initializers (with `using namespace qtl::literals; using namespace lex::literals`), compiles it with each compiler given, runs it, and requires every compiled expression to print as exactly its text.
 usage, from the repository root: tools/bench/portable_cpp_check.py [N] [SEED] [CXX ...]       exit 0: every line round-tripped through the compiler; 1: some did not (the first few are shown)."""
 import os, subprocess, sys, tempfile

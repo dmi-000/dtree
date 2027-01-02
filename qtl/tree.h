@@ -291,7 +291,7 @@ friend std::ostream& operator<<(std::ostream& os, const tree &o){
 inline thread_local bool print_natural=false;
 // While this is set (stringify_portable(), below) an expression prints in a syntax that the C++ compiler (with the literals of qtl::literals and lex::literals) AND the parser both read: a number literal as decimal text
 // with the suffix _d (`9.8_d`), any other literal as a double-quoted C++ string of its encoded bytes with the suffix _s (`"\141pple"_s`, every byte that is not a printable character as a three-digit octal escape),
-// a column as N_column. Default off (DESIGN_NOTES 75).
+// a column as N_column. Default off (DESIGN_NOTES 77).
 inline thread_local bool print_portable=false;
 inline std::string cpp_escape(std::string_view bytes){
   std::string q="\"";
@@ -1772,7 +1772,7 @@ qtl::expr operator O(const qtl::expr &l,const R &r){ return operator O(l,lit_exp
    //    return (long)l | (long)r;
    //  }
    // The prefix operators and ^ on expressions (2027-01-01): what the portable print writes (stringify_portable) must compile as written. `-a` is negate, `~a` complement, `!a` logical_not, `a ^ b` pow. Note C++
-   // gives ^ a LOWER precedence than a comparison and ! and ~ a HIGHER one than the parser's, so the portable print parenthesizes a ^ node and the operand of ~ and ! (DESIGN_NOTES 75).
+   // gives ^ a LOWER precedence than a comparison and ! and ~ a HIGHER one than the parser's, so the portable print parenthesizes a ^ node and the operand of ~ and ! (DESIGN_NOTES 77).
    inline qtl::expr operator-(const qtl::expr &a){ return qtl::expr(qtl::op::negate,{a}); }
    inline qtl::expr operator~(const qtl::expr &a){ return qtl::expr(qtl::op::complement,{a}); }
    inline qtl::expr operator!(const qtl::expr &a){ return qtl::expr(qtl::op::logical_not,{a}); }

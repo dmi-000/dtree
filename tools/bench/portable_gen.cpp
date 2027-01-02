@@ -1,5 +1,5 @@
 // Prints N random expressions in the portable syntax (stringify_portable), one per line, for tools/bench/portable_cpp_check.py, which pastes them into a C++ file as code, compiles it, and requires each
-// compiled expression to print as the same text: so what the printer writes is valid C++ with the same meaning (DESIGN_NOTES 75).
+// compiled expression to print as the same text: so what the printer writes is valid C++ with the same meaning (DESIGN_NOTES 77).
 //   build/portable_gen [N] [SEED]
 // The generator leaves out (1) a comparison whose operand is itself a comparison: C++ reads a<b<c as a chained comparison (the operators build a && b<c), so that tree cannot be written with operators; and
 // (2) a string literal anywhere but beside a column or a number in a comparison: "x"_s is a lex::string, not an expression, so C++ finds no operator for two of them or for one under a unary operator.

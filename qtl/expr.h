@@ -515,7 +515,7 @@ template<char C>
 );
 #endif
 
- // `a ^ b`: exponentiation (the table's pow row: right associative, tighter than * and /, looser than a prefix minus, so -a^b is (-a)^b). It had no syntax before 2027-01-01; only POW(a,b) (DESIGN_NOTES 75).
+ // `a ^ b`: exponentiation (the table's pow row: right associative, tighter than * and /, looser than a prefix minus, so -a^b is (-a)^b). It had no syntax before 2027-01-01; only POW(a,b) (DESIGN_NOTES 77).
  static auto const pow_rule=expr_rule_t{}=
    (pre_rule > *( x3::lit('^') > pre_rule ))
      [ ([](auto& ctx){
@@ -853,7 +853,7 @@ static auto const cmp_rule=expr_rule_t{}=
 
 #if 1
  // The prefix of a NOT-level expression (looser than a comparison, as the table says of complement and logical_not): the keyword NOT and `~` both build complement, `!` builds logical_not (a truth negation: on a
- // true or false operand the two agree; on a non-boolean one complement is the set "everything else" and logical_not is null; DESIGN_NOTES 75). `!=` is a comparison, not a prefix.
+ // true or false operand the two agree; on a non-boolean one complement is the set "everything else" and logical_not is null; DESIGN_NOTES 77). `!=` is a comparison, not a prefix.
  static auto const not_prefix=x3::rule<struct not_prefix, std::vector<char>>{}=
    *(  (x3::lexeme[x3::no_case[x3::lit("not")] >> !id_char] >> x3::attr('N'))
      | (x3::lit('~') >> x3::attr('N'))
@@ -1262,7 +1262,7 @@ using namespace std::string_literals;
   std::cerr << "stringify_natural: " << n << " statements, " << wrote_back << " printed as written and parsed back to the same tree, " << bad << " wrong\n";
   if( bad ){ return 1; }
 }
-{ // OP_TABLE against the parser and the printer (DESIGN_NOTES 75): for EVERY row of the operator table that has a symbol the parser reads, `a SYMBOL b` (or SYMBOL a) parses to that operator at the root, the natural
+{ // OP_TABLE against the parser and the printer (DESIGN_NOTES 77): for EVERY row of the operator table that has a symbol the parser reads, `a SYMBOL b` (or SYMBOL a) parses to that operator at the root, the natural
   // print of it contains the symbol, and the print parses back to the same tree. The table and the parser are written separately (operators.h; CMP_TABLE and the hand-written rules here), so this is what notices when
   // one is changed without the other. The rows it cannot test this way are listed, with the reason, so that a new kind of row does not slip through unnoticed.
   struct oprow{ const char *name; int arity; const char *sym; qtl::op o; };
@@ -1294,7 +1294,7 @@ using namespace std::string_literals;
   std::cerr << "operator table: " << checked << " rows and aliases parse to their operator and print back, " << bad << " wrong; not testable this way:" << skipped << "\n";
   if( bad ){ return 1; }
 }
-{ // the portable print (DESIGN_NOTES 75): a random expression BUILT in code prints in the syntax both the C++ compiler and this parser read (numbers as 9.8_d, other literals as "..."_s of their encoded bytes, columns as N_column);
+{ // the portable print (DESIGN_NOTES 77): a random expression BUILT in code prints in the syntax both the C++ compiler and this parser read (numbers as 9.8_d, other literals as "..."_s of their encoded bytes, columns as N_column);
   // parsing that text and printing it again gives the same text; and the literals keep their bytes (9.8_d is the decimal 9.8, not the double). Control: a literal whose bytes were altered in the printed text is caught by the byte check.
   std::mt19937_64 g(75);
   auto col=[&](){ return qtl::expr(qtl::op::column,std::to_string(g()%4)); };
