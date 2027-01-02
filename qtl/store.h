@@ -1,5 +1,7 @@
 #pragma once
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #define HAVE_SPLIT_COUNTERS 1
 #define HAVE_SPLIT_POLICY 1     // store::split_min_rows, split_waste_factor, split_vertex_rows   // tools/bench/mixed.cpp uses the split counters when they exist
 #include <random>
@@ -11,6 +13,7 @@
 //#include <strstream>
 #include "container.h"
 #include "tree.h"
+#include "recorder.h"
 #include <cmath>
 #include <functional>
 //#include <optional>
@@ -1792,6 +1795,12 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     return res;
   }
 
+  // Replay a recorded log (qtl/recorder.h) against the store: inserts and deletes in order, queries run to the end. Recording is off while it runs. Returns what the replay did and the counters it cost: the
+  // same log on the same starting store gives the same numbers every time, so two settings of the engine can be compared exactly. A log written at the "shape" level, or with a line the encoder could not
+  // write (U), cannot be replayed: `unreplayable` says how many such lines there were, and the replay still runs the rest.
+  struct replay_result{ unsigned long queries = 0, inserts = 0, deletes = 0, unreplayable = 0, rows = 0, visited = 0, evaluated = 0, leaves = 0, vertices = 0; unsigned long long checksum = 0; };
+  static replay_result replay(const std::string &path);      // defined after the class: its body uses the query iterator, whose return types are deduced
+
   // Removes every stored row equal to one of rs, in one pass over each leaf that holds any (deleting them one at
   // a time rewrites a leaf per row: quadratic). Returns how many stored rows went.
   static std::size_t erase_rows(const std::vector<row> &rs){
@@ -2012,6 +2021,7 @@ ld: symbol(s) not found for architecture x86_64
       auto pth  = route(root, full);
       auto leaf = root[pth];
       assert(leaf->is_leaf());
+      recorder::insert(full);
       leaf->leaf().insert(full % pth);
      }
 
@@ -2019,6 +2029,7 @@ ld: symbol(s) not found for architecture x86_64
       auto pth  = route(root, prefix());
       auto leaf = root[pth];
       assert(leaf->is_leaf());
+      recorder::erase(prefix());
       auto d = prefix() % pth;
       leaf->leaf().erase(d);
      }
@@ -2120,6 +2131,7 @@ freed by thread T0 here:
      }
      iterator begin(){
 	 TRACE( std::cerr << __PRETTY_FUNCTION__ << ":" << __LINE__ << "\n"; )
+	   recorder::query(this->predicate.expr());
 	   return iterator(this,*(this->l),{},this->predicate.expr());
      }
      iterator end(){
@@ -2531,6 +2543,26 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       co_return;
   }
 }; // end class store
+inline store::replay_result store::replay(const std::string &path){
+    replay_result r; const bool was = recorder::on(); recorder::on() = false; root.clear();     // every replay starts from an empty store
+    std::ifstream in(path); std::string ln; store s; traversal_stats::reset();
+    auto row_of = [](const std::string &cols){ row rw; std::size_t i = 0; while( i <= cols.size() && !cols.empty() ){ auto j = cols.find(',', i); if( j == std::string::npos ){ j = cols.size(); } const std::string c = cols.substr(i, j - i); if( c.empty() || c[0] != 'x' ){ return std::optional<row>(); } rw.push_back(lex::scalar(lex::raw(recorder::unhex(std::string_view(c).substr(1))))); i = j + 1; } return std::optional<row>(rw); };
+    while( std::getline(in, ln) ){
+      const auto t1 = ln.find('\t'); if( t1 == std::string::npos ){ continue; } const auto t2 = ln.find('\t', t1 + 1); if( t2 == std::string::npos ){ continue; }
+      const std::string kind = ln.substr(t1 + 1, t2 - t1 - 1), what = ln.substr(t2 + 1);
+      if( kind == "Q" ){
+        if( what.find("=_") != std::string::npos ){ ++r.unreplayable; continue; }
+        std::size_t i = 0; auto e = recorder::decode_node<expr, interval, lex::scalar>(what, i);
+        ++r.queries; for( auto rw : s[e] ){ ++r.rows; unsigned long long h = 1469598103934665603ull; for( auto const &c : rw ){ for( unsigned char b : std::string_view(c._this._this) ){ h = (h ^ b) * 1099511628211ull; } } r.checksum += h; }
+      }else if( kind == "I" || kind == "D" ){
+        auto rw = row_of(what); if( !rw ){ ++r.unreplayable; continue; }
+        if( kind == "I" ){ s[std::vector<lex::scalar>{}] = *rw; ++r.inserts; } else { s[std::vector<lex::scalar>(rw->begin(), rw->end())] = nullptr; ++r.deletes; }
+      }else{ ++r.unreplayable; }
+    }
+    r.visited = traversal_stats::vertices_visited; r.evaluated = traversal_stats::leaf_rows_evaluated;
+    for( auto &kv : *root.m ){ if( kv.second ){ ++r.vertices; if( kv.second->is_leaf() ){ ++r.leaves; } } }
+    recorder::on() = was; return r;
+  }
     //using expr=store::expr;
 // using optexpr=store::optexpr;
   //
@@ -5714,6 +5746,59 @@ using namespace lex::literals;
       qtl::leaf_seek_range_fraction = saved_fraction; { qtl::test done; done.clear(); }
       if( bad ){ std::cerr << "§64 FAILED: " << bad << "\n"; std::exit(1); }
       std::cerr << "§64 presplit PASSED\n";
+    }
+
+    // §65 the recorder and replay (qtl/recorder.h, DESIGN_NOTES 75): a run that records its inserts, queries and deletes, then the store is cleared and the log replayed: the same rows come back (count and an order-free
+    // checksum), the same vertices are visited and the same leaf rows evaluated, exactly, because the engine is deterministic. Also: nothing is written while the recorder is off; sampling keeps every n-th query and every
+    // insert and delete; the "shape" level writes no constant (a known value is absent from the file) and cannot be replayed; an expression round-trips through the text form.
+    if( dtree_section("65") )
+    {
+      using qtl::op;
+      int bad = 0; auto expect = [&](const char *what, bool ok){ if( !ok ){ ++bad; std::cerr << "§65 FAIL " << what << "\n"; } };
+      const std::string path = (std::filesystem::temp_directory_path() / "dtree_recorder_test.log").string(); std::filesystem::remove(path);
+      auto col = [](int i){ return qtl::expr(op::column, std::to_string(i)); };
+      auto lit = [](long v){ return qtl::expr(op::lit, qtl::interval(lex::scalar((int)v))); };
+      auto between = [&](int c, long a, long b){ return qtl::expr(op::logical_and, {qtl::expr(op::greater_equal, {col(c), lit(a)}), qtl::expr(op::less, {col(c), lit(b)})}); };
+      struct outcome{ unsigned long rows = 0, visited = 0, evaluated = 0; unsigned long long checksum = 0; };
+      auto run = [&](outcome &o){                                        // the workload: 3000 inserts, 40 queries, 100 deletes, 50 inserts, 20 queries
+        qtl::store::root.clear(); qtl::store s; qtl::traversal_stats::reset(); o = outcome();
+        auto ask = [&](const qtl::expr &e){ for( auto r : s[e] ){ ++o.rows; unsigned long long h = 1469598103934665603ull; for( auto const &c : r ){ for( unsigned char b : std::string_view(c._this._this) ){ h = (h ^ b) * 1099511628211ull; } } o.checksum += h; } };
+        auto rowof = [](long i){ return qtl::row{lex::scalar((int)(i * 7919 % 100003)), lex::scalar((int)(i % 10)), lex::scalar((int)i)}; };
+        for( long i = 0; i < 3000; ++i ){ s[std::vector<lex::scalar>{}] = rowof(i); }
+        for( int q = 0; q < 40; ++q ){ switch( q % 4 ){ case 0: ask(qtl::expr(op::equal_to, {col(1), lit(q % 10)})); break; case 1: ask(between(0, q * 1000, q * 1000 + 3000)); break;
+          case 2: ask(qtl::expr(op::logical_and, {between(0, q * 900, q * 900 + 20000), qtl::expr(op::equal_to, {col(1), lit(q % 7)})})); break; default: ask(qtl::expr(op::equal_to, {col(0), lit((long)(q * 13) * 7919 % 100003)})); } }
+        for( long i = 0; i < 3000; i += 30 ){ auto r = rowof(i); s[std::vector<lex::scalar>(r.begin(), r.end())] = nullptr; }
+        for( long i = 3000; i < 3050; ++i ){ s[std::vector<lex::scalar>{}] = rowof(i); }
+        for( int q = 0; q < 20; ++q ){ ask(between(2, q * 100, q * 100 + 400)); }
+        o.visited = qtl::traversal_stats::vertices_visited; o.evaluated = qtl::traversal_stats::leaf_rows_evaluated;
+      };
+      auto count_kinds = [&](const std::string &p, unsigned long &q, unsigned long &i, unsigned long &d, unsigned long &u){ q = i = d = u = 0; std::ifstream in(p); std::string ln; while( std::getline(in, ln) ){ auto a = ln.find('\t'); if( a == std::string::npos ){ continue; } const char k = ln[a + 1]; q += k == 'Q'; i += k == 'I'; d += k == 'D'; u += k == 'U'; } };
+      outcome plain, rec; unsigned long q, i, d, u;
+      run(plain);                                                             // recorder off (the default): no file
+      expect("nothing is written while the recorder is off", !std::filesystem::exists(path));
+      expect("the workload did something", plain.rows > 1000 && plain.evaluated > 0);
+      expect("the recorder starts", qtl::recorder::start(path));
+      run(rec); qtl::recorder::stop();
+      expect("recording changes no answer and no counter", rec.rows == plain.rows && rec.checksum == plain.checksum && rec.visited == plain.visited && rec.evaluated == plain.evaluated);
+      count_kinds(path, q, i, d, u);
+      expect("every operation is in the log", q == 60 && i == 3050 && d == 100 && u == 0);
+      qtl::store::root.clear();
+      const auto r = qtl::store::replay(path);
+      expect("the replay runs every operation", r.queries == 60 && r.inserts == 3050 && r.deletes == 100 && r.unreplayable == 0);
+      expect("the replay returns the same rows", r.rows == plain.rows && r.checksum == plain.checksum);
+      expect("and costs exactly the same", r.visited == plain.visited && r.evaluated == plain.evaluated);
+      // sampling: one query in 3, every insert and delete
+      expect("sampling starts", qtl::recorder::start(path, "full", 3)); run(rec); qtl::recorder::stop(); count_kinds(path, q, i, d, u);
+      expect("one query in three, all inserts and deletes", q == 20 && i == 3050 && d == 100);
+      // the shape level: no constant, no replay
+      expect("shape starts", qtl::recorder::start(path, "shape")); run(rec); qtl::recorder::stop();
+      { std::ifstream in(path); std::stringstream all; all << in.rdbuf(); const std::string text = all.str(); const std::string known = qtl::recorder::hex(std::string_view(lex::scalar((int)(7919 % 100003))._this._this));
+        expect("the shape level writes no constant", text.find(known) == std::string::npos && text.find("=_") != std::string::npos); }
+      qtl::store::root.clear(); const auto rs = qtl::store::replay(path);
+      expect("a shape log cannot be replayed", rs.unreplayable > 0 && rs.queries == 0 && rs.inserts == 0);
+      std::filesystem::remove(path); qtl::store::root.clear();
+      if( bad ){ std::cerr << "§65 FAILED: " << bad << "\n"; std::exit(1); }
+      std::cerr << "§65 recorder and replay PASSED (60 queries, 3050 inserts, 100 deletes replayed to the same rows, visits and evaluations)\n";
     }
 
     if( dtree_section("60") )
