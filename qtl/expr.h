@@ -184,7 +184,29 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
   })
    ]
  ;
-      static auto const lit_rule=expr_rule_t{} = ((num_rule|quoted_lit_rule)/**/>>-lit("_s")/**/)
+      // "..."_s: a double-quoted C++ string of ENCODED bytes (what stringify() and stringify_portable() print). The suffix is required: a double-quoted word without it is a name, as before. The escapes are C++'s
+      // (\\ \" \n ... octal of up to three digits, \xHH...).
+      static auto const dq_lit_rule=expr_rule_t{}=
+        ( x3::raw[ x3::lexeme[ x3::lit('"') >> *( (x3::lit('\\') >> x3::char_) | (x3::char_ - x3::char_("\"\\")) ) >> x3::lit('"') ] ] >> x3::lit("_s") )[ ([](auto& ctx){
+            std::string raw(_attr(ctx).begin(), _attr(ctx).end()); std::string out;
+            for( std::size_t i = 1; i + 1 < raw.size(); ++i ){
+              if( raw[i] != '\\' ){ out += raw[i]; continue; }
+              const char c = raw[++i];
+              switch( c ){
+              case 'n': out += '\n'; break; case 't': out += '\t'; break; case 'r': out += '\r'; break; case 'a': out += '\a'; break; case 'b': out += '\b'; break;
+              case 'f': out += '\f'; break; case 'v': out += '\v'; break;
+              case 'x':{ unsigned v = 0; while( i + 1 < raw.size() - 1 && std::isxdigit((unsigned char)raw[i + 1]) ){ const char h = raw[++i]; v = v * 16 + (h <= '9' ? h - '0' : (h | 32) - 'a' + 10); } out += (char)v; } break;
+              default:
+                if( c >= '0' && c <= '7' ){ unsigned v = c - '0'; int n = 1; while( n < 3 && i + 1 < raw.size() - 1 && raw[i + 1] >= '0' && raw[i + 1] <= '7' ){ v = v * 8 + (raw[++i] - '0'); ++n; } out += (char)v; }
+                else{ out += c; }
+              }
+            }
+            _val(ctx) = expr(op::lit, interval(lex::scalar(lex::raw(out))));
+        } ) ];
+      // N_column: the column N (the C++ literal qtl::literals::operator""_column, and what stringify_portable() prints)
+      static auto const ucol_rule=expr_rule_t{}=
+        ( x3::lexeme[ +x3::char_("0-9") >> x3::lit("_column") >> !(x3::alnum | x3::char_("_.")) ] )[ ([](auto& ctx){ _val(ctx) = qtl::expr(op::column, std::string(_attr(ctx).begin(), _attr(ctx).end())); } ) ];
+      static auto const lit_rule=expr_rule_t{} = ((dq_lit_rule|num_rule|quoted_lit_rule)/**/>>-(lit("_s")|lit("_d"))/**/)
 #if 0
       [([](auto& ctx){
 	TRACE( std::cerr << "lit_rule "<< "\n"; )
@@ -277,7 +299,7 @@ static auto const num_rule=x3::rule<struct num_rule, qtl::expr>{} =
 #if 1
  static auto const atom_rule=
    expr_rule_t{}=
-   (col_rule | lit_rule | id_rule | '(' > expr_rule > ')')
+   (col_rule | ucol_rule | lit_rule | id_rule | '(' > expr_rule > ')')
 #if 0
   [ ([](auto& ctx){
 	 NOTRACE( std::cerr << "atom_rule " << __LINE__ << "\n"; )
@@ -1270,6 +1292,42 @@ using namespace std::string_literals;
     if( !ok || r.o!=al.second ){ ++bad; std::cerr << "operator table FAIL: alias " << al.first << "\n"; }
   }
   std::cerr << "operator table: " << checked << " rows and aliases parse to their operator and print back, " << bad << " wrong; not testable this way:" << skipped << "\n";
+  if( bad ){ return 1; }
+}
+{ // the portable print (DESIGN_NOTES 75): a random expression BUILT in code prints in the syntax both the C++ compiler and this parser read (numbers as 9.8_d, other literals as "..."_s of their encoded bytes, columns as N_column);
+  // parsing that text and printing it again gives the same text; and the literals keep their bytes (9.8_d is the decimal 9.8, not the double). Control: a literal whose bytes were altered in the printed text is caught by the byte check.
+  std::mt19937_64 g(75);
+  auto col=[&](){ return qtl::expr(qtl::op::column,std::to_string(g()%4)); };
+  const std::vector<std::string> numbers{"0","5","-4","9.8","0.1","1e3","123456789012345678","0.000001","3.25","-0.5","100"};
+  const std::vector<std::string> strings{"apple","a\"b","back\\slash","","12","x y","\x01\xff","\x8a","tab\there","q'uote"};
+  std::function<qtl::expr(int)> make=[&](int depth)->qtl::expr{
+    const unsigned k=(unsigned)(g()%(depth<=0?3:9));
+    switch( k ){
+    case 0: return col();
+    case 1: return qtl::expr(qtl::op::lit,qtl::interval(lex::scalar(lex::number(numbers[g()%numbers.size()]))));
+    case 2: return qtl::expr(qtl::op::lit,qtl::interval(lex::scalar(strings[g()%strings.size()])));
+    case 3: { static const qtl::op cmp[]={qtl::op::less,qtl::op::greater,qtl::op::less_equal,qtl::op::greater_equal,qtl::op::equal_to,qtl::op::not_equal_to}; return qtl::expr(cmp[g()%6],{make(depth-1),make(depth-1)}); }
+    case 4: { static const qtl::op ar[]={qtl::op::plus,qtl::op::minus,qtl::op::multiplies,qtl::op::divides,qtl::op::pow}; return qtl::expr(ar[g()%5],{make(depth-1),make(depth-1)}); }
+    case 5: return qtl::expr((g()%2)?qtl::op::logical_and:qtl::op::logical_or,{make(depth-1),make(depth-1)});
+    case 6: return qtl::expr(qtl::op::logical_not,{make(depth-1)});
+    case 7: return qtl::expr(qtl::op::complement,{make(depth-1)});
+    default: return qtl::expr(qtl::op::negate,{make(depth-1)});
+    } };
+  auto parse=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r; bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  int bad=0, n=0;
+  for( int i=0;i<3000;++i ){
+    qtl::expr e=make(3); const std::string t=e.stringify_portable(); ++n;
+    auto [ok,r]=parse(t);
+    if( !ok ){ if( ++bad<=5 ){ std::cerr << "portable print FAIL: does not parse: " << t << "\n"; } continue; }
+    const std::string t2=r.stringify_portable();
+    if( t2!=t ){ if( ++bad<=5 ){ std::cerr << "portable print FAIL: not a fixed point:\n  " << t << "\n  " << t2 << "\n"; } }
+  }
+  // the decimal is the decimal, not the double
+  { auto [ok,r]=parse("a > 9.8_d"); const bool exact = ok && r.stringify_portable()=="a>9.8_d"; if( !exact ){ ++bad; std::cerr << "portable print FAIL: 9.8_d read back as " << (ok ? r.stringify_portable() : std::string("nothing")) << "\n"; } }
+  // the literals' bytes: a string of awkward bytes survives a trip through the text
+  { const std::string raw("a\"\\\x01\x8a\xff\n",7); qtl::expr e(qtl::op::lit,qtl::interval(lex::scalar(lex::raw(raw)))); auto [ok,r]=parse(e.stringify_portable()); const bool same = ok && r.cachevalue && r.cachevalue->is_point() && std::string(std::string_view(r.cachevalue->l().value()._this._this))==raw;
+    if( !same ){ ++bad; std::cerr << "portable print FAIL: bytes changed in " << e.stringify_portable() << "\n"; } }
+  std::cerr << "portable print: " << n << " random expressions built in code parse back and print the same, " << bad << " wrong\n";
   if( bad ){ return 1; }
 }
 { // NOT of unknown is unknown (owner, 2027-01-01): both negations, on true, false and unknown, and on a comparison that a range operand leaves undecided. Unknown is null here (an undecided comparison and a kleen U literal both evaluate to it).

@@ -289,6 +289,19 @@ friend std::ostream& operator<<(std::ostream& os, const tree &o){
 // stringify() prints a literal as its encoded bytes (`"\x82"_s`). While this is set (stringify_natural(), below, sets it for the length of one call)
 // a literal prints as it would be WRITTEN: a number as decimal text, a string in quotes. Default off: nothing that prints today changes.
 inline thread_local bool print_natural=false;
+// While this is set (stringify_portable(), below) an expression prints in a syntax that the C++ compiler (with the literals of qtl::literals and lex::literals) AND the parser both read: a number literal as decimal text
+// with the suffix _d (`9.8_d`), any other literal as a double-quoted C++ string of its encoded bytes with the suffix _s (`"\141pple"_s`, every byte that is not a printable character as a three-digit octal escape),
+// a column as N_column. Default off (DESIGN_NOTES 75).
+inline thread_local bool print_portable=false;
+inline std::string cpp_escape(std::string_view bytes){
+  std::string q="\"";
+  for( unsigned char c : bytes ){
+    if( c=='"' || c=='\\' ){ q+='\\'; q+=(char)c; }
+    else if( c>=0x20 && c<0x7f ){ q+=(char)c; }
+    else{ char b[8]; std::snprintf(b,sizeof b,"\\%03o",(unsigned)c); q+=b; }
+  }
+  return q+"\"";
+}
      template<class V=qtl::interval, class V1=/*std::vector<V>*/intvec<lex::scalar>>
 class operation{
   public:
@@ -975,6 +988,11 @@ static inline ps stri_lit(const operation &o, const std::string &s,const Vp &v){
 #if 0
 }
 #endif
+  if( print_portable && o.cachevalue && o.cachevalue->is_point() ){
+    const lex::scalar sv=o.cachevalue->l().value();
+    if( lex::is_canonical_number((lex::number)sv) && (o.written_form==1 || o.print_form==1 || o.written_form==0) && !(o.written_form==2) ){ return ps(decimal_text((lex::number)sv)+"_d",o.precedence()); }
+    return ps(cpp_escape(std::string_view(sv._this._this))+"_s",o.precedence());
+  }
   if( print_natural && o.cachevalue && o.cachevalue->is_point() ){
     const unsigned form=o.written_form ? o.written_form : o.print_form;
     const lex::scalar sv=o.cachevalue->l().value();
@@ -1018,6 +1036,7 @@ static inline ps stri_name(const operation &o, const std::string &s,const Vp &v)
 template<typename Vp=vec<ps>>
 static inline ps stri_column(const operation &o, const std::string &s,const Vp &v){
   //  return ps( s+"."+ *o.identifier,o.precedence());
+  if( print_portable ){ return ps( *o.identifier + "_column",o.precedence()); }
   return ps( *o.identifier + "_" + s,o.precedence());
 }
 template<typename Vp=std::vector<ps>>
@@ -1034,10 +1053,19 @@ static inline ps stri_func(const operation &o,const std::string& s,const Vp &v){
 
 template<typename Vp=std::vector<ps>>
 static inline ps stri_preop(const operation &o,const std::string& s,const Vp &v){
+  if( print_portable ){
+    if( s=="~" ){ return ps("(~("+(std::string)v[0]+"))",0); }                          // ~ binds looser than a comparison in the parser and tighter in C++: the operand and the whole node are parenthesized, so both read it alike
+    // the parser cancels a run of prefix minus signs or NOTs by parity (- -x is x), so an operand that starts with a prefix operator is parenthesized; a prefix minus in front of a number has no space (-4_d)
+    std::string a=par(o.precedence(),v[0]);
+    if( !a.empty() && (a[0]=='-' || a[0]=='~' || a[0]=='!') ){ a="("+a+")"; }
+    if( s=="-" && !a.empty() && std::isdigit((unsigned char)a[0]) ){ return ps("-"+a,o.precedence()); }
+    return ps(s + " " + a,o.precedence());
+  }
   return ps(s + " " +  par(o.precedence(),v[0]),o.precedence());
 }
 template<typename Vp=std::vector<ps>>
 static inline ps stri_lnot(const operation &o,const std::string& s,const Vp &v){
+  if( print_portable ){ return ps("(!("+(std::string)v[0]+"))",0); }                                 // see stri_preop: parenthesized for both readers
   return ps("! " + par(o.precedence(),v[0]),o.precedence());                 // `!` parses to logical_not; the keyword NOT builds complement, so printing NOT here would change the operator on a round trip
 }
 template<typename Vp=std::vector<ps>>
@@ -1053,7 +1081,9 @@ static inline ps stri_left_(const operation &o,const std::string& s,const Vp&v){
   std::string ret;
   std::string s0;
   for( auto x:v){
-    ret += s0+par(o.precedence(),x,true);
+    std::string t=par(o.precedence(),x,true);
+    if( print_portable && s0=="-" && !t.empty() && t[0]=='-' ){ t="("+t+")"; }     // a-(-4_d), not a--4_d: C++ reads -- as a decrement
+    ret += s0+t;
     s0=s;
   }
   return ps(ret,o.precedence());
@@ -1064,10 +1094,12 @@ static inline ps stri_logical(const operation &o,const std::string& s,const Vp&v
 }
 template<typename Vp=std::vector<ps>>
 static inline ps stri_right2(const operation &o,const std::string&s,const Vp &v){
+  if( print_portable ){ return ps("("+par(o.precedence(),v[0],true) +  s +  par(o.precedence(),v[1])+")",0); }   // C++ ^ is looser than a comparison: the node is parenthesized
   return ps(par(o.precedence(),v[0],true) +  s +  par(o.precedence(),v[1]),o.precedence());
 }
 template<typename Vp=std::vector<ps>>
 static inline ps stri_in2(const operation &o,const std::string& s,const Vp &v){
+  if( print_portable ){ return ps(par(o.precedence(),v[0],true) +  s + par(o.precedence(),v[1],true),o.precedence()); }   // a comparison inside a comparison is parenthesized: a==b<c would read back as a chained comparison
   return ps(par(o.precedence(),v[0]) +  s + par(o.precedence(),v[1]),o.precedence());
 }
 template<typename Vp=std::vector<ps>>
@@ -1291,6 +1323,11 @@ class optree:public BASE_T{
    return this->template recurse<struct OP::ps>(&OP::stringify);
   }
  // as stringify(), with literals printed as written (print_natural); the flag is restored when the call ends
+ // as stringify(), in the syntax both the compiler and the parser read (print_portable)
+ std::string stringify_portable()const{
+   struct guard{ bool old; guard():old(print_portable){ print_portable=true; } ~guard(){ print_portable=old; } } g;
+   return stringify();
+ }
  std::string stringify_natural()const{
    struct guard{ bool old; guard():old(print_natural){ print_natural=true; } ~guard(){ print_natural=old; } } g;
    return stringify();
@@ -1680,6 +1717,10 @@ inline constexpr bool is_expr_value_operand =
  qtl::expr operator o(const qtl::expr &l,const qtl::expr &r){	\
    return qtl::expr(qtl::op::p,{l,r}); \
  } \
+ template<class L, typename = std::enable_if_t<is_expr_value_operand<L>>> \
+ qtl::expr operator o(const L &l,const qtl::expr &r){ return operator o(lit_expr(l),r); } \
+ template<class R, typename = std::enable_if_t<is_expr_value_operand<R>>> \
+ qtl::expr operator o(const qtl::expr &l,const R &r){ return operator o(l,lit_expr(r)); } \
  // end define
    X(*,multiplies)
    X(/,divides)
@@ -1730,7 +1771,18 @@ qtl::expr operator O(const qtl::expr &l,const R &r){ return operator O(l,lit_exp
    //  double operator|(const operation<double>&l,operation<double>&r){
    //    return (long)l | (long)r;
    //  }
+   // The prefix operators and ^ on expressions (2027-01-01): what the portable print writes (stringify_portable) must compile as written. `-a` is negate, `~a` complement, `!a` logical_not, `a ^ b` pow. Note C++
+   // gives ^ a LOWER precedence than a comparison and ! and ~ a HIGHER one than the parser's, so the portable print parenthesizes a ^ node and the operand of ~ and ! (DESIGN_NOTES 75).
+   inline qtl::expr operator-(const qtl::expr &a){ return qtl::expr(qtl::op::negate,{a}); }
+   inline qtl::expr operator~(const qtl::expr &a){ return qtl::expr(qtl::op::complement,{a}); }
+   inline qtl::expr operator!(const qtl::expr &a){ return qtl::expr(qtl::op::logical_not,{a}); }
+   inline qtl::expr operator^(const qtl::expr &l,const qtl::expr &r){ return qtl::expr(qtl::op::pow,{l,r}); }
  namespace literals{
+     // a decimal number literal as an expression: the source text is parsed, not converted through a double, so 9.8_d is the decimal 9.8 (lex::number(9.8) is the binary value nearest it). Both `5_d` and `9.8_d` reach this raw operator.
+     expr operator""_d(const char *c){
+       expr e(qtl::op::lit,qtl::interval(lex::scalar(lex::number(std::string(c)))));
+       e.print_form=1; return e;
+     }
      expr operator""_name(const char *c){
        return expr(qtl::op::name,std::string(c));
      }
