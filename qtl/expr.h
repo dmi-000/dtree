@@ -1218,6 +1218,27 @@ using namespace std::string_literals;
   std::cerr << "stringify_natural: " << n << " statements, " << wrote_back << " printed as written and parsed back to the same tree, " << bad << " wrong\n";
   if( bad ){ return 1; }
 }
+{ // IS_VALID_NUMBER (DESIGN_NOTES 77): T for a valid number (the overflow codes and the infinity too), F for text, for bytes that only sort among the numbers, and for an unknown; a range is unknown
+  auto text=[](const std::string &in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r; bool ok=false; try{ ok=phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end(); }catch( ... ){ ok=false; } return std::make_pair(ok,r); };
+  auto verdict=[](const qtl::expr &e,const std::vector<qtl::interval> &row){ const qtl::interval v=e.eval({},qtl::intvec<lex::scalar>(row)); if( v.is_null() ){ return std::string("U"); } const qtl::kleen k=(qtl::kleen)v; return std::string(k==qtl::kleen::T?"T":k==qtl::kleen::F?"F":"U"); };
+  int bad=0, n=0;
+  struct T{ const char *in; const char *want; };
+  const std::vector<T> ts{ {"IS_VALID_NUMBER(5)","T"}, {"IS_VALID_NUMBER(-3.5)","T"}, {"IS_VALID_NUMBER(1e300)","T"}, {"IS_VALID_NUMBER(0)","T"}, {"IS_VALID_NUMBER('abc')","F"}, {"IS_VALID_NUMBER('hello world')","F"},
+                           {"IS_VALID_NUMBER(1/0)","T"}, {"IS_VALID_NUMBER(column(5))","F"}, {"NOT IS_VALID_NUMBER('abc')","T"}, {"NOT IS_VALID_NUMBER(5)","F"},
+                           {"IS_VALID_NUMBER(5) AND 5 > 3","T"}, {"IS_VALID_NUMBER('abc') OR 5 > 3","T"} };
+  for( auto const &t : ts ){ auto [ok,e]=text(t.in); ++n; if( !ok ){ ++bad; std::cerr << "IS_VALID_NUMBER FAIL: " << t.in << " does not parse\n"; continue; }
+    const std::string got=verdict(e,{qtl::interval(1.0)}); if( got!=t.want ){ ++bad; std::cerr << "IS_VALID_NUMBER FAIL: " << t.in << " is " << got << ", wanted " << t.want << "\n"; } }
+  for( const char *arity : {"(5,6)","()"} ){ ++n; auto [ok1,e1]=text(std::string("IS_VALID_NUMBER")+arity); auto [ok2,e2]=text(std::string("ISNULL")+arity);   // a wrong number of arguments answers as ISNULL does (the universal range)
+    if( !ok1 || !ok2 || verdict(e1,{qtl::interval(1.0)})!=verdict(e2,{qtl::interval(1.0)}) ){ ++bad; std::cerr << "IS_VALID_NUMBER FAIL: arity " << arity << " differs from ISNULL's\n"; } }
+  { auto [ok,e]=text("IS_VALID_NUMBER(column(0))"); ++n;   // a column that holds a range is unknown: it may hold numbers and strings
+    const std::string got=verdict(e,{qtl::interval(lex::scalar(lex::number(1.0)),qtl::infi,lex::scalar(lex::number(9.0)),qtl::supre)}); if( !ok || got!="U" ){ ++bad; std::cerr << "IS_VALID_NUMBER FAIL: over a range is " << got << ", wanted U\n"; } }
+  { auto [ok,e]=text("IS_VALID_NUMBER(column(0))");   // bytes: a valid number, the overflow codes, and junk that sorts among the numbers without being one
+    const std::vector<std::pair<std::string,const char*>> bytes{ {std::string("\x90"),"T"}, {std::string("\xff\xff",2),"T"}, {std::string("\x01\x01",2),"T"}, {std::string("\x80"),"T"}, {std::string("\x03\xad\xfe\xfe\xfc\xff",6),"F"}, {std::string("a"),"F"},
+                                                                  {std::string("\xfe\xfe",2),"F"}, {std::string("\x81"),"F"}, {std::string("\x91\x90",2),"T"} };
+    for( auto const &b : bytes ){ ++n; const std::string got=verdict(e,{qtl::interval(lex::scalar(lex::raw(b.first)))}); if( !ok || got!=b.second ){ ++bad; std::cerr << "IS_VALID_NUMBER FAIL: on bytes of length " << b.first.size() << " first " << (int)(unsigned char)b.first[0] << " is " << got << ", wanted " << b.second << "\n"; } } }
+  std::cerr << "IS_VALID_NUMBER: " << n << " cases (numbers, infinity, text, the overflow codes, bytes that sort among numbers, a missing column, a range, wrong argument counts, negation and connectives), " << bad << " wrong\n";
+  if( bad ){ return 1; }
+}
 { // evaluation: negation, null, number text (spec sections 4, 5.4, 5.6)
   auto col=[](const char *i){ return qtl::expr(qtl::op::column,std::string(i)); };
   std::vector<qtl::interval> row{qtl::interval(5.0)}; // column 1 is absent
