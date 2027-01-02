@@ -55,7 +55,17 @@ tests: out.test.log string.test.log container.test.log number.test.log interval.
 # ("No rule to make target ..."), before any recipe runs.
 CHECK_NAMES := $(shell cut -d' ' -f1 tests-manifest)
 
-check: $(addsuffix .test.out,$(CHECK_NAMES))
+# check (owner's decision, 2027-01-01; TEST_SUITE_DESIGN.md 8.5 and 9): the INCREMENTAL gate. tools/gates/plan.py picks the units a change needs (every unit that executed a line the change touches, the
+# floor, and every unit that has no coverage data; with no coverage baseline, or a change it cannot place, all of them), and tools/gates/run.py builds each with clang++ AND g++ (when g++-13 is installed) and
+# runs it on one of them, alternating from day to day; a unit that failed last time runs on both until it passes. The complete run (every test in tests-manifest, built and run as before) is
+# `make -B check-all`: the QA run that finds the gaps the selection cannot, and the full run before a push to a shared branch if you choose to keep one. Refresh the baseline after a push:
+# python3 tools/coverage/coverage.py build, then run, then export (TEST_SUITE_DESIGN.md 8.5). The gate needs the corpora the stdin units replay: they are made here first.
+GATE_CORPUS_NAMES := out string container number interval expr sql
+check:
+	@for n in $(GATE_CORPUS_NAMES); do [ -e $(FDIR)/$$n.in/aa ] || $(MAKE) $(FDIR)/$$n.in/aa || exit 1; done
+	CXX="$(CXX)" python3 tools/gates/run.py
+
+check-all: $(addsuffix .test.out,$(CHECK_NAMES))
 	@fail=0; \
 	while read -r name code; do \
 	  [ -z "$$name" ] && continue; \
@@ -209,4 +219,4 @@ harden: build/store_hard build/soak_hard
 
 -include $(wildcard *.d)
 
-.PHONY: all tests check clean cleanlog info help soak harden
+.PHONY: all tests check check-all clean cleanlog info help soak harden
